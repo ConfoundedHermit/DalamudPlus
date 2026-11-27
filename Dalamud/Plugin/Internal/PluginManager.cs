@@ -1237,6 +1237,76 @@ internal class PluginManager : IInternalDisposableService
     }
 
     /// <summary>
+    /// Extract a plugin archive into a fresh staging directory.
+    /// </summary>
+    /// <param name="archive">The plugin archive.</param>
+    /// <param name="stagingDirectory">The staging directory owned by this installation.</param>
+    internal static void ExtractPluginArchive(ZipArchive archive, DirectoryInfo stagingDirectory)
+    {
+        // On Windows, a tilde makes GetFullPath expand the existing part of the path.
+        // Normalize the staging prefix the same way, without creating the probe path.
+        var stagingRoot = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(stagingDirectory.FullName, "~")))
+                          ?? stagingDirectory.FullName;
+        if (!Path.EndsInDirectorySeparator(stagingRoot))
+            stagingRoot += Path.DirectorySeparatorChar;
+
+        foreach (var zipFile in archive.Entries)
+        {
+            var entryName = zipFile.FullName;
+            if (Path.IsPathRooted(entryName))
+                throw new IOException("Plugin archive entries must use relative paths.");
+
+            var outputPath = Path.GetFullPath(Path.Combine(stagingRoot, entryName));
+            var isDirectory = zipFile.Name.IsNullOrEmpty();
+
+            // Skip empty root markers without writing, including those from legacy Windows ZIP writers.
+            if (isDirectory && zipFile.Length == 0 && IsPluginArchiveRootMarker(entryName) &&
+                Path.TrimEndingDirectorySeparator(outputPath) == Path.TrimEndingDirectorySeparator(stagingRoot))
+                continue;
+
+            outputPath = ValidatePluginArchiveDestination(stagingRoot, outputPath);
+            var outputDirectory = Path.GetDirectoryName(outputPath) ?? throw new IOException("Output directory invalid.");
+            if (isDirectory)
+                Log.Verbose("ZipFile name is null or empty, treating as a directory: {Path}", outputDirectory);
+
+            Directory.CreateDirectory(outputDirectory);
+            if (!isDirectory)
+                zipFile.ExtractToFile(outputPath, overwrite: true);
+        }
+    }
+
+    /// <summary>
+    /// Validate a canonical extraction path before it can be used for filesystem operations.
+    /// </summary>
+    /// <param name="stagingRoot">The canonical staging directory with a trailing separator.</param>
+    /// <param name="outputPath">The canonical archive entry destination.</param>
+    /// <returns>The validated destination.</returns>
+    internal static string ValidatePluginArchiveDestination(string stagingRoot, string outputPath)
+    {
+        // Include the separator in the comparison so a shared name prefix is not enough.
+        if (!Path.EndsInDirectorySeparator(stagingRoot) || outputPath.Length <= stagingRoot.Length ||
+            !outputPath.StartsWith(stagingRoot, StringComparison.Ordinal))
+            throw new IOException("Plugin archive entry must resolve inside the staging directory.");
+
+        return outputPath;
+    }
+
+    private static bool IsPluginArchiveRootMarker(ReadOnlySpan<char> entryName)
+    {
+        if (entryName.Length < 2 || !Path.EndsInDirectorySeparator(entryName))
+            return false;
+
+        foreach (var range in entryName.SplitAny("/\\"))
+        {
+            var component = entryName[range];
+            if (!component.IsEmpty && !component.SequenceEqual("."))
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Resolves the services that a plugin may have a dependency on.<br />
     /// This is required, as the lifetime of a plugin cannot be longer than PluginManager,
     /// and we want to ensure that dependency services to be kept alive at least until all the plugins, and thus
@@ -1340,13 +1410,15 @@ internal class PluginManager : IInternalDisposableService
     /// <param name="reason">The reason this plugin was loaded.</param>
     /// <param name="zipStream">Stream of the ZIP archive containing the plugin that is about to be installed.</param>
     /// <param name="pluginToReplace">The plugin that is being replaced by this installation (used during an update).</param>
+    /// <param name="stagingDirectory">An optional fresh staging directory owned and removed by this installation.</param>
     /// <returns>A <see cref="Task"/> representing the asynchronous operation.</returns>
     private async Task<LocalPlugin> InstallPluginInternalAsync(
         RemotePluginManifest repoManifest,
         bool useTesting,
         PluginLoadReason reason,
         Stream zipStream,
-        LocalPlugin? pluginToReplace = null)
+        LocalPlugin? pluginToReplace = null,
+        DirectoryInfo? stagingDirectory = null)
     {
         var version = useTesting ? repoManifest.TestingAssemblyVersion : repoManifest.AssemblyVersion;
         Log.Debug($"Installing plugin {repoManifest.Name} (testing={useTesting}, version={version}, reason={reason})");
@@ -1395,47 +1467,15 @@ internal class PluginManager : IInternalDisposableService
         }
 
         var pluginVersionsDir = new DirectoryInfo(Path.Combine(this.pluginDirectory.FullName, repoManifest.InternalName));
-        var tempOutputDir = new DirectoryInfo(FilesystemUtil.GetTempFileName());
         var outputDir = new DirectoryInfo(Path.Combine(pluginVersionsDir.FullName, version?.ToString() ?? string.Empty));
-
-        FilesystemUtil.DeleteAndRecreateDirectory(tempOutputDir);
-        FilesystemUtil.DeleteAndRecreateDirectory(outputDir);
-
-        Log.Debug("Extracting plugin to {TempOutputDir}", tempOutputDir);
+        var tempOutputDir = stagingDirectory ?? Directory.CreateTempSubdirectory("dalamud_");
+        var outputDirCreated = false;
 
         try
         {
+            Log.Debug("Extracting plugin to {TempOutputDir}", tempOutputDir);
             using var archive = new ZipArchive(zipStream);
-
-            foreach (var zipFile in archive.Entries)
-            {
-                var outputFile = new FileInfo(
-                    Path.GetFullPath(Path.Combine(tempOutputDir.FullName, zipFile.FullName)));
-
-                if (!outputFile.FullName.StartsWith(tempOutputDir.FullName, StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new IOException(
-                        "Trying to extract file outside of destination directory. See this link for more info: https://snyk.io/research/zip-slip-vulnerability");
-                }
-
-                if (outputFile.Directory == null)
-                {
-                    throw new IOException("Output directory invalid.");
-                }
-
-                if (zipFile.Name.IsNullOrEmpty())
-                {
-                    // Assuming Empty for Directory
-                    Log.Verbose(
-                        "ZipFile name is null or empty, treating as a directory: {Path}", outputFile.Directory.FullName);
-                    Directory.CreateDirectory(outputFile.Directory.FullName);
-                    continue;
-                }
-
-                // Ensure directory is created
-                Directory.CreateDirectory(outputFile.Directory.FullName);
-                zipFile.ExtractToFile(outputFile.FullName, true);
-            }
+            ExtractPluginArchive(archive, tempOutputDir);
 
             var tempDllFile = LocalPluginManifest.GetPluginFile(tempOutputDir, repoManifest);
             var tempManifestFile = LocalPluginManifest.GetManifestFile(tempDllFile);
@@ -1489,6 +1529,8 @@ internal class PluginManager : IInternalDisposableService
 
             // Copy the directory to the final location
             Log.Debug("Copying plugin from {TempOutputDir} to {OutputDir}", tempOutputDir, outputDir);
+            FilesystemUtil.DeleteAndRecreateDirectory(outputDir);
+            outputDirCreated = true;
             FilesystemUtil.CopyFilesRecursively(tempOutputDir, outputDir);
 
             var finalDllFile = LocalPluginManifest.GetPluginFile(outputDir, repoManifest);
@@ -1499,7 +1541,7 @@ internal class PluginManager : IInternalDisposableService
             Log.Information("Staged plugin {InternalName} (testing={UseTesting})", tempManifest.Name, useTesting);
             return await this.LoadPluginAsync(finalDllFile, finalManifest, reason, pluginToReplace: pluginToReplace);
         }
-        catch
+        catch when (outputDirCreated)
         {
             // Attempt to clean up if we can
             try

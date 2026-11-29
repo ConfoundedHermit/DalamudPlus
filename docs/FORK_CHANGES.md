@@ -1,8 +1,8 @@
 # Dalamud Plus fork changes
 
-Changes to Dalamud Plus relative to upstream Dalamud.
+Changes to Dalamud Plus relative to the imported upstream Dalamud 15.0.4.1 baseline at `d0e93484f`.
 
-Last reviewed against `main` at **`e701ebc61370fc183e82178e01fa2e0f92ceaf65`** (`e701ebc61`) on 2026-11-17.
+Last reviewed against `main` at **`1c04769ccbf48c66950f96d9907975c110d10ffd`** (`1c04769cc`) on 2026-11-29.
 
 ## Rendering and presentation
 
@@ -115,6 +115,15 @@ Managed callback identity uses method and receiver reference across delegate typ
 
 [AddonLifecycle](../Dalamud/Game/Addon/Lifecycle/AddonLifecycle.cs) restores the prior `isInvokingListeners` value in `finally` around complete dispatch. Empty dispatch no longer leaves later mutations deferred, and nested dispatch no longer clears the outer guard.
 
+## Plugin archive installation
+
+[PluginManager](../Dalamud/Plugin/Internal/PluginManager.cs) hardens repository plugin installation and updates:
+
+- Each ZIP extracts into a fresh staging directory. Rooted entry names are rejected. Before writing an entry, the installer requires its canonical destination to be strictly inside the canonical staging root, using an ordinal comparison that includes the trailing directory separator.
+- Empty root directory markers from standard and legacy Windows ZIP writers are ignored without writing.
+- The staged manifest is validated and updated with local installation metadata before the destination version directory is recreated. Archive or manifest rejection leaves existing files in that directory untouched.
+- The installer attempts to remove staging on exit. If an exception escapes after the destination is recreated, the installer attempts to remove the new version and falls back to the existing `.broken` marker if removal fails. The installer does not roll back the previous files.
+
 ## Developer plugin location settings
 
 [DevPluginsSettingsEntry](../Dalamud/Interface/Internal/Windows/Settings/Widgets/DevPluginsSettingsEntry.cs) replaces per-frame DLL/manifest filesystem checks with [DevPluginPathValidationCache](../Dalamud/Interface/Internal/Windows/Settings/Widgets/DevPluginPathValidationCache.cs) and keeps editing state in [DevPluginLocationEditor](../Dalamud/Interface/Internal/Windows/Settings/Widgets/DevPluginLocationEditor.cs):
@@ -130,11 +139,15 @@ Managed callback identity uses method and receiver reference across delegate typ
 
 [CurrentProcessModules](../Dalamud/Support/CurrentProcessModules.cs) replaces its explicit static backing field with property backing storage and clarifies the cache/invalidation documentation.
 
+## Native crash handler and tooling
+
+- The crash handler's private [miniz header](../DalamudCrashHandler/miniz.h) disables unused stdio-based ZIP APIs with `MINIZ_NO_STDIO`. Troubleshooting-pack exports continue to use callback and memory APIs.
+- The standalone SRELL [sample](../lib/srell3_009/misc/sample01.cpp) and [Unicode generator](../lib/srell3_009/unicode/updataout.cpp) match diagnostic format specifiers to their argument types. These changes do not modify the regex engine used by Boot.
+
 ## Build and dependencies
 
 | Change | Effect |
 | --- | --- |
-| `DalamudVersion`: **15.0.3.9 -> 15.0.4.0** | Updates assembly/file/package versions through the existing version properties. |
 | `tools/find-cmake.cmd`: `vswhere -products *` | Includes standalone Visual Studio Build Tools in CMake discovery. |
 | `sqlite-net-pcl`: **1.9.172 -> 1.11.285** | Updates the database dependency/native packaging graph to SQLitePCLRaw 3.0.3 and SourceGear.sqlite3 3.53.3. |
 | Injector direct `System.Security.Cryptography.Pkcs` **8.0.2** | Overrides PeNet's transitive 8.0.1 dependency. |
@@ -159,7 +172,7 @@ Debug and Release jobs record the selected .NET environment and run VSTest crash
 
 ### Release tags and packaging
 
-[tools/release.ps1](../tools/release.ps1) creates one local annotated date tag on clean `main`, replacing automatic version edits, commits, and pushing. Tags use `dalamud-plus/vYYYYMMDD` with an optional positive same-day sequence. The helper checks calendar dates and existing tag names and includes the pinned framework version in the annotation.
+[tools/release.ps1](../tools/release.ps1) creates one local annotated date tag on clean `main`, replacing automatic version edits, commits, and pushing. Tags use `dalamud-plus/vYYYYMMDD` with an optional positive same-day sequence. The helper checks calendar dates and existing tag names and reads `DalamudVersion` from `Dalamud/Dalamud.csproj` for the annotation.
 
 New [release.yml](../.github/workflows/release.yml) handles published fork releases. It checks tag/checkout identity and fork/main history, builds/tests Release, creates the hash manifest, checks required bundle files, and packages `bin/Release` contents at the ZIP root. It uploads `Dalamud-win-x64.zip` and its SHA-256 companion using job-scoped write permission. Reruns can replace matching assets with `--clobber`.
 
@@ -172,6 +185,8 @@ Release-note publication replaces only a marked generated section and preserves 
 ### Upstream integration
 
 New [upstream-sync.yml](../.github/workflows/upstream-sync.yml) and [sync_upstream.py](../.github/sync_upstream.py) maintain the clean upstream mirror and open integration PRs into `main`. They fetch tips without tags, stop on mirror divergence or merge conflicts, prepare a merge on a detached checkout, and publish the mirror/candidate branch through a non-forcing atomic push. Candidate branches identify the source revision pair, and existing closed PRs for that pair are respected.
+
+The 2026-11-19 integration (`3bb250ae6`) imported upstream's **15.0.4.1** framework version without changing the plugin API level of 15. The [maintenance guide](FORK-MAINTENANCE.md#ingest-upstream-changes) now directs manual conflict resolution to a separate integration branch and draft PR. Landing it with a merge commit preserves the imported upstream history.
 
 ### Dependency updates and backups
 
@@ -190,3 +205,5 @@ The blocking simulated ReShade dispatcher uses a dedicated long-running task ins
 New `DevPluginPathValidationCacheTests`, `DevPluginLocationEditorTests`, and `DevPluginPathInputTests` cover bounded/background checks, stale observations, invalidation and queue order, submitted-edit acceptance/rejection, cancellation and duplicates, hidden fields, and native ImGui input restoration.
 
 Cache test coordination uses dedicated driver threads, and editor/shutdown coordinators await progress signals so shared ThreadPool probes and unload work can run on constrained runners. [Dalamud.Test.csproj](../Dalamud.Test/Dalamud.Test.csproj) always refreshes the three native ImGui binding DLLs from the current configuration's build outputs. Commit `07df6f342` records 355 passing tests in Release and Debug, with Debug limited to two logical processors; the earlier hosted Release access violation remains unresolved in that record.
+
+New [archive extraction](../Dalamud.Test/Plugin/PluginArchiveExtractionTests.cs), [path validation](../Dalamud.Test/Plugin/PluginArchivePathValidationTests.cs), and [install failure](../Dalamud.Test/Plugin/PluginArchiveInstallFailureTests.cs) fixtures cover ZIP layout compatibility, containment checks, preservation of an existing version on manifest rejection, and cleanup after a load exception.

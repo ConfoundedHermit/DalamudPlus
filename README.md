@@ -8,6 +8,15 @@ Dalamud Plus is an independently maintained soft fork of [goatcorp/Dalamud](http
 
 The project repository is [ConfoundedHermit/DalamudPlus](https://github.com/ConfoundedHermit/DalamudPlus).
 
+## Features, Improvements, and Fixes
+
+Dalamud Plus includes many stability and security improvements on the backend
+to improve the user and dev experience, and some key added features are...
+
+> - **Smooth Motion compatibility.** Play FFXIV with NVIDIA Smooth Motion and your Dalamud plugin overlays enabled together. Dalamud Plus builds the overlay once per actual game frame and reuses it when the driver presents more than once. It also coordinates rendering across threads to help prevent freezes and crashes.
+
+You can check the [full list of fork changes](docs/FORK_CHANGES.md) for details on what this fork adds.
+
 ## Branches and maintenance
 
 - `main` contains fork development, upstream integration, and releases.

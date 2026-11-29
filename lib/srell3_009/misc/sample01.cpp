@@ -9,6 +9,7 @@
 //    unspecified or others: SRELL used.
 //
 
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -75,7 +76,12 @@ bool test(const std::string &str, const std::string &exp, const unsigned int max
 		for (RE_PREFIX::cmatch::size_type i = 0; i < mr.size(); ++i)
 		{
 			if (i)
-				std::fprintf(stdout, "\t$%u = ", i);
+#if defined(_MSC_VER) && _MSC_VER < 1900
+				// The pre-2015 MSVC CRT uses %Iu for size_t.
+				std::fprintf(stdout, "\t$%Iu = ", static_cast<std::size_t>(i));
+#else
+				std::fprintf(stdout, "\t$%zu = ", static_cast<std::size_t>(i));
+#endif
 			else
 				std::fputs("\t$& = ", stdout);
 			if (mr[i].matched)

@@ -454,7 +454,8 @@ private:
 				range.first = range.second = static_cast<uchar32>(std::strtol(codepoint.first, NULL, 16));
 
 				if (prevucp >= range.first && prevucp != invalid_u32value)
-					unishared::throw_error("out of order: %.4lX >= %.4lX", prevucp, range.first);
+					unishared::throw_error("out of order: %.4lX >= %.4lX",
+						static_cast<unsigned long>(prevucp), static_cast<unsigned long>(range.first));
 
 //				parts.clear();
 //				split(parts, property, ';');

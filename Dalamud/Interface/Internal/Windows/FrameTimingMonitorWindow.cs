@@ -111,12 +111,6 @@ internal sealed class FrameTimingMonitorWindow : Window
             this.ClearReadout();
     }
 
-    private void ClearReadout()
-    {
-        this.selection = null;
-        this.controller.StopReadout();
-    }
-
     private static string SourceLabel(FrameTimingSource source) => source switch
     {
         FrameTimingSource.FrameworkUpdate => "Game update",
@@ -240,10 +234,12 @@ internal sealed class FrameTimingMonitorWindow : Window
     private static unsafe void PlotPoints(string label, FrameTimingPlotDisplay display)
     {
         fixed (double* x = display.Seconds.Span)
-        fixed (double* y = display.Milliseconds.Span)
         {
-            ImPlot.SetNextMarkerStyle(ImPlotMarker.Circle, 2f, weight: 0f);
-            ImPlot.PlotScatter(label, x, y, display.Seconds.Length);
+            fixed (double* y = display.Milliseconds.Span)
+            {
+                ImPlot.SetNextMarkerStyle(ImPlotMarker.Circle, 2f, weight: 0f);
+                ImPlot.PlotScatter(label, x, y, display.Seconds.Length);
+            }
         }
     }
 
@@ -482,6 +478,12 @@ internal sealed class FrameTimingMonitorWindow : Window
         }
     }
 
+    private void ClearReadout()
+    {
+        this.selection = null;
+        this.controller.StopReadout();
+    }
+
     private void DrawContents()
     {
         if (this.DrawControls())
@@ -603,7 +605,7 @@ internal sealed class FrameTimingMonitorWindow : Window
 
     private FrameTimingPhaseView? DrawPhaseSelector(FrameTimingRange range)
     {
-        var key = this.phaseSelection ?? (FrameTimingSource.KernelPresent, FrameTimingSpan.Step);
+        var key = this.phaseSelection ?? (Source: FrameTimingSource.KernelPresent, Span: FrameTimingSpan.Step);
         FrameTimingPhaseView? selected = null;
         foreach (var phase in range.Phases)
         {
@@ -620,7 +622,7 @@ internal sealed class FrameTimingMonitorWindow : Window
 
         var preview = selected is { } available
             ? $"{SpanLabel(available.Span)} / {SourceLabel(available.Source)}"
-            : $"{SpanLabel(key.Item2)} / {SourceLabel(key.Item1)} (unavailable)";
+            : $"{SpanLabel(key.Span)} / {SourceLabel(key.Source)} (unavailable)";
         ImGui.SetNextItemWidth(27 * ImGui.GetFontSize());
         if (!ImGui.BeginCombo("Plotted phase", preview))
             return selected;

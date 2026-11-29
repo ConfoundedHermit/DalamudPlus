@@ -6,6 +6,20 @@ using System.Linq;
 
 namespace Dalamud.Utility.Timing;
 
+/// <summary>A plotted timing measurement and its associated boundary.</summary>
+/// <remarks>Cadence intervals have no operation ID. An elapsed measurement carries the ID of its root operation.</remarks>
+internal readonly record struct FrameTimingHitch(
+    FrameTimingSource Source, long StartTick, long EndTick, FrameTimingSpan Span = FrameTimingSpan.None, long OperationId = 0);
+
+/// <summary>Nearest-rank percentiles and sample counts for an observed timing series.</summary>
+internal readonly record struct FrameTimingStatistics(int Count, double? P50, double? P95, double? P99, double? Max, int OverBudget);
+
+/// <summary>Observed completed replays of one snapshot during the selected range.</summary>
+internal readonly record struct FrameTimingSnapshotReuse(long SnapshotId, int CompletedReplays);
+
+/// <summary>The number of recorded overlay callback exits for one source and outcome.</summary>
+internal readonly record struct FrameTimingOverlayOutcomeCount(FrameTimingSource Source, FrameTimingOutcome Outcome, int Count);
+
 /// <summary>Analysis and plot data for one selected range in a recorder session.</summary>
 /// <remarks>The range is inclusive at the start and exclusive at the end. Build the view outside rendering guards.</remarks>
 internal sealed class FrameTimingRange
@@ -145,7 +159,7 @@ internal sealed class FrameTimingRange
     /// <summary>Gets the target-rate budget in milliseconds.</summary>
     internal double BudgetMilliseconds { get; }
 
-    /// <summary>Gets whether all record types have complete coverage in the selected range.</summary>
+    /// <summary>Gets a value indicating whether all record types have complete coverage in the selected range.</summary>
     internal bool CoverageComplete { get; }
 
     /// <summary>Gets the cadence statistics, plot samples and coverage for each callback source.</summary>
@@ -568,14 +582,6 @@ internal sealed class FrameTimingRange
     }
 }
 
-/// <summary>A plotted timing measurement and its associated boundary.</summary>
-/// <remarks>Cadence intervals have no operation ID. An elapsed measurement carries the ID of its root operation.</remarks>
-internal readonly record struct FrameTimingHitch(
-    FrameTimingSource Source, long StartTick, long EndTick, FrameTimingSpan Span = FrameTimingSpan.None, long OperationId = 0);
-
-/// <summary>Nearest-rank percentiles and sample counts for an observed timing series.</summary>
-internal readonly record struct FrameTimingStatistics(int Count, double? P50, double? P95, double? P99, double? Max, int OverBudget);
-
 /// <summary>Time-ordered plot samples with matching hitch identities and statistics for all observations.</summary>
 internal sealed record FrameTimingPlotSeries(
     ImmutableArray<double> Seconds,
@@ -602,9 +608,3 @@ internal sealed record FrameTimingCadenceView(
 
 /// <summary>Completed elapsed measurements for a phase and callback source.</summary>
 internal sealed record FrameTimingPhaseView(FrameTimingSource Source, FrameTimingSpan Span, FrameTimingPlotSeries Samples);
-
-/// <summary>Observed completed replays of one snapshot during the selected range.</summary>
-internal readonly record struct FrameTimingSnapshotReuse(long SnapshotId, int CompletedReplays);
-
-/// <summary>The number of recorded overlay callback exits for one source and outcome.</summary>
-internal readonly record struct FrameTimingOverlayOutcomeCount(FrameTimingSource Source, FrameTimingOutcome Outcome, int Count);

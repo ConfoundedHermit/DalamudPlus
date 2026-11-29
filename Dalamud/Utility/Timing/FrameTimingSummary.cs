@@ -4,6 +4,13 @@ using System.Linq;
 
 namespace Dalamud.Utility.Timing;
 
+/// <summary>The endpoint bounds of an individual record loss or a group of losses after tracking overflow.</summary>
+/// <remarks>After overflow, the latest start and earliest end can belong to different records.</remarks>
+internal readonly record struct FrameTimingRecordLoss(long LatestStartTick, long EarliestEndTick);
+
+/// <summary>The endpoints of one observed cadence interval in the common clock domain.</summary>
+internal readonly record struct FrameTimingInterval(long StartTick, long EndTick);
+
 /// <summary>An immutable view of records and coverage for one live-history session.</summary>
 /// <remarks>
 /// Cadence covers <c>[RetainedFromTick, CutoffTick)</c>. The cutoff is the read tick, capped at the tick by which
@@ -33,14 +40,14 @@ internal sealed record FrameTimingSummary(
     /// <summary>Gets the frequency for all raw ticks in the view.</summary>
     internal long ClockFrequency => Stopwatch.Frequency;
 
-    /// <summary>Gets whether the stopped session retains a confirmed range before its uncertain stop boundary.</summary>
+    /// <summary>Gets a value indicating whether the stopped session retains a confirmed range before its uncertain stop boundary.</summary>
     internal bool CanExcludeUncertainStopBoundary => !this.Collecting &&
         this.AdmissionConfirmedThroughTick > this.RetainedFromTick && this.AdmissionConfirmedThroughTick < this.CutoffTick;
 
-    /// <summary>Gets whether the recorder confirmed the stop bounds and completion of all admitted probes before the read.</summary>
+    /// <summary>Gets a value indicating whether the recorder confirmed the stop bounds and completion of all admitted probes before the read.</summary>
     internal bool IsFinal { get; init; }
 
-    /// <summary>Gets whether the sampled slots and loss metadata support checking coverage of a subrange.</summary>
+    /// <summary>Gets a value indicating whether the sampled slots and loss metadata support checking coverage of a subrange.</summary>
     internal bool ReadValidated { get; init; }
 
     /// <summary>Gets the endpoint bounds of lost spans and events when the read validated the loss metadata.</summary>
@@ -62,10 +69,6 @@ internal sealed record FrameTimingSummary(
     }
 }
 
-/// <summary>The endpoint bounds of an individual record loss or a group of losses after tracking overflow.</summary>
-/// <remarks>After overflow, the latest start and earliest end can belong to different records.</remarks>
-internal readonly record struct FrameTimingRecordLoss(long LatestStartTick, long EarliestEndTick);
-
 /// <summary>Time-ordered callback entries and intervals with confirmed adjacency for one source.</summary>
 /// <remarks>Coverage may be incomplete even when some intervals are valid.</remarks>
 internal sealed record FrameTimingCadence(
@@ -74,12 +77,9 @@ internal sealed record FrameTimingCadence(
     ImmutableArray<FrameTimingRecord> Entries,
     ImmutableArray<FrameTimingInterval> Intervals)
 {
-    /// <summary>Gets whether the read supports checking cadence coverage of a subrange.</summary>
+    /// <summary>Gets a value indicating whether the read supports checking cadence coverage of a subrange.</summary>
     internal bool ReadValidated { get; init; }
 
     /// <summary>Gets the inclusive tick bounds where cadence entries are known or suspected to have been lost.</summary>
     internal ImmutableArray<FrameTimingInterval> LossRanges { get; init; } = [];
 }
-
-/// <summary>The endpoints of one observed cadence interval in the common clock domain.</summary>
-internal readonly record struct FrameTimingInterval(long StartTick, long EndTick);

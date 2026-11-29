@@ -333,11 +333,11 @@ internal sealed class FrameTimingMonitorController
 
     private readonly record struct ViewSettings(double Seconds, double TargetHz, bool IncludeUncertainStopBoundary);
 
-    private sealed record ReadoutResult(FrameTimingPlotReadout? Readout, string? Error);
-
     private readonly record struct HitchRequest(FrameTimingRange Range, FrameTimingHitch Hitch);
 
     private readonly record struct HitchResult(int Generation, FrameTimingHitchDetail? Detail, string? Error);
+
+    private sealed record ReadoutResult(FrameTimingPlotReadout? Readout, string? Error);
 
     private sealed class ReadoutRequest(ViewSettings settings)
     {

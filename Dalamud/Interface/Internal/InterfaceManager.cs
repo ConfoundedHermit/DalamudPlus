@@ -245,9 +245,6 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     /// </summary>
     public IImGuiBackend? Backend => this.backend;
 
-    /// <summary>Gets the installed overlay callback source, or <see cref="FrameTimingSource.None"/> when unavailable.</summary>
-    internal FrameTimingSource FrameTimingOverlaySource => this.frameTimingOverlaySource;
-
     /// <summary>
     /// Gets or sets a value indicating whether the game's cursor should be overridden with the ImGui cursor.
     /// </summary>
@@ -334,6 +331,9 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         get => this.assertHandler.EnableVerboseLogging;
         set => this.assertHandler.EnableVerboseLogging = value;
     }
+
+    /// <summary>Gets the installed overlay callback source, or <see cref="FrameTimingSource.None"/> when unavailable.</summary>
+    internal FrameTimingSource FrameTimingOverlaySource => this.frameTimingOverlaySource;
 
     /// <summary>
     /// Drains interface callbacks and releases resources while allowing the framework thread to progress.

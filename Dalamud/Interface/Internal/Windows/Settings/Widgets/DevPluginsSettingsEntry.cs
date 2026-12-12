@@ -12,6 +12,7 @@ using Dalamud.Configuration.Internal;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Components;
 using Dalamud.Interface.ImGuiFileDialog;
+using Dalamud.Interface.Internal.Badge;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin.Internal;
@@ -334,6 +335,8 @@ internal sealed class DevPluginsSettingsEntry : SettingsEntry
 
         // Enable ImGui assertions by default for dev plugin use.
         Service<DalamudConfiguration>.Get().ImGuiAssertsEnabledAtStartup ??= true;
+
+        Service<BadgeManager>.Get().TryUnlockBadge("badge_plugindev", BadgeUnlockMethod.Internal, out _);
     }
 
     private void DrawPendingEditMessage()

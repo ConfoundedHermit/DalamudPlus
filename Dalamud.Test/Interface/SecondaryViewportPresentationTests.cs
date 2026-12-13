@@ -15,6 +15,7 @@ using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.ImGuiBackend.InputHandler;
 using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Interface.Internal;
+using Dalamud.Interface.Textures;
 using Dalamud.IoC.Internal;
 using Dalamud.Utility;
 
@@ -113,6 +114,166 @@ public class SecondaryViewportPresentationTests
             }
         });
     }
+
+    [Fact]
+    public void SmoothMotionReplaysOneShotCallbackPixelsOnFreshBackBuffers()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            SetField(fixture.Backend, "enableMultithreadProtection", true);
+            using var pipeline = fixture.BindPipelineState();
+            var calls = 0;
+            var thread = 0;
+            DrawCallback draw = (_, _) =>
+            {
+                // Model a plugin that consumes its packet on the first call.
+                if (++calls != 1)
+                    return;
+
+                thread = Environment.CurrentManagedThreadId;
+                fixture.ClearBoundTarget(new Vector4(0.5f, 0, 0, 0.5f));
+            };
+
+            void QueuePacket() => AddCallback(
+                NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport())),
+                Marshal.GetFunctionPointerForDelegate(draw),
+                1);
+
+            fixture.Backend.BuildUi += QueuePacket;
+            fixture.Backend.Step();
+            Assert.Equal(1, calls);
+            pipeline.AssertRestored();
+
+            // Each presentation starts with a fresh scene. Reusing the previous back buffer would hide a missing draw.
+            Assert.Equal(0x80000080u, fixture.RenderPixel(Vector4.Zero));
+            var workerPixel = Task.Run(() => fixture.RenderPixel(new Vector4(0, 0, 1, 1)));
+            Assert.Equal(0xff7f0080u, workerPixel.GetAwaiter().GetResult());
+            Assert.Equal(1, calls);
+            Assert.Equal(Environment.CurrentManagedThreadId, thread);
+            pipeline.AssertRestored();
+
+            fixture.Backend.BuildUi -= QueuePacket;
+            fixture.Backend.Step();
+            Assert.Equal(0u, fixture.RenderPixel(Vector4.Zero));
+            GC.KeepAlive(draw);
+        });
+    }
+
+    [Fact]
+    public void SmoothMotionBlursTheCurrentSceneBetweenCallbackLayers()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            SetField(fixture.Backend, "enableMultithreadProtection", true);
+            using var pipeline = fixture.BindPipelineState();
+            var calls = 0;
+            DrawCallback draw = (_, _) => fixture.ClearBoundTarget(
+                ++calls == 1 ? new Vector4(0.5f, 0, 0, 0.5f) : new Vector4(0, 0.5f, 0, 0.5f));
+
+            var blur = GC.AllocateArray<BlurCallbackData>(1, pinned: true);
+            fixture.Backend.BuildUi += () =>
+            {
+                var list = NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport()));
+                AddCallback(list, Marshal.GetFunctionPointerForDelegate(draw), 1);
+                AddCallback(list, (nint)CustomImDrawCallbackEnum.Blur, Marshal.UnsafeAddrOfPinnedArrayElement(blur, 0));
+                AddCallback(list, Marshal.GetFunctionPointerForDelegate(draw), 2);
+            };
+
+            fixture.Backend.Step();
+            Assert.Equal(2, calls);
+            // The blur makes the first layer opaque before the second is applied.
+            Assert.Equal(0xff008040u, fixture.RenderPixel(Vector4.Zero));
+            Assert.Equal(0xff3f8040u, fixture.RenderPixel(new Vector4(0, 0, 1, 1)));
+            Assert.Equal(2, calls);
+            pipeline.AssertRestored();
+            // The secondary viewport overwrites the shared geometry on the next Step. After another
+            // blur the image is live geometry, so both replays need the main projection and vertices.
+            var image = fixture.Backend.Renderer.CreateTexture2D([0, 0, 255, 255], RawImageSpecification.Rgba32(1, 1), false, false, false);
+            try
+            {
+                fixture.Backend.BuildUi += () =>
+                {
+                    var viewport = ImGui.GetMainViewport();
+                    var list = ImGui.GetForegroundDrawList(viewport);
+                    AddCallback(NativeAddress(list), (nint)CustomImDrawCallbackEnum.Blur, Marshal.UnsafeAddrOfPinnedArrayElement(blur, 0));
+                    list.AddImage(image.Handle, viewport.Pos, viewport.Pos + new Vector2(16, 16));
+                };
+
+                fixture.Backend.Step();
+                Assert.Equal(2, ImGui.GetPlatformIO().Viewports.Size);
+                Assert.Equal(0xffff0000u, fixture.RenderPixel(Vector4.Zero));
+                Assert.Equal(0xffff0000u, fixture.RenderPixel(Vector4.Zero));
+                Assert.Equal(4, calls);
+                pipeline.AssertRestored();
+            }
+            finally
+            {
+                ((IDeferredDisposable)image).RealDispose();
+            }
+
+            GC.KeepAlive(blur);
+            GC.KeepAlive(draw);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CallbacksRemainDirectWithoutNvPresentOrIfLayerAllocationFails(bool failAllocation)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            if (failAllocation)
+            {
+                // A positive subpixel viewport reaches capture but cannot produce a nonzero texture width.
+                SetField(fixture.Backend, "enableMultithreadProtection", true);
+                fixture.Backend.NewInputFrame += SetSubpixelWidth;
+            }
+
+            static void SetSubpixelWidth() => ImGui.GetIO().DisplaySize.X = 0.5f;
+
+            var retired = 0;
+            fixture.Backend.PostCopy += () => retired++;
+            var calls = 0;
+            DrawCallback draw = (_, _) => calls++;
+            fixture.Backend.BuildUi += () => AddCallback(
+                NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport())),
+                Marshal.GetFunctionPointerForDelegate(draw),
+                1);
+
+            fixture.Backend.Step();
+            Assert.Equal(1, retired);
+            Assert.Equal(0, calls);
+            fixture.Backend.Render();
+            Assert.Equal(1, calls);
+
+            if (failAllocation)
+            {
+                fixture.Backend.NewInputFrame -= SetSubpixelWidth;
+                using (fixture.Backend.BeginResize())
+                {
+                    fixture.Backend.OnPreResize();
+                    fixture.Backend.OnPostResize(160, 100);
+                }
+
+                fixture.Backend.Step();
+                Assert.Equal(2, calls);
+                fixture.Backend.Render();
+                Assert.Equal(2, calls);
+            }
+
+            GC.KeepAlive(draw);
+        });
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void DrawCallback(nint list, nint command);
+
+    [DllImport("cimgui", EntryPoint = "ImDrawList_AddCallback", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void AddCallback(nint list, nint callback, nint data);
 
     [Fact]
     public void WorkerCannotBuildFrameOrSubmitSecondaryViewport()
@@ -329,6 +490,70 @@ public class SecondaryViewportPresentationTests
 
         public PipelineState BindPipelineState() => new(this.device, this.context);
 
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void GetTarget(nint self, uint count, out nint target, nint depth);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void ClearTarget(nint self, nint target, ref Vector4 color);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int GetBuffer(nint self, uint index, in Guid iid, out nint buffer);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void CopyResource(nint self, nint destination, nint source);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int Map(nint self, nint resource, uint index, D3D11_MAP type, uint flags, out D3D11_MAPPED_SUBRESOURCE mapped);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void Unmap(nint self, nint resource, uint index);
+
+        public void ClearBoundTarget(Vector4 color)
+        {
+            ComMethod<GetTarget>(this.context, 89)(this.context, 1, out var target, 0);
+            ComMethod<ClearTarget>(this.context, 50)(this.context, target, ref color);
+            Marshal.Release(target);
+        }
+
+        public uint RenderPixel(Vector4 background)
+        {
+            var desc = new D3D11_TEXTURE2D_DESC
+            {
+                Width = 160,
+                Height = 100,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc = new(1, 0),
+                Usage = D3D11_USAGE.D3D11_USAGE_STAGING,
+                CPUAccessFlags = (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ,
+            };
+            nint buffer = 0, view = 0, staging = 0;
+            try
+            {
+                Marshal.ThrowExceptionForHR(ComMethod<GetBuffer>(this.swapChain, 9)(this.swapChain, 0, typeof(ID3D11Texture2D).GUID, out buffer));
+                Marshal.ThrowExceptionForHR(ComMethod<PipelineState.CreateViewCallback>(this.device, 9)(this.device, buffer, 0, out view));
+                ComMethod<ClearTarget>(this.context, 50)(this.context, view, ref background);
+                this.Backend.Render();
+
+                Marshal.ThrowExceptionForHR(ComMethod<PipelineState.CreateTextureCallback>(this.device, 5)(this.device, ref desc, 0, out staging));
+                ComMethod<CopyResource>(this.context, 47)(this.context, staging, buffer);
+                Marshal.ThrowExceptionForHR(ComMethod<Map>(this.context, 14)(this.context, staging, 0, D3D11_MAP.D3D11_MAP_READ, 0, out var mapped));
+                var pixel = (uint)Marshal.ReadInt32(Unsafe.As<D3D11_MAPPED_SUBRESOURCE, nint>(ref mapped));
+                ComMethod<Unmap>(this.context, 15)(this.context, staging, 0);
+                return pixel;
+            }
+            finally
+            {
+                if (staging != 0)
+                    Marshal.Release(staging);
+                if (view != 0)
+                    Marshal.Release(view);
+                if (buffer != 0)
+                    Marshal.Release(buffer);
+            }
+        }
+
         public void Dispose()
         {
             this.Backend.Dispose();
@@ -424,13 +649,13 @@ public class SecondaryViewportPresentationTests
         }
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int CreateTextureCallback(nint self, ref D3D11_TEXTURE2D_DESC desc, nint initial, out nint texture);
+        public delegate int CreateTextureCallback(nint self, ref D3D11_TEXTURE2D_DESC desc, nint initial, out nint texture);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int CreateBufferCallback(nint self, ref D3D11_BUFFER_DESC desc, nint initial, out nint buffer);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int CreateViewCallback(nint self, nint resource, nint desc, out nint view);
+        public delegate int CreateViewCallback(nint self, nint resource, nint desc, out nint view);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void SetTargetsCallback(nint self, uint count, ref nint target, nint depth, uint start, uint unorderedCount, ref nint unordered, nint initialCounts);

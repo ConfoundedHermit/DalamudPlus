@@ -308,7 +308,7 @@ internal unsafe partial class Dx11Renderer
             return new(this.renderTarget.Get());
         }
 
-        public void Draw(ImDrawDataPtr drawData, bool clearRenderTarget)
+        public void Draw(ImDrawDataPtr drawData, bool clearRenderTarget, CallbackPass pass = CallbackPass.Direct)
         {
             if (this.width < 1 || this.height < 1)
                 return;
@@ -318,7 +318,8 @@ internal unsafe partial class Dx11Renderer
                 this.renderTarget,
                 this.renderTargetView,
                 drawData,
-                clearRenderTarget);
+                clearRenderTarget,
+                pass);
         }
 
         public void PresentIfSwapChainAvailable()

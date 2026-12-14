@@ -1,0 +1,275 @@
+using System;
+using System.Numerics;
+
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
+using Dalamud.Utility.Timing;
+
+namespace Dalamud.Interface.Internal.Windows;
+
+/// <summary>Capture-only probe selection and the compact per-thread evidence shown after cutoff.</summary>
+internal sealed partial class FrameTimingMonitorWindow
+{
+    private static void DrawContributors(string label, FrameTimingDetailProjection? data)
+    {
+        if (data is null)
+        {
+            ImGui.TextDisabled($"{label} · Contributor detail off or unavailable");
+            return;
+        }
+
+        var retained = (data.CutoffTick - data.RetainedFromTick) / (double)data.Frequency;
+        ImGui.TextWrapped($"{label} · {data.Groups} · {data.RecordCount:N0} operations · {retained:F2} s retained · " +
+                          (data.Complete ? "Complete contributor coverage" : "Incomplete contributor coverage"));
+        ImGui.TextWrapped($"Dropped {data.Dropped:N0} · Evicted {data.Evicted:N0} · Pending {data.Pending:N0} · " +
+                          $"Unmapped {data.Unmapped:N0} · Missing or out-of-range links {data.MissingLinks:N0}");
+        if (data.Truncated)
+            ImGui.TextWrapped("This view reached its display limit. The file retains additional contributor records."u8);
+        if (data.RecordCount == 0)
+        {
+            ImGui.TextDisabled("No contributor entries retained."u8);
+            return;
+        }
+
+        if (!ImGui.CollapsingHeader($"{label} · Contributor evidence"))
+            return;
+
+        using var id = ImRaii.PushId(label);
+        ImGui.TextWrapped("Last return and open chains by managed thread. Times are in ms from capture start. A negative start indicates work observed during lead-in. Open durations stop at cutoff."u8);
+        ImGui.TextWrapped("Root and renderer links refer to Summary operations. Queue and retirement links refer to requests. Handler ordinals describe a single dispatch."u8);
+        ImGui.TextWrapped("Only overlapping observed holds identify possible holders. External ownership and native recursion can remain unknown. An open call alone cannot establish fault."u8);
+        DrawContributorProgress(data);
+        DrawSnapshotProgress(data);
+        DrawContributorStatistics(data);
+    }
+
+    private static void DrawContributorProgress(FrameTimingDetailProjection data)
+    {
+        using var table = ImRaii.Table(
+            "Contributor progress"u8, 10, TableFlags | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
+            new Vector2(0, (2 + (2 * Math.Min(data.Progress.Length, 6))) * ImGui.GetTextLineHeightWithSpacing()),
+            Math.Max(ImGui.GetContentRegionAvail().X, 128 * ImGui.GetFontSize()));
+        if (!table)
+            return;
+
+        ImGui.TableSetupScrollFreeze(1, 1);
+        ImGui.TableSetupColumn("Thread in / out"u8);
+        ImGui.TableSetupColumn("Boundary / pass"u8);
+        ImGui.TableSetupColumn("Outcome / duration"u8);
+        ImGui.TableSetupColumn("Owner / generation"u8);
+        ImGui.TableSetupColumn("Operation / parent"u8);
+        ImGui.TableSetupColumn("Root / link"u8);
+        ImGui.TableSetupColumn("Source / snapshot"u8);
+        ImGui.TableSetupColumn("Start / end"u8);
+        ImGui.TableSetupColumn("Target / possible holder"u8);
+        ImGui.TableSetupColumn("Ordinal or depth / layer"u8);
+        ImGui.TableHeadersRow();
+        var scale = 1000d / data.Frequency;
+        ImGuiClip.ClippedDraw(data.Progress, row =>
+        {
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"T{row.ThreadId}");
+            ImGui.TextUnformatted(row.EndThreadId > 0 ? $"T{row.EndThreadId}" : "—");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.Phase.ToString());
+            ImGui.TextUnformatted(row.Pass == DetailPass.Unknown ? "—" : row.Pass.ToString());
+            ImGui.TableNextColumn();
+            if (row.EndTick == 0)
+            {
+                ImGui.TextUnformatted(data.Pending > 0 ? "Completion unknown"u8 : "Outstanding at cutoff"u8);
+                ImGui.TextUnformatted($"{(data.CutoffTick - row.StartTick) * scale:G6} ms since entry");
+            }
+            else
+            {
+                ImGui.TextUnformatted($"Last · {row.Result}");
+                ImGui.TextUnformatted($"{(row.EndTick - row.StartTick) * scale:G6} ms");
+            }
+
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(OwnerLabel(data, row.Owner));
+            ImGui.TextUnformatted(row.Owner > 0 ? $"#{row.Owner} · Load {data.Owners[row.Owner - 1].Generation}" : "—");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"#{row.Id}");
+            ImGui.TextUnformatted(row.ParentId == 0 ? "—" : $"Parent #{row.ParentId}");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"Root #{row.RootId}");
+            ImGui.TextUnformatted(row.Link == 0 ? "—" : $"Link #{row.Link}");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(SourceLabel(row.Source));
+            ImGui.TextUnformatted(row.SnapshotId == 0 ? "Unknown snapshot" : $"Snapshot #{row.SnapshotId}");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"{(row.StartTick - data.StartTick) * scale:F3}");
+            ImGui.TextUnformatted(row.EndTick == 0 ? "—" : $"{(row.EndTick - data.StartTick) * scale:F3}");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.Target == 0 ? "—" : $"#{row.Target}");
+            ImGui.TextUnformatted(data.PossibleHolder(in row) is { } thread ? $"Possible T{thread}" : "—");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.Ordinal < 0 ? "Unknown" : $"{row.Ordinal}");
+            ImGui.TextUnformatted(row.Layer < 0 ? "—" : $"{row.Layer}");
+        }, -1f);
+    }
+
+    private static void DrawSnapshotProgress(FrameTimingDetailProjection data)
+    {
+        if (data.Snapshots.IsEmpty)
+        {
+            ImGui.TextDisabled("No Summary publication or renderer entry observed."u8);
+            return;
+        }
+
+        ImGui.TextWrapped("Recent Summary publications and renderer entries, newest first. Repeated replay can be normal. Advancing snapshots cannot prove a visible change."u8);
+        using var table = ImRaii.Table(
+            "Recent snapshots"u8, 7, TableFlags | ImGuiTableFlags.ScrollY,
+            new Vector2(0, (2 + Math.Min(data.Snapshots.Length, 5)) * ImGui.GetTextLineHeightWithSpacing()));
+        if (!table)
+            return;
+
+        ImGui.TableSetupScrollFreeze(0, 1);
+        ImGui.TableSetupColumn("Time (ms)"u8);
+        ImGui.TableSetupColumn("Operation"u8);
+        ImGui.TableSetupColumn("Thread"u8);
+        ImGui.TableSetupColumn("Boundary"u8);
+        ImGui.TableSetupColumn("Snapshot"u8);
+        ImGui.TableSetupColumn("Age (ms)"u8);
+        ImGui.TableSetupColumn("Outcome"u8);
+        ImGui.TableHeadersRow();
+        var scale = 1000d / data.Frequency;
+        ImGuiClip.ClippedDraw(data.Snapshots, row =>
+        {
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"{(row.StartTick - data.StartTick) * scale:F3}");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"#{row.OperationId}");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"T{row.ThreadId}");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.Kind == FrameTimingRecordKind.Publication ? "Publication"u8 : "Replay entry"u8);
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.SnapshotId is { } snapshot ? $"#{snapshot}" : "Unknown");
+            DrawStatistic(row.SnapshotAgeTicks * scale);
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(OutcomeLabel(row.Outcome));
+        }, -1f);
+    }
+
+    private static void DrawContributorStatistics(FrameTimingDetailProjection data)
+    {
+        if (data.Distributions.IsEmpty)
+            return;
+
+        ImGui.TextWrapped("Contributor measurements in ms with both endpoints in range. Elapsed spans include children. Queue delay runs from request entry to execution or promotion. Secondary age starts at UI finalization in the same Step."u8);
+        ImGui.TextWrapped("The final columns describe the maximum sample. Scan values show ranges and commands. Geometry copy values show vertices and indices. Readback copy counts bytes."u8);
+        using var table = ImRaii.Table(
+            "Contributor distributions"u8, 13, TableFlags | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
+            new Vector2(0, (2 + Math.Min(data.Distributions.Length, 8)) * ImGui.GetTextLineHeightWithSpacing()),
+            Math.Max(ImGui.GetContentRegionAvail().X, 147 * ImGui.GetFontSize()));
+        if (!table)
+            return;
+
+        ImGui.TableSetupScrollFreeze(1, 1);
+        ImGui.TableSetupColumn("Boundary"u8);
+        ImGui.TableSetupColumn("Measurement"u8);
+        ImGui.TableSetupColumn("Pass"u8);
+        ImGui.TableSetupColumn("Owner / load"u8);
+        ImGui.TableSetupColumn("Result"u8);
+        SetupDistributionColumns();
+        ImGui.TableSetupColumn("Op / parent / thread"u8);
+        ImGui.TableSetupColumn("Ordinal / layer"u8);
+        ImGui.TableSetupColumn("Value / count"u8);
+        ImGui.TableHeadersRow();
+        ImGuiClip.ClippedDraw(data.Distributions, series =>
+        {
+            var row = series.Longest;
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.Phase.ToString());
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(series.Measurement.ToString());
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.Pass == DetailPass.Unknown ? "—" : row.Pass.ToString());
+            ImGui.TableNextColumn();
+            var owner = OwnerLabel(data, row.Owner);
+            ImGui.TextUnformatted(row.Owner > 0 ? $"{owner} / {data.Owners[row.Owner - 1].Generation}" : owner);
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.Result.ToString());
+            DrawDistributionColumns(series.Statistics);
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"#{row.Id} / {row.ParentId} / T{row.ThreadId}");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"{row.Ordinal} / {row.Layer}");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"{row.Value} / {row.Count}");
+        }, -1f);
+    }
+
+    private static string OwnerLabel(FrameTimingDetailProjection data, int owner) => owner switch
+    {
+        -3 => "Unloaded",
+        -2 => "Unmapped",
+        -1 => "Ambiguous",
+        0 => "Unknown",
+        _ => data.Owners[owner - 1].Label.Replace('\r', ' ').Replace('\n', ' '),
+    };
+
+    private void DrawContributorSelection()
+    {
+        var popupId = "Select contributor probes"u8;
+        if (ImGui.Button("Contributor probes"u8))
+            ImGui.OpenPopup(popupId);
+        ImGui.SameLine();
+        if (this.captureDetails == DetailGroup.None)
+        {
+            ImGui.TextDisabled("Off"u8);
+        }
+        else
+        {
+            var perCycle = DetailBuffer.Capacity / ((double)this.captureExpectedCyclesPerSecond * this.captureDurationSeconds);
+            ImGui.TextWrapped($"{this.captureDetails} · {DetailBuffer.Capacity:N0} operations · ~{perCycle:F1} per cycle fit the timed window");
+            if (this.controller.FrozenCapture?.DetailView is { RecordCount: > 0, Dropped: 0, Pending: 0 } prior && prior.Groups == this.captureDetails)
+            {
+                var duration = (prior.CutoffTick - prior.StartTick) / (double)prior.Frequency;
+                var estimate = duration * DetailBuffer.Capacity / (prior.RecordCount + (double)prior.Evicted);
+                if (estimate < this.captureDurationSeconds)
+                    ImGui.TextWrapped($"At the last capture's rate, detail history holds about {estimate:F1} s. Reduce the selected probes or shorten the timed run.");
+            }
+        }
+
+        using var popup = ImRaii.Popup(popupId);
+        if (!popup)
+            return;
+
+        if (ImGui.Button("Off"u8))
+            this.captureDetails = DetailGroup.None;
+        ImGui.SameLine();
+        if (ImGui.Button("Core"u8))
+            this.captureDetails = DetailGroup.Core;
+        ImGui.SameLine();
+        if (ImGui.Button("All"u8))
+            this.captureDetails = DetailGroup.All;
+        ImGui.Separator();
+        using (ImRaii.Disabled((this.captureDetails & ~DetailGroup.Construction) != 0))
+            Toggle("Construction and replay"u8, DetailGroup.Construction);
+        Toggle("Plugin Draw and Update"u8, DetailGroup.Plugins);
+        Toggle("Renderer and callbacks"u8, DetailGroup.Renderer);
+        Toggle("Synchronization"u8, DetailGroup.Synchronization);
+        Toggle("Queue latency"u8, DetailGroup.Queue);
+        Toggle("Secondary viewport freshness"u8, DetailGroup.Secondary);
+        Toggle("Readbacks"u8, DetailGroup.Readback);
+        Toggle("Blur"u8, DetailGroup.Blur);
+        Toggle("Resource retirement"u8, DetailGroup.Retirement);
+        using var wrap = ImRaii.TextWrapPos(28 * ImGui.GetFontSize());
+        ImGui.TextUnformatted("All groups include construction and replay. Probes add overhead during capture. High callback counts shorten detail history independently of Summary."u8);
+        if (ImGui.Button("Done"u8))
+            ImGui.CloseCurrentPopup();
+
+        void Toggle(ReadOnlySpan<byte> label, DetailGroup group)
+        {
+            var enabled = (this.captureDetails & group) != 0;
+            if (ImGui.Checkbox(label, ref enabled))
+                this.captureDetails = enabled ? this.captureDetails | group | DetailGroup.Construction : this.captureDetails & ~group;
+        }
+    }
+}

@@ -53,6 +53,12 @@ internal enum FrameTimingComparisonLimit
 
     /// <summary>The operator workload or machine notes differ.</summary>
     OperatorNotesDiffer,
+
+    /// <summary>The selected contributor probes differ.</summary>
+    ContributorGroupsDiffer,
+
+    /// <summary>Contributor observations or owner mappings are incomplete in at least one capture.</summary>
+    IncompleteContributorCoverage,
 }
 
 /// <summary>The boundary and thread of an entry without a retained completion.</summary>
@@ -154,6 +160,9 @@ internal sealed record FrameTimingComparisonMetadata(
 {
     /// <summary>Gets the compact cutoff evidence retained after releasing the raw records.</summary>
     internal FrameTimingRecovery Recovery { get; init; } = FrameTimingRecovery.Empty;
+
+    /// <summary>Gets bounded contributor evidence when captured, independent of Summary coverage.</summary>
+    internal FrameTimingDetailProjection? Details { get; init; }
 }
 
 /// <summary>The immutable comparison input for one capture.</summary>

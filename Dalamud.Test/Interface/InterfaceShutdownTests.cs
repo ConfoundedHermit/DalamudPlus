@@ -815,8 +815,8 @@ public class InterfaceShutdownTests
                 this.SetField(name, value);
             }
 
-            this.SetField("frameRetireActions", new List<Action>());
-            this.SetField("pendingRetireQueue", new ConcurrentQueue<Action>());
+            this.SetField("frameRetireActions", new List<InterfaceManager.Retirement>());
+            this.SetField("pendingRetireQueue", new ConcurrentQueue<InterfaceManager.Retirement>());
             this.SetField("backend", new RecordingBackend(onBackendDispose));
         }
 

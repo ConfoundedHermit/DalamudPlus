@@ -18,6 +18,7 @@ using Dalamud.Interface.ManagedFontAtlas.Internals;
 using Dalamud.Interface.Utility;
 using Dalamud.Plugin.Internal.Types;
 using Dalamud.Utility;
+using Dalamud.Utility.Timing;
 
 using Serilog;
 
@@ -325,9 +326,14 @@ public sealed class UiBuilder : IDisposable, IUiBuilder
             this.hitchDetector = new HitchDetector($"UiBuilder({namespaceName})", this.configuration.UiBuilderHitch);
             this.namespaceName = namespaceName;
             this.plugin = plugin;
+            this.TimingOwner = new(plugin.InternalName);
 
             this.interfaceManager.Draw += this.OnDraw;
-            this.scopedFinalizer.Add(() => this.interfaceManager.Draw -= this.OnDraw);
+            this.scopedFinalizer.Add(() =>
+            {
+                this.TimingOwner.Unload();
+                this.interfaceManager.Draw -= this.OnDraw;
+            });
 
             this.interfaceManager.ResizeBuffers += this.OnResizeBuffers;
             this.scopedFinalizer.Add(() => this.interfaceManager.ResizeBuffers -= this.OnResizeBuffers);
@@ -591,6 +597,9 @@ public sealed class UiBuilder : IDisposable, IUiBuilder
     /// <summary> Gets draw statistics for this plugin. </summary>
     internal PluginDrawStatistics PluginDrawStatistics { get; } = new();
 
+    /// <summary>Gets this load's registration identity, also used by the scoped Framework service.</summary>
+    internal PluginTimingOwner TimingOwner { get; }
+
     /// <summary>
     /// Gets a value indicating whether this UiBuilder has a configuration UI registered.
     /// </summary>
@@ -736,13 +745,26 @@ public sealed class UiBuilder : IDisposable, IUiBuilder
         this.ShowUi?.InvokeSafely();
     }
 
+    /// <summary>Records suppression without claiming that any Draw handler ran.</summary>
+    internal void RecordSuppressedDraw()
+    {
+        if (!FrameTimingDetail.Enabled(DetailGroup.Plugins))
+            return;
+
+        using var dispatch = FrameTimingDetail.BeginPlugin(DetailPhase.PluginDraw, this.TimingOwner.Identity);
+        dispatch.End(DetailResult.Suppressed);
+    }
+
     private void OnDraw()
     {
         this.hitchDetector.Start();
 
         var gameGui = Service<GameGui>.GetNullable();
         if (gameGui == null)
+        {
+            this.RecordSuppressedDraw();
             return;
+        }
 
         if ((UiHideState.GameUiHidden && this.configuration.ToggleUiHide &&
              !(this.DisableUserUiHide || this.DisableAutomaticUiHide)) ||
@@ -751,6 +773,7 @@ public sealed class UiBuilder : IDisposable, IUiBuilder
             (UiHideState.GPosing && this.configuration.ToggleUiHideDuringGpose &&
              !(this.DisableGposeUiHide || this.DisableAutomaticUiHide)))
         {
+            this.RecordSuppressedDraw();
             if (!this.lastFrameUiHideState)
             {
                 this.lastFrameUiHideState = true;
@@ -766,17 +789,27 @@ public sealed class UiBuilder : IDisposable, IUiBuilder
             this.ShowUi?.InvokeSafely();
         }
 
+        this.DrawFrame();
+        this.hitchDetector.Stop();
+    }
+
+    private void DrawFrame()
+    {
         if (DoStats) this.PluginDrawStatistics.StartUpdate();
 
         if (this.hasErrorWindow)
         {
+            this.RecordSuppressedDraw();
             this.DrawErrorWindow();
         }
         else
         {
             try
             {
-                this.Draw?.Invoke();
+                if (FrameTimingDetail.Enabled(DetailGroup.Plugins))
+                    this.DrawWithTiming(this.Draw);
+                else
+                    this.Draw?.Invoke();
             }
             catch (Exception ex)
             {
@@ -789,8 +822,22 @@ public sealed class UiBuilder : IDisposable, IUiBuilder
         this.FrameCount++;
 
         if (DoStats) this.PluginDrawStatistics.EndUpdate();
+    }
 
-        this.hitchDetector.Stop();
+    private void DrawWithTiming(Action? handlers)
+    {
+        // Enumerate one immutable multicast snapshot. A throw unwinds both probes before the existing
+        // error boundary and still prevents all later callbacks in this dispatch.
+        using var dispatch = FrameTimingDetail.BeginPlugin(DetailPhase.PluginDraw, this.TimingOwner.Identity);
+        var ordinal = 0;
+        foreach (var handler in Delegate.EnumerateInvocationList(handlers))
+        {
+            using var invocation = FrameTimingDetail.BeginPlugin(DetailPhase.PluginDrawHandler, this.TimingOwner.Identity, ordinal++);
+            handler();
+            invocation.End(DetailResult.Completed);
+        }
+
+        dispatch.End(ordinal == 0 ? DetailResult.NoHandler : DetailResult.Completed, count: ordinal);
     }
 
     private void DrawErrorWindow()

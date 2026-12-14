@@ -29,7 +29,11 @@ internal readonly record struct FrameTimingCaptureStatus(
 
 /// <summary>Settings fixed when a capture is armed. A null duration selects a manual capture.</summary>
 internal sealed record FrameTimingCaptureOptions(
-    TimeSpan LeadIn, TimeSpan? Duration, FrameTimingCaptureSettings Settings, FrameTimingCaptureNotes Notes);
+    TimeSpan LeadIn, TimeSpan? Duration, FrameTimingCaptureSettings Settings, FrameTimingCaptureNotes Notes)
+{
+    /// <summary>Gets the optional selection for this capture only. The file stores it with the detail bounds.</summary>
+    internal DetailGroup Details { get; init; }
+}
 
 /// <summary>Defines the tick arithmetic shared by capture timing and file validation.</summary>
 internal static class FrameTimingCaptureTicks
@@ -113,6 +117,12 @@ internal sealed record FrameTimingFrozenCapture(
 
     /// <summary>Gets the recorder's identity for this capture, or zero for a capture not frozen by the recorder.</summary>
     internal long Identity { get; init; }
+
+    /// <summary>Gets the independently bounded contributor evidence, if requested.</summary>
+    internal FrameTimingDetails? Details { get; init; }
+
+    /// <summary>Gets the compact analysis prepared by the freeze worker.</summary>
+    internal FrameTimingDetailProjection? DetailView { get; init; }
 
     /// <summary>Gets the open operations and coverage at the accepted cutoff.</summary>
     internal FrameTimingRecovery Recovery => this.Summary.Recovery;

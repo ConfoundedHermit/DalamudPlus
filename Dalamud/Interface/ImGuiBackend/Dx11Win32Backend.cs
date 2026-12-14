@@ -29,6 +29,8 @@ namespace Dalamud.Interface.ImGuiBackend;
     Justification = "Multiple fixed/using scopes")]
 internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 {
+    private static int nextGuardId;
+    private readonly uint guardId = unchecked((uint)Interlocked.Increment(ref nextGuardId));
     private readonly Dx11Renderer imguiRenderer;
     private readonly Win32InputHandler imguiInput;
     private readonly bool enableMultithreadProtection;
@@ -44,6 +46,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private readonly Lock renderLock = new();
     private readonly ReaderWriterLockSlim drawDataLock = new(LockRecursionPolicy.NoRecursion);
     private readonly DrawDataSnapshot snapshot = new();
+    private int renderDepth;
 
     // Owned native contexts and initialized companion bindings.
     private ImGuiContextPtr imguiContext;
@@ -272,61 +275,10 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     /// <inheritdoc/>
     public bool TryReadViewportBackBuffer(uint viewportId, Action<nint> reader)
     {
-        if (this.IsResizeInProgress)
-            return false;
-
-        using (new DeviceLock(this))
-        using (this.renderLock.EnterScope())
-        {
-            this.drawDataLock.EnterReadLock();
-            try
-            {
-                if (this.IsResizeInProgress)
-                    return false;
-
-                // The surrounding presentation/framework transaction excludes live ImGui platform mutations.
-                var viewports = ImGui.GetPlatformIO().Viewports;
-                for (var i = 0; i < viewports.Size; i++)
-                {
-                    var viewport = viewports[i];
-                    if (viewport.ID != viewportId)
-                        continue;
-
-                    using var texture = i == 0
-                                            ? GetMainViewportBackBuffer()
-                                            : this.imguiRenderer.GetViewportBackBuffer((nint)viewport.RendererUserData);
-                    reader((nint)texture.Get());
-                    return true;
-                }
-
-                throw new ArgumentOutOfRangeException(nameof(viewportId), viewportId, "Could not find a viewport with the given ID.");
-            }
-            finally
-            {
-                this.drawDataLock.ExitReadLock();
-            }
-        }
-
-        static ComPtr<ID3D11Texture2D> GetMainViewportBackBuffer()
-        {
-            // Middleware can make the effective display chain differ from the raw game swap chain.
-            var texture = default(ComPtr<ID3D11Texture2D>);
-            try
-            {
-                fixed (Guid* piid = &IID.IID_ID3D11Texture2D)
-                {
-                    SwapChainHelper.GameDisplaySwapChain->GetBuffer(0, piid, (void**)texture.GetAddressOf())
-                        .ThrowOnError();
-                }
-
-                return texture;
-            }
-            catch
-            {
-                texture.Dispose();
-                throw;
-            }
-        }
+        using var readback = FrameTimingDetail.Begin(DetailPhase.ViewportReadback, DetailGroup.Readback, target: viewportId);
+        var read = this.TryReadViewportBackBufferCore(viewportId, reader);
+        readback.End(read ? DetailResult.Completed : DetailResult.Skipped);
+        return read;
     }
 
     /// <inheritdoc/>
@@ -337,17 +289,10 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         Interlocked.Increment(ref this.resizeRequests);
         try
         {
-            this.drawDataLock.EnterWriteLock();
-            try
-            {
-                // Deferred resources survive resize because an already-started Step can still use them.
-                this.hasSnapshot = false;
-                Interlocked.Increment(ref this.resizeGeneration);
-            }
-            finally
-            {
-                this.drawDataLock.ExitWriteLock();
-            }
+            using var writer = new SnapshotLock(this, write: true);
+            // Deferred resources survive resize because an already-started Step can still use them.
+            this.hasSnapshot = false;
+            Interlocked.Increment(ref this.resizeGeneration);
         }
         catch
         {
@@ -362,32 +307,18 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     public void OnPreResize()
     {
         using var deviceLock = new DeviceLock(this);
-        this.drawDataLock.EnterWriteLock();
-        try
-        {
-            this.imguiRenderer.OnPreResize();
-        }
-        finally
-        {
-            this.drawDataLock.ExitWriteLock();
-        }
+        using var writer = new SnapshotLock(this, write: true);
+        this.imguiRenderer.OnPreResize();
     }
 
     /// <inheritdoc/>
     public void OnPostResize(int newWidth, int newHeight)
     {
         using var deviceLock = new DeviceLock(this);
-        this.drawDataLock.EnterWriteLock();
-        try
-        {
-            this.imguiRenderer.OnPostResize(newWidth, newHeight);
-            this.targetWidth = newWidth;
-            this.targetHeight = newHeight;
-        }
-        finally
-        {
-            this.drawDataLock.ExitWriteLock();
-        }
+        using var writer = new SnapshotLock(this, write: true);
+        this.imguiRenderer.OnPostResize(newWidth, newHeight);
+        this.targetWidth = newWidth;
+        this.targetHeight = newHeight;
     }
 
     /// <inheritdoc/>
@@ -431,6 +362,58 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
                 return false;
 
             return u1.Get() == u2.Get();
+        }
+    }
+
+    private bool TryReadViewportBackBufferCore(uint viewportId, Action<nint> reader)
+    {
+        if (this.IsResizeInProgress)
+            return false;
+
+        using (new DeviceLock(this))
+        using (new FrameTimingRenderLock(this.renderLock, ref this.renderDepth, this.guardId))
+        using (new SnapshotLock(this, write: false))
+        {
+            if (this.IsResizeInProgress)
+                return false;
+
+            // The surrounding presentation/framework transaction excludes live ImGui platform mutations.
+            var viewports = ImGui.GetPlatformIO().Viewports;
+            for (var i = 0; i < viewports.Size; i++)
+            {
+                var viewport = viewports[i];
+                if (viewport.ID != viewportId)
+                    continue;
+
+                using var texture = i == 0
+                                        ? GetMainViewportBackBuffer()
+                                        : this.imguiRenderer.GetViewportBackBuffer((nint)viewport.RendererUserData);
+                reader((nint)texture.Get());
+                return true;
+            }
+
+            throw new ArgumentOutOfRangeException(nameof(viewportId), viewportId, "Could not find a viewport with the given ID.");
+        }
+
+        static ComPtr<ID3D11Texture2D> GetMainViewportBackBuffer()
+        {
+            // Middleware can make the effective display chain differ from the raw game swap chain.
+            var texture = default(ComPtr<ID3D11Texture2D>);
+            try
+            {
+                fixed (Guid* piid = &IID.IID_ID3D11Texture2D)
+                {
+                    SwapChainHelper.GameDisplaySwapChain->GetBuffer(0, piid, (void**)texture.GetAddressOf())
+                        .ThrowOnError();
+                }
+
+                return texture;
+            }
+            catch
+            {
+                texture.Dispose();
+                throw;
+            }
         }
     }
 
@@ -499,8 +482,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         // Native factory hooks may acquire the device lock, so enter it first to preserve lock ordering.
         using var deviceLock = new DeviceLock(this, step.Begin(FrameTimingSpan.StepDeviceGuard));
         using var writer = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.StepWriterGuard));
-        this.drawDataLock.EnterWriteLock();
-        try
+        using (new SnapshotLock(this, write: true))
         {
             writer.End();
 
@@ -526,7 +508,14 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
             // NvPresent may present a single game frame more than once, including on worker threads.
             if (this.enableMultithreadProtection)
+            {
                 this.imguiRenderer.CaptureCallbacks(new ImDrawDataPtr(this.snapshot.Handle));
+            }
+            else if (FrameTimingDetail.Enabled(DetailGroup.Renderer))
+            {
+                using var skipped = FrameTimingDetail.Begin(DetailPhase.CaptureCallbacks, DetailGroup.Renderer);
+                skipped.End(DetailResult.Skipped);
+            }
 
             // Keep live secondary draw data and its resources stable through presentation.
             var secondary = step.Begin(FrameTimingSpan.SecondaryWork);
@@ -537,14 +526,27 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
                 {
                     var viewport = viewports[i];
 
+                    // Secondary draw data belongs to this Step, even if main publication subsequently fails.
+                    using var submission = FrameTimingDetail.Enabled(DetailGroup.Secondary)
+                                               ? FrameTimingDetail.Begin(
+                                                   DetailPhase.SecondaryViewport, DetailGroup.Secondary,
+                                                   pass: DetailPass.Secondary, ordinal: i, target: viewport.ID)
+                                               : default;
                     if ((viewport.Flags & ImGuiViewportFlags.Minimized) != 0)
+                    {
+                        submission.End(DetailResult.Skipped);
                         continue;
+                    }
 
                     var rendererUserData = (nint)viewport.RendererUserData;
                     if (rendererUserData == nint.Zero)
+                    {
+                        submission.End(DetailResult.Skipped);
                         continue;
+                    }
 
                     this.imguiRenderer.RenderViewport(rendererUserData, viewport.DrawData, secondary);
+                    submission.End();
                 }
 
                 secondaryWork.End();
@@ -572,10 +574,6 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
             return FrameTimingOutcome.Completed;
         }
-        finally
-        {
-            this.drawDataLock.ExitWriteLock();
-        }
     }
 
     private FrameTimingOutcome MeasureRender(FrameTimingProbe render)
@@ -595,7 +593,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         const FrameTimingTarget target = FrameTimingTarget.Display;
         using var deviceLock = new DeviceLock(this, render.Begin(FrameTimingSpan.ReplayDeviceGuard), target);
         using var renderGuard = new FrameTimingSpanScope(render.Begin(FrameTimingSpan.ReplayRenderGuard), target);
-        using var renderLock = this.renderLock.EnterScope();
+        using var renderLock = new FrameTimingRenderLock(this.renderLock, ref this.renderDepth, this.guardId);
         renderGuard.End();
 
         // Resize may have been announced while waiting for the graphics locks.
@@ -604,8 +602,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
         // Hold the main snapshot stable for the complete render pass.
         using var reader = new FrameTimingSpanScope(render.Begin(FrameTimingSpan.ReplayReaderGuard), target);
-        this.drawDataLock.EnterReadLock();
-        try
+        using (new SnapshotLock(this, write: false))
         {
             reader.End();
 
@@ -620,25 +617,14 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
                 new ImDrawDataPtr(this.snapshot.Handle), render, this.snapshotTiming, FrameTimingRecorder.Instance);
             return FrameTimingOutcome.Completed;
         }
-        finally
-        {
-            this.drawDataLock.ExitReadLock();
-        }
     }
 
     private void EndResize()
     {
-        this.drawDataLock.EnterWriteLock();
-        try
-        {
-            // Reject construction that began anywhere within this scope, even if no capture was attempted then.
-            Interlocked.Increment(ref this.resizeGeneration);
-            Interlocked.Decrement(ref this.resizeRequests);
-        }
-        finally
-        {
-            this.drawDataLock.ExitWriteLock();
-        }
+        using var writer = new SnapshotLock(this, write: true);
+        // Reject construction that began anywhere within this scope, even if no capture was attempted then.
+        Interlocked.Increment(ref this.resizeGeneration);
+        Interlocked.Decrement(ref this.resizeRequests);
     }
 
     private void ReleaseUnmanagedResources()
@@ -718,9 +704,45 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             ImPlot.SetImGuiContext(context);
     }
 
+    private readonly ref struct SnapshotLock
+    {
+        private readonly ReaderWriterLockSlim gate;
+        private readonly bool write;
+        private readonly DetailScope hold;
+
+        public SnapshotLock(Dx11Win32Backend backend, bool write)
+        {
+            this.gate = backend.drawDataLock;
+            this.write = write;
+            using var wait = FrameTimingDetail.Begin(
+                write ? DetailPhase.SnapshotWriteWait : DetailPhase.SnapshotReadWait,
+                DetailGroup.Synchronization, ordinal: 1, target: backend.guardId);
+            if (write)
+                this.gate.EnterWriteLock();
+            else
+                this.gate.EnterReadLock();
+            wait.End();
+
+            // ReaderWriterLockSlim disallows recursion for this backend.
+            this.hold = FrameTimingDetail.Begin(
+                write ? DetailPhase.SnapshotWriteHold : DetailPhase.SnapshotReadHold,
+                DetailGroup.Synchronization, ordinal: 1, target: backend.guardId);
+        }
+
+        public void Dispose()
+        {
+            if (this.write)
+                this.gate.ExitWriteLock();
+            else
+                this.gate.ExitReadLock();
+            this.hold.End();
+        }
+    }
+
     private readonly ref struct DeviceLock
     {
         private readonly ID3D11Multithread* multithread;
+        private readonly DetailScope hold;
 
         public DeviceLock(
             Dx11Win32Backend backend,
@@ -729,18 +751,35 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         {
             using var acquisition = new FrameTimingSpanScope(probe, target);
             this.multithread = backend.deviceMultithread.Get();
+            // Middleware may own the native gate on entry. Never infer a recursion depth
+            // or an outside holder from these observations alone.
+            using var wait = FrameTimingDetail.Begin(DetailPhase.DeviceEnter, DetailGroup.Synchronization, target: backend.guardId);
             if (this.multithread is null)
             {
+                wait.End(DetailResult.Unavailable);
                 acquisition.End(FrameTimingOutcome.Skipped);
                 return;
             }
 
             this.multithread->Enter();
+            wait.End();
+            this.hold = FrameTimingDetail.Begin(DetailPhase.DeviceHold, DetailGroup.Synchronization, target: backend.guardId);
 
             // ReShade may restore temporary protection after backend initialization. Reassert the NvPresent
             // policy before context use and remember disabled-to-enabled transitions for disposal.
-            if (backend.enableMultithreadProtection && !this.multithread->SetMultithreadProtected(BOOL.TRUE))
-                backend.restoreMultithreadProtection = true;
+            using var protection = FrameTimingDetail.Begin(
+                DetailPhase.DeviceProtection, DetailGroup.Synchronization, target: backend.guardId);
+            if (backend.enableMultithreadProtection)
+            {
+                var wasProtected = this.multithread->SetMultithreadProtected(BOOL.TRUE);
+                if (!wasProtected)
+                    backend.restoreMultithreadProtection = true;
+                protection.End(value: wasProtected ? 1 : 0);
+            }
+            else
+            {
+                protection.End(DetailResult.Bypassed);
+            }
 
             acquisition.End();
         }
@@ -748,7 +787,10 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         public void Dispose()
         {
             if (this.multithread is not null)
+            {
                 this.multithread->Leave();
+                this.hold.End();
+            }
         }
     }
 

@@ -33,7 +33,7 @@ namespace Dalamud.Test.Interface;
 /// Verifies window-thread secondary presentation and main-viewport worker replay.
 /// </summary>
 [Collection("Native framework render synchronization")]
-public class SecondaryViewportPresentationTests
+public partial class SecondaryViewportPresentationTests
 {
     private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(10);

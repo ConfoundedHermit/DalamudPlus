@@ -4,6 +4,7 @@ using System.Reflection;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
 using Dalamud.Utility;
+using Dalamud.Utility.Timing;
 
 using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
@@ -36,18 +37,32 @@ internal unsafe partial class Dx11Renderer
     /// <param name="data">The main snapshot, stable through its last presentation.</param>
     public void CaptureCallbacks(ImDrawDataPtr data)
     {
+        using var capture = FrameTimingDetail.Begin(DetailPhase.CaptureCallbacks, DetailGroup.Renderer);
         this.callbackLayerCount = 0;
         this.callbackGeometryUploaded = false;
-        if (Environment.TickCount64 < this.retryCaptureAt || !data.Valid || data.DisplaySize.X <= 0 || data.DisplaySize.Y <= 0)
+        if (Environment.TickCount64 < this.retryCaptureAt)
+        {
+            capture.End(DetailResult.Deferred);
             return;
+        }
 
+        if (!data.Valid || data.DisplaySize.X <= 0 || data.DisplaySize.Y <= 0)
+        {
+            capture.End(DetailResult.Invalid);
+            return;
+        }
+
+        using var scan = FrameTimingDetail.Begin(DetailPhase.ScanCallbacks, DetailGroup.Renderer);
+        var scanned = 0;
         var range = 0;
         var lastCapturedRange = -1;
         for (var i = 0; i < data.CmdListsCount; i++)
         {
             var commands = data.Handle->CmdLists[i]->CmdBuffer;
-            foreach (ref readonly var cmd in new ReadOnlySpan<ImDrawCmd>(commands.Data, commands.Size))
+            var list = new ReadOnlySpan<ImDrawCmd>(commands.Data, commands.Size);
+            for (var j = 0; j < list.Length; j++)
             {
+                ref readonly var cmd = ref list[j];
                 if ((nint)cmd.UserCallback == (nint)CustomImDrawCallbackEnum.Blur)
                 {
                     range++;
@@ -59,6 +74,8 @@ internal unsafe partial class Dx11Renderer
                     {
                         // Preserve direct replay if this frame exceeds the budget, before consuming any callbacks.
                         this.callbackLayerCount = 0;
+                        scan.End(DetailResult.LayerLimit, value: range + 1, count: scanned + j + 1);
+                        capture.End(DetailResult.LayerLimit);
                         return;
                     }
 
@@ -66,24 +83,41 @@ internal unsafe partial class Dx11Renderer
                     this.callbackLayers[this.callbackLayerCount++].Range = range;
                 }
             }
+
+            scanned += list.Length;
         }
 
+        scan.End(DetailResult.Completed, value: range + 1, count: scanned);
         if (this.callbackLayerCount == 0)
+        {
+            capture.End(DetailResult.NoCallbacks);
             return;
+        }
 
         // Fall back before invoking any callbacks. Avoid retrying large allocations on every Step.
-        if (!this.TryPrepareCallbackLayers(data.DisplaySize))
+        var pass = range == 0 ? DetailPass.CaptureWhole : DetailPass.CaptureSegmented;
+        using var prepare = FrameTimingDetail.Begin(DetailPhase.PrepareLayers, DetailGroup.Renderer, pass);
+        var prepared = this.TryPrepareCallbackLayers(data.DisplaySize, pass);
+        prepare.End(prepared ? DetailResult.Completed : DetailResult.Failed, count: this.callbackLayerCount);
+        if (!prepared)
         {
             this.DeferCallbackCapture();
+            capture.End(DetailResult.ResourceFallback);
             return;
         }
 
         this.wholeFrameLayer = range == 0;
+        using var render = FrameTimingDetail.Begin(DetailPhase.CaptureRender, DetailGroup.Renderer, pass);
         this.RenderDrawDataInternal(null, null, data, false, CallbackPass.Capture);
+        // An allocation failure during upload revokes the layers before any callback executes.
+        var result = this.callbackLayerCount == 0 ? DetailResult.GeometryFallback : DetailResult.Completed;
+        render.End(result, count: this.callbackLayerCount);
+        capture.End(result, count: this.callbackLayerCount);
     }
 
-    private bool TryPrepareCallbackLayers(Vector2 displaySize)
+    private bool TryPrepareCallbackLayers(Vector2 displaySize, DetailPass pass)
     {
+        using var shaderTiming = FrameTimingDetail.Begin(DetailPhase.LayerShader, DetailGroup.Renderer, pass);
         if (this.makeStraightShader.IsEmpty())
         {
             var name = typeof(DrawListTextureWrap.Renderer).FullName!.Replace('+', '.');
@@ -96,11 +130,17 @@ internal unsafe partial class Dx11Renderer
                 if (this.device.Get()->CreatePixelShader(code, (nuint)bytes.Length, null, shader).FAILED)
                     return false;
             }
+
+            shaderTiming.End(DetailResult.Created);
+        }
+        else
+        {
+            shaderTiming.End(DetailResult.Reused);
         }
 
         for (var i = 0; i < this.callbackLayerCount; i++)
         {
-            if (!this.callbackLayers[i].TryEnsure(this.device, displaySize))
+            if (!this.callbackLayers[i].TryEnsure(this.device, displaySize, pass, i))
                 return false;
         }
 
@@ -121,8 +161,9 @@ internal unsafe partial class Dx11Renderer
             layer.Dispose();
     }
 
-    private void CompositeLayer(ImDrawDataPtr data, ID3D11ShaderResourceView* source)
+    private void CompositeLayer(ImDrawDataPtr data, ID3D11ShaderResourceView* source, DetailPass pass, int layer)
     {
+        using var composite = FrameTimingDetail.Begin(DetailPhase.CompositeLayer, DetailGroup.Renderer, pass, layer: layer);
         // Drawing onto transparent black accumulates premultiplied color. Convert back to straight
         // alpha for the existing ImGui blend state, without sampling or retaining the game frame.
         var ctx = this.context.Get();
@@ -133,6 +174,7 @@ internal unsafe partial class Dx11Renderer
         ctx->PSSetShader(this.makeStraightShader, null, 0);
         ctx->PSSetShaderResources(0, 1, &source);
         ctx->Draw(3, 0);
+        composite.End(DetailResult.Completed, count: 1);
     }
 
     private struct CallbackLayer : IDisposable
@@ -142,10 +184,14 @@ internal unsafe partial class Dx11Renderer
         public ComPtr<ID3D11ShaderResourceView> Source;
         private Vector2 size;
 
-        public bool TryEnsure(ID3D11Device* device, Vector2 displaySize)
+        public bool TryEnsure(ID3D11Device* device, Vector2 displaySize, DetailPass pass, int layer)
         {
+            using var resource = FrameTimingDetail.Begin(DetailPhase.LayerResource, DetailGroup.Renderer, pass, layer: layer);
             if (this.size == displaySize)
+            {
+                resource.End(DetailResult.Reused);
                 return true;
+            }
 
             this.Dispose();
             var desc = new D3D11_TEXTURE2D_DESC
@@ -171,6 +217,7 @@ internal unsafe partial class Dx11Renderer
             }
 
             this.size = displaySize;
+            resource.End(DetailResult.Created);
             return true;
         }
 

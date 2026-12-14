@@ -13,16 +13,18 @@ using System.Threading;
 namespace Dalamud.Utility.Timing;
 
 /// <summary>A versioned, streaming capture file for recorder exports and saved comparisons.</summary>
-internal static class FrameTimingCaptureFile
+internal static partial class FrameTimingCaptureFile
 {
     /// <summary>The collector provenance of captures exported by this build.</summary>
-    internal const int CollectorVersion = 4;
+    internal const int CollectorVersion = 5;
 
     /// <summary>The aggregate byte limit for an imported capture.</summary>
     /// <remarks>
     /// The JSON writer emits at most 640 bytes per timing row and 128 for its single loss row, including CRLF.
     /// All 655,360 timing rows, 4,096 lead-in rows, the loss, the signature and a full 64 Ki-character
-    /// UTF-8 header fit below 403 MiB. The import limit also applies to unknown collectors.
+    /// UTF-8 header fit below 403 MiB. Collector 5 adds at most 655,360 detail records encoded in
+    /// 1,280 base64 blocks, plus 512 bounded owner labels (under 78 MiB together).
+    /// The import limit also applies to unknown collectors.
     /// </remarks>
     internal const long MaximumFileBytes = 512L * 1024 * 1024;
 
@@ -91,7 +93,8 @@ internal static class FrameTimingCaptureFile
             !summary.ReadValidated && summary.Cadence.All(static series => series.ReadValidated) ? true : null,
             summary.CadenceUncertainFromTick,
             cadenceUncertainty,
-            !summary.ReadValidated && summary.CompletionReadValidated ? true : null);
+            !summary.ReadValidated && summary.CompletionReadValidated ? true : null,
+            DetailHeader.FromCapture(capture));
         ValidateHeader(header);
 
         var temporaryCreated = false;
@@ -127,6 +130,14 @@ internal static class FrameTimingCaptureFile
                     {
                         WriteLine(record);
                     }
+                }
+
+                if (capture.Details is { } details)
+                {
+                    foreach (var owner in details.Owners)
+                        WriteLine(owner);
+
+                    WriteDetailBlocks(details.Records, WriteLine);
                 }
 
                 stream.Flush(flushToDisk: true);
@@ -206,6 +217,10 @@ internal static class FrameTimingCaptureFile
             throw new InvalidDataException($"Incompatible metric definitions (file {header.MetricVersion}, supported {MetricVersion}).");
         }
 
+        // Even without quoting, padding or any Summary rows, the declared blocks must fit.
+        if (header.Details is { } section && section.RecordCount * DetailRowBytes * 4L > length * 3)
+            throw new InvalidDataException("The declared contributor blocks exceed the capture file length.");
+
         var hasCollectorValidation = SupportsCollectorValidation(header.CollectorVersion);
         var nonCadenceLosses = ImmutableArray.CreateBuilder<FrameTimingRecordLoss>(header.NonCadenceLossCount);
         for (var i = 0; i < header.NonCadenceLossCount; i++)
@@ -250,6 +265,7 @@ internal static class FrameTimingCaptureFile
             records[i] = ReadRecord(lines, header.StartTick, header.CutoffTick);
         }
 
+        var details = ReadDetails(lines, header, out var detailIndex, cancellationToken);
         if (lines.TryReadLine(out _))
         {
             throw new InvalidDataException("Unexpected data after the last frame timing record.");
@@ -279,7 +295,7 @@ internal static class FrameTimingCaptureFile
             cadenceReadValidated,
             header.CadenceUncertainFromTick,
             header.CadenceUncertainty is { } bounds ? ImmutableArray.Create(bounds) : default,
-            cancellationToken, hasReplayEvidence: header.CollectorVersion == CollectorVersion,
+            cancellationToken, hasReplayEvidence: hasCollectorValidation && header.CollectorVersion >= 4,
             completionReadValidated: header.CompletionReadValidated == true);
         if (summary.CoverageComplete != header.CoverageComplete)
         {
@@ -289,8 +305,12 @@ internal static class FrameTimingCaptureFile
         cancellationToken.ThrowIfCancellationRequested();
         var entryOnlyQualification = FrameTimingCaptureQualification.Analyze(
             header.ArmedTick, summary, leadInEvidence, header.LeadInCoverageComplete, legacyAnalysisCarryover: false, cancellationToken);
+        var options = details is null ? header.Options : header.Options with { Details = details.Groups };
         var capture = new FrameTimingFrozenCapture(
-            header.Options, header.StopReason, summary, header.ArmedTick, leadInEvidence, header.LeadInCoverageComplete, entryOnlyQualification);
+            options, header.StopReason, summary, header.ArmedTick, leadInEvidence, header.LeadInCoverageComplete, entryOnlyQualification)
+        {
+            Details = details,
+        };
         if (unverifiedReplayInRange && entryOnlyQualification.Status == FrameTimingCaptureQualificationStatus.Qualified)
         {
             capture = capture with
@@ -316,6 +336,10 @@ internal static class FrameTimingCaptureFile
                     with { Reason = header.Qualification.Reason } != header.Qualification)
                 throw new InvalidDataException("Recorded closed-window qualification does not match the stored evidence.");
         }
+
+        // Reuse validation's operation positions without retaining the index in the imported capture.
+        if (details is not null)
+            capture = capture with { DetailView = FrameTimingDetailProjection.Create(details, summary, cancellationToken, detailIndex) };
 
         cancellationToken.ThrowIfCancellationRequested();
         return new(capture, header.CollectorVersion, HasReducedCollectorValidation: !hasCollectorValidation);
@@ -383,6 +407,7 @@ internal static class FrameTimingCaptureFile
             throw new InvalidDataException("Invalid frame timing capture metadata.");
         }
 
+        header.Details?.Validate(header);
         if (header.CadenceUncertainty is { } bounds)
         {
             if (bounds.Length == 0 || header.CadenceUncertainFromTick is not null || header.CadenceReadValidated != true)
@@ -1088,7 +1113,8 @@ internal static class FrameTimingCaptureFile
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? CadenceReadValidated = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? CadenceUncertainFromTick = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FrameTimingCadenceBound[]? CadenceUncertainty = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? CompletionReadValidated = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? CompletionReadValidated = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DetailHeader? Details = null);
 
     private sealed class DeclaredEnumNameConverterFactory : JsonConverterFactory
     {

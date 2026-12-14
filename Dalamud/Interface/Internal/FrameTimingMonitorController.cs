@@ -232,9 +232,11 @@ internal sealed class FrameTimingMonitorController
     /// <param name="notes">The operator's notes for the run.</param>
     /// <param name="expectedCyclesPerSecond">The callback rate used to plan timed storage, independent of the analysis target.</param>
     /// <param name="automaticExportPath">Optional destination to validate and bind to this timed run before arming.</param>
+    /// <param name="details">Contributor groups to record during this capture only.</param>
     internal void StartCapture(
         TimeSpan leadIn, TimeSpan? duration, double targetRate, FrameTimingCaptureNotes notes,
-        int expectedCyclesPerSecond = FrameTimingCaptureLimits.DefaultPlanningCyclesPerSecond, string? automaticExportPath = null)
+        int expectedCyclesPerSecond = FrameTimingCaptureLimits.DefaultPlanningCyclesPerSecond, string? automaticExportPath = null,
+        DetailGroup details = DetailGroup.None)
     {
         if (this.HasCaptureWork || this.IsComparingCaptures)
             return;
@@ -245,7 +247,7 @@ internal sealed class FrameTimingMonitorController
             try
             {
                 var settings = FrameTimingCaptureSettings.FromRuntime(targetRate, this.getOverlaySource());
-                var options = new FrameTimingCaptureOptions(leadIn, duration, settings, notes);
+                var options = new FrameTimingCaptureOptions(leadIn, duration, settings, notes) { Details = details };
                 if (!this.recorder.TryPrepareCapture(options, automaticExportPath, out var prepared, out var error))
                     return error ?? "Capture could not start.";
 

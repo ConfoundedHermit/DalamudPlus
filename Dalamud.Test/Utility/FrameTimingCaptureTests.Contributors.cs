@@ -1,0 +1,420 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+
+using Dalamud.Utility.Timing;
+
+using Xunit;
+
+namespace Dalamud.Test.Utility;
+
+public partial class FrameTimingCaptureTests
+{
+    public static IEnumerable<object[]> ContributorBoundaries() =>
+        Enum.GetValues<DetailPhase>().Where(phase => phase is not (DetailPhase.None or DetailPhase.Publication))
+            .Select(phase => new object[] { phase.ToString() });
+
+    [Theory]
+    [MemberData(nameof(ContributorBoundaries))]
+    public async Task ContributorReturnsFailuresAndStallsSurviveAutomaticRecovery(string name)
+    {
+        var phase = Enum.Parse<DetailPhase>(name);
+        var directory = Directory.CreateTempSubdirectory("contributor-");
+        var path = Path.Combine(directory.FullName, "blocked.frametime");
+        var clock = new CaptureClock();
+        var recorder = new FrameTimingRecorder(capacity: 16, captureCapacity: 32, captureClock: clock);
+        var options = ManualOptions with { Details = DetailGroup.All, Duration = TimeSpan.FromSeconds(60) };
+        Assert.True(recorder.SetEnabled(true));
+        Assert.True(recorder.TryStartCapture(options, out var error, automaticExportPath: path), error);
+
+        using var release = new ManualResetEventSlim();
+        var ready = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var worker = Task.Factory.StartNew(() =>
+        {
+            var root = recorder.Begin(FrameTimingSource.KernelPresent, FrameTimingSpan.KernelPresent, out _);
+            var step = root.Begin(FrameTimingSpan.Step);
+            try
+            {
+                using var slow = FrameTimingDetail.Begin(phase, DetailGroup.All, ordinal: 10);
+                clock.AdvanceTo(1025);
+                slow.End();
+                Assert.Throws<InvalidOperationException>((Action)(() =>
+                {
+                    using var failed = FrameTimingDetail.Begin(phase, DetailGroup.All, ordinal: 11);
+                    throw new InvalidOperationException();
+                }));
+
+                clock.AdvanceTo(59000);
+                using var stalled = FrameTimingDetail.Begin(phase, DetailGroup.All, ordinal: 12);
+                ready.SetResult(Environment.CurrentManagedThreadId);
+                Assert.True(release.Wait(Timeout));
+                stalled.End();
+            }
+            finally
+            {
+                step.End();
+                root.End();
+            }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+        try
+        {
+            var thread = await ready.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
+            CompleteUpdate(recorder, clock);
+            clock.AdvanceTo(61000);
+            var capture = await WaitForFrozenAsync(recorder);
+            Assert.True(SpinWait.SpinUntil(() => recorder.AutomaticExport is { IsCompleted: true }, Timeout));
+            Assert.Null(recorder.AutomaticExport?.Error);
+            var before = File.ReadAllBytes(path);
+            var saved = FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken).Capture;
+            Assert.Equal(FrameTimingCaptureStopReason.Deadline, saved.StopReason);
+            Assert.Equal(61000, saved.Summary.CutoffTick);
+            Assert.Equal<DetailRecord>(capture.Details!.Records, saved.Details!.Records);
+            var records = saved.Details.Records;
+            Assert.Equal(0, saved.Details.Pending);
+            var parent = Assert.Single(records, row => row.Phase == DetailPhase.Step && row.Ordinal == -1);
+            var children = records.Where(row => row.ParentId == parent.Id).OrderBy(row => row.Id).ToArray();
+            Assert.Equal([10, 11, 12], children.Select(row => row.Ordinal));
+            Assert.Equal([DetailResult.Completed, DetailResult.Failed, DetailResult.Unknown], children.Select(row => row.Result));
+            Assert.Equal(25, children[0].EndTick - children[0].StartTick);
+            Assert.Equal(0, children[2].EndTick);
+            Assert.Equal(2000, saved.Summary.CutoffTick - children[2].StartTick);
+            Assert.All(children, row =>
+            {
+                Assert.Equal(thread, row.ThreadId);
+                Assert.Equal(phase, row.Phase);
+                Assert.Equal(parent.RootId, row.RootId);
+                Assert.Equal(FrameTimingSource.KernelPresent, row.Source);
+                Assert.Equal(0, row.SnapshotId);
+            });
+            Assert.Contains(capture.DetailView!.Progress, row => row.ThreadId != thread && row.EndTick == 59001);
+            Assert.DoesNotContain(capture.DetailView.Distributions, distribution =>
+                distribution.Measurement == DetailMeasurement.Elapsed && distribution.Longest.Id == children[2].Id);
+            Assert.False(worker.IsCompleted);
+            release.Set();
+            await worker.WaitAsync(Timeout, TestContext.Current.CancellationToken);
+            Assert.Equal(before, File.ReadAllBytes(path));
+            Assert.Equal<DetailRecord>(records, recorder.FrozenCapture!.Details!.Records);
+        }
+        finally
+        {
+            release.Set();
+            await worker.WaitAsync(Timeout, TestContext.Current.CancellationToken);
+            recorder.Shutdown();
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ContributorWrapKeepsOpenCarryInAndCannotDisplaceSummary()
+    {
+        var clock = new CaptureClock();
+        var recorder = new FrameTimingRecorder(capacity: 8, captureCapacity: 8, captureClock: clock);
+        Assert.True(recorder.SetEnabled(true));
+        Assert.True(recorder.TryStartCapture(ManualOptions with { Details = DetailGroup.Core, LeadIn = TimeSpan.FromSeconds(1) }, out _));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var gate = new ManualResetEventSlim();
+        var stalled = Task.Factory.StartNew(() =>
+        {
+            var root = BeginUpdate(recorder, out _);
+            using var handler = FrameTimingDetail.BeginPlugin(DetailPhase.PluginUpdateHandler, new("Before", 1));
+            started.SetResult();
+            Assert.True(gate.Wait(Timeout));
+            handler.End();
+            root.End();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            await started.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
+            clock.AdvanceTo(2000);
+            var active = BeginUpdate(recorder, out _);
+            for (var i = 0; i < 100; i++)
+            {
+                clock.AdvanceTo(2000 + i);
+                FrameTimingDetail.BeginPlugin(DetailPhase.PluginUpdateHandler, new("After", 2), i).End();
+            }
+
+            active.End();
+            clock.AdvanceTo(2100);
+            Assert.True(recorder.StopCapture());
+            var frozen = await WaitForFrozenAsync(recorder);
+            var details = frozen.Details!;
+            Assert.True(frozen.Summary.CoverageComplete);
+            Assert.Equal(2, frozen.Summary.Records.Count);
+            Assert.True(details.Evicted > 0);
+            Assert.InRange(details.RetainedFromTick, 2001, 2099);
+            Assert.Equal(0, details.Dropped);
+            Assert.Equal(0, details.Pending);
+            var open = Assert.Single(details.Records, row => row.Phase == DetailPhase.PluginUpdateHandler && row.EndTick == 0);
+            Assert.Equal(1000, open.StartTick);
+            Assert.Equal("Before", details.Owners[open.Owner - 1].Label);
+            Assert.Contains(details.Records, row => row.Id == open.ParentId && row.EndTick == 0);
+            Assert.Contains(details.Records, row => row.Ordinal == 99 && row.EndTick == 2099);
+        }
+        finally
+        {
+            gate.Set();
+            await stalled.WaitAsync(Timeout, TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task ContributorPendingReturnDoesNotEraseEntryOrInvalidateSummaryCompletion()
+    {
+        var clock = new CaptureClock();
+        var recorder = new FrameTimingRecorder(capacity: 8, captureCapacity: 8, captureClock: clock);
+        Assert.True(recorder.SetEnabled(true));
+        Assert.True(recorder.TryStartCapture(ManualOptions with { Details = DetailGroup.Core }, out _));
+        var sampled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var gate = new ManualResetEventSlim();
+        var worker = Task.Factory.StartNew(() =>
+        {
+            var root = BeginUpdate(recorder, out _);
+            var handler = FrameTimingDetail.BeginPlugin(DetailPhase.PluginUpdateHandler, new("Example", 10));
+            CaptureClock.AfterNextTimestamp(() =>
+            {
+                sampled.SetResult();
+                gate.Wait(Timeout);
+            });
+            handler.End();
+            root.End();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            await sampled.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
+            clock.AdvanceTo(1100);
+            Assert.True(recorder.StopCapture());
+            var frozen = await WaitForFrozenAsync(recorder);
+            Assert.True(frozen.Summary.CompletionReadValidated);
+            Assert.Equal(1, frozen.DetailView!.Pending);
+            Assert.Contains(frozen.DetailView.Progress, row => row.Phase == DetailPhase.PluginUpdateHandler && row.EndTick == 0);
+            Assert.False(recorder.TryStartCapture(ManualOptions, out _));
+        }
+        finally
+        {
+            gate.Set();
+            await worker.WaitAsync(Timeout, TestContext.Current.CancellationToken);
+        }
+
+        Assert.True(recorder.TryStartCapture(ManualOptions, out _));
+        Assert.True(recorder.StopCapture());
+        Assert.Null((await WaitForFrozenAsync(recorder)).Details);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReplayFillingSummaryCapacityPreservesTheSameContributorReturn(bool failed)
+    {
+        var clock = new CaptureClock();
+        var recorder = new FrameTimingRecorder(capacity: 32, captureCapacity: 3, captureClock: clock);
+        Assert.True(recorder.SetEnabled(true));
+        Assert.True(recorder.TryStartCapture(ManualOptions with { Details = DetailGroup.Core }, out _));
+        var root = recorder.Begin(FrameTimingSource.DxgiPresent, FrameTimingSpan.OverlayCallback, out _);
+        var snapshot = root.CreateSnapshot(clock.GetTimestamp());
+        var entry = RecordEntry(recorder, root, snapshot);
+        var detail = FrameTimingDetail.BeginReplay(entry, snapshot);
+        var replay = root.Begin(FrameTimingSpan.MainReplay);
+        var outcome = failed ? FrameTimingOutcome.Failed : FrameTimingOutcome.Completed;
+        clock.AdvanceTo(1100);
+        CaptureClock.AfterNextTimestamp(() => clock.AdvanceTo(1101));
+        replay.EndReplay(entry, snapshot, 1000, outcome, detail);
+        root.End(outcome);
+
+        var frozen = await WaitForFrozenAsync(recorder);
+        Assert.Equal(FrameTimingCaptureStopReason.Capacity, frozen.StopReason);
+        var point = Assert.Single(frozen.Summary.Records, row => row.Span == FrameTimingSpan.CaptureReplayEntry);
+        var elapsed = Assert.Single(frozen.Summary.Records, row => row.Span == FrameTimingSpan.MainReplay);
+        var observed = Assert.Single(frozen.Details!.Records, row => row.Phase == DetailPhase.MainReplay);
+        Assert.Equal(point.OperationId, observed.Link);
+        Assert.Equal(outcome, point.Outcome);
+        Assert.Equal(1100, elapsed.EndTick);
+        Assert.Equal(elapsed.EndTick, observed.EndTick);
+        Assert.Equal((DetailResult)point.Outcome, observed.Result);
+        Assert.Equal(0, frozen.Details.Pending);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReplayReturnInFlightAtCutoffIsUncertainWithOrWithoutAParent(bool paired)
+    {
+        var clock = new CaptureClock();
+        var recorder = new FrameTimingRecorder(capacity: 32, captureCapacity: 32, captureClock: clock);
+        Assert.True(recorder.SetEnabled(true));
+        Assert.True(recorder.TryStartCapture(ManualOptions with { Details = DetailGroup.Core }, out _));
+        var root = paired ? recorder.Begin(FrameTimingSource.DxgiPresent, FrameTimingSpan.OverlayCallback, out _) : default;
+        var entry = RecordEntry(recorder, root, default);
+        var detail = FrameTimingDetail.BeginReplay(entry, default);
+        var replay = root.Begin(FrameTimingSpan.MainReplay);
+        CaptureClock.AfterNextTimestamp(() =>
+        {
+            clock.AdvanceTo(1100);
+            Assert.True(recorder.StopCapture());
+            Assert.True(SpinWait.SpinUntil(() => recorder.FrozenCapture is not null, Timeout));
+        });
+        replay.EndReplay(entry, default, 1000, FrameTimingOutcome.Completed, detail);
+        root.End();
+
+        var frozen = await WaitForFrozenAsync(recorder);
+        Assert.Equal(1, frozen.Details!.Pending);
+        var observed = Assert.Single(frozen.Details.Records, row => row.Phase == DetailPhase.MainReplay);
+        Assert.Equal(0, observed.EndTick);
+        Assert.Equal(DetailResult.Unknown, observed.Result);
+        Assert.Equal(FrameTimingOutcome.Unknown, Assert.Single(frozen.Summary.Records, row => row.OperationId == observed.Link).Outcome);
+    }
+
+    [Fact]
+    public void ContributorFreezeSkipsCompletedLeadInBeforeAllocatingAndKeepsCarryIn()
+    {
+        var clock = new CaptureClock();
+        var buffer = new DetailBuffer(DetailGroup.Construction, 1, 1, clock, 4096);
+        using var open = buffer.Begin(DetailPhase.Step);
+        for (var i = 0; i < 3000; i++)
+            buffer.Begin(DetailPhase.UiBuild).End();
+        var crossing = buffer.Begin(DetailPhase.UiBuild);
+        clock.AdvanceTo(2000);
+        crossing.End();
+        for (var i = 0; i < 1000; i++)
+            buffer.Begin(DetailPhase.UiFinalize).End();
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var frozen = buffer.Freeze(2000, 2001);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(1002, frozen.Records.Length);
+        Assert.Equal(open.Id, frozen.Records[0].Id);
+        Assert.Equal(0, frozen.Records[0].EndTick);
+        Assert.Equal(1000, frozen.Records[1].StartTick);
+        Assert.Equal(2000, frozen.Records[1].EndTick);
+        Assert.True(allocated < 150_000, $"Allocated {allocated} bytes to freeze 1002 retained rows.");
+    }
+
+    [Fact]
+    public async Task ContributorSnapshotsBindAtPublicationAndPreserveRepeatedAndUnknownReplay()
+    {
+        var clock = new CaptureClock();
+        var recorder = new FrameTimingRecorder(capacity: 64, captureCapacity: 64, captureClock: clock);
+        Assert.True(recorder.SetEnabled(true));
+        Assert.True(recorder.TryStartCapture(ManualOptions with { Details = DetailGroup.Core }, out _));
+        var failed = recorder.Begin(FrameTimingSpan.Step, out _);
+        failed.Begin(FrameTimingSpan.UiBuild).End(FrameTimingOutcome.Failed);
+        failed.End(FrameTimingOutcome.Failed);
+        recorder.Begin(FrameTimingSpan.Step, out _).End(FrameTimingOutcome.Suspended);
+        var first = Publish();
+        Replay(first, FrameTimingOutcome.Completed);
+        clock.AdvanceTo(1800);
+        Replay(first, FrameTimingOutcome.Failed);
+        var second = Publish();
+        Replay(second, FrameTimingOutcome.Completed);
+        Replay(first with { SessionId = first.SessionId + 1 }, FrameTimingOutcome.Completed);
+        clock.AdvanceTo(2000);
+        Assert.True(recorder.StopCapture());
+        var frozen = await WaitForFrozenAsync(recorder);
+        var rows = frozen.Details!.Records;
+        var steps = rows.Where(row => row.Phase == DetailPhase.Step).ToArray();
+        Assert.Equal([0L, 0L, first.Id, second.Id], steps.Select(row => row.SnapshotId));
+        Assert.Equal([steps[2].Id, steps[3].Id], rows.Where(row => row.Phase == DetailPhase.Publication).Select(row => row.ParentId));
+        var replays = rows.Where(row => row.Phase == DetailPhase.MainReplay).ToArray();
+        Assert.Equal([first.Id, first.Id, second.Id, 0L], replays.Select(row => row.SnapshotId));
+        Assert.Equal(DetailResult.Failed, replays[1].Result);
+        Assert.Equal(4, replays.Select(row => row.Link).Distinct().Count());
+        Assert.All(replays, replay =>
+        {
+            var entry = Assert.Single(frozen.Summary.Records, row => row.Span == FrameTimingSpan.CaptureReplayEntry && row.OperationId == replay.Link);
+            Assert.Equal(entry.SnapshotId ?? 0, replay.SnapshotId);
+            Assert.Equal((DetailResult)entry.Outcome, replay.Result);
+            Assert.Equal(replay.SnapshotId, Assert.Single(rows, row => row.ParentId == replay.Id).SnapshotId);
+        });
+
+        FrameTimingSnapshot Publish()
+        {
+            var step = recorder.Begin(FrameTimingSpan.Step, out _);
+            var snapshot = step.CreateSnapshot(step.Begin(FrameTimingSpan.UiFinalize).End());
+            step.RecordPublication(snapshot);
+            step.End();
+            return snapshot;
+        }
+
+        void Replay(FrameTimingSnapshot snapshot, FrameTimingOutcome outcome)
+        {
+            var root = recorder.Begin(FrameTimingSource.DxgiPresent, FrameTimingSpan.OverlayCallback, out _);
+            var entry = RecordEntry(recorder, root, snapshot);
+            var observed = FrameTimingDetail.BeginReplay(entry, snapshot);
+            var replay = root.Begin(FrameTimingSpan.MainReplay);
+            FrameTimingDetail.Begin(DetailPhase.CompositeLayer, DetailGroup.Renderer, DetailPass.CompositeWhole).End();
+            replay.EndReplay(entry, snapshot, clock.GetTimestamp(), outcome, observed);
+            root.End(outcome);
+        }
+    }
+
+    [Fact]
+    public async Task ContributorOwnerIdsSurviveDifferentCaptureOrdersAndResetWithTheSession()
+    {
+        var clock = new CaptureClock();
+        var recorder = new FrameTimingRecorder(capacity: 8, captureCapacity: 16, captureClock: clock);
+        var first = new DetailOwner("First", 7);
+        var second = new DetailOwner("Second", 7 + DetailBuffer.MaxOwners);
+        Assert.True(recorder.SetEnabled(true));
+        var a = await Collect(first, second);
+        var b = await Collect(second, first);
+        Assert.Equal<DetailOwner>(a.Owners, b.Owners);
+        Assert.Equal([1, 2], a.Records.Where(row => row.Owner > 0).Select(row => row.Owner));
+        Assert.Equal([2, 1], b.Records.Where(row => row.Owner > 0).Select(row => row.Owner));
+        Assert.True(recorder.SetEnabled(false));
+        Assert.True(recorder.SetEnabled(true));
+        Assert.Equal([second, first], (await Collect(second, first)).Owners);
+
+        async Task<FrameTimingDetails> Collect(DetailOwner one, DetailOwner two)
+        {
+            Assert.True(recorder.TryStartCapture(ManualOptions with { Details = DetailGroup.Plugins }, out _));
+            var root = BeginUpdate(recorder, out _);
+            FrameTimingDetail.BeginPlugin(DetailPhase.PluginUpdateHandler, one).End();
+            FrameTimingDetail.BeginPlugin(DetailPhase.PluginUpdateHandler, two).End();
+            root.End();
+            clock.AdvanceTo(clock.GetTimestamp() + 1);
+            Assert.True(recorder.StopCapture());
+            return (await WaitForFrozenAsync(recorder)).Details!;
+        }
+    }
+
+    [Fact]
+    public void ContributorSaturationAndOwnerAmbiguityAreExplicit()
+    {
+        var clock = new CaptureClock();
+        var buffer = new DetailBuffer(DetailGroup.All, 123, 456, clock, 3);
+        using var first = buffer.Begin(DetailPhase.CustomCallback, plugin: new("Known", 1));
+        using var ambiguous = buffer.Begin(DetailPhase.CustomCallback, plugin: new("Other", 1));
+        using var unknown = buffer.Begin(DetailPhase.CustomCallback);
+        var lost = buffer.Begin(DetailPhase.CustomCallback);
+        Assert.Equal(0, lost.Id);
+        var details = buffer.Freeze(1000, 1001);
+        Assert.Equal(1, details.Dropped);
+        Assert.Equal(0, details.Pending);
+        Assert.Equal([1, -1, 0], details.Records.Select(row => row.Owner));
+        Assert.Equal(new DetailOwner("Known", 1), Assert.Single(details.Owners));
+    }
+
+    [Fact]
+    public void ContributorOwnerOverflowAndClockErrorsLeaveCallbacksUsable()
+    {
+        var buffer = new DetailBuffer(DetailGroup.All, 1, 1, new CaptureClock(), DetailBuffer.MaxOwners + 2);
+        CaptureClock.BeforeNextTimestamp(() => throw new InvalidOperationException());
+        Assert.Equal(0, buffer.Begin(DetailPhase.PluginDraw).Id);
+        for (var i = 0; i <= DetailBuffer.MaxOwners; i++)
+            buffer.Begin(DetailPhase.PluginDraw, plugin: new("Fixture", i + 1)).End();
+        var last = buffer.Begin(DetailPhase.PluginDraw);
+        CaptureClock.BeforeNextTimestamp(() => throw new InvalidOperationException());
+        last.End();
+
+        var details = buffer.Freeze(1000, 1001);
+        Assert.Equal(DetailBuffer.MaxOwners, details.Owners.Length);
+        Assert.Equal(1, details.Unmapped);
+        Assert.Equal(1, details.Dropped);
+        Assert.Equal(1, details.Pending);
+        Assert.Equal(-2, details.Records[^2].Owner);
+        Assert.Equal(0, details.Records[^1].EndTick);
+    }
+}

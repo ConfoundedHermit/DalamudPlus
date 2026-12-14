@@ -12,6 +12,7 @@ internal readonly ref struct FrameTimingProbe
     private readonly ref Admission admission;
     private readonly bool isRoot;
     private readonly FrameTimingSession.ElapsedTarget elapsed;
+    private readonly DetailScope detail;
 
     /// <summary>Initializes a new instance of the <see cref="FrameTimingProbe"/> struct.</summary>
     /// <param name="session">The session that owns the measurement.</param>
@@ -23,6 +24,7 @@ internal readonly ref struct FrameTimingProbe
     /// <param name="admission">The caller-local admission shared with this operation.</param>
     /// <param name="isRoot">Whether this probe releases session ownership when ended.</param>
     /// <param name="elapsed">The reservation target selected at the start of the measured work.</param>
+    /// <param name="detail">The independently committed entry, if selected.</param>
     internal FrameTimingProbe(
         FrameTimingSession session,
         long operationId,
@@ -32,7 +34,8 @@ internal readonly ref struct FrameTimingProbe
         int threadId,
         ref Admission admission,
         bool isRoot,
-        FrameTimingSession.ElapsedTarget elapsed)
+        FrameTimingSession.ElapsedTarget elapsed,
+        DetailScope detail = default)
     {
         this.session = session;
         this.operationId = operationId;
@@ -43,6 +46,7 @@ internal readonly ref struct FrameTimingProbe
         this.admission = ref admission;
         this.isRoot = isRoot;
         this.elapsed = elapsed;
+        this.detail = detail;
     }
 
     /// <summary>Gets the ID of the staged or recording capture that can observe point events here.</summary>
@@ -59,8 +63,9 @@ internal readonly ref struct FrameTimingProbe
         if (!this.IsActive)
             return default;
 
+        var detail = FrameTimingDetail.BeginSpan(this.session, child, this.source, this.operationId);
         var start = this.session.SampleCaptureEntry(out var elapsed);
-        return new(this.session, this.operationId, this.source, child, start, this.threadId, ref this.admission, false, elapsed);
+        return new(this.session, this.operationId, this.source, child, start, this.threadId, ref this.admission, false, elapsed, detail);
     }
 
     /// <summary>Samples renderer entry for a same-session snapshot without starting the measured draw.</summary>
@@ -79,14 +84,19 @@ internal readonly ref struct FrameTimingProbe
     /// <param name="snapshot">The UI snapshot passed to the renderer.</param>
     /// <param name="entryTick">The renderer-entry tick for snapshot age, or zero to use the elapsed start.</param>
     /// <param name="outcome">The result of the renderer call.</param>
-    internal void EndReplay(FrameTimingActiveCapture.Replay entry, FrameTimingSnapshot snapshot, long entryTick, FrameTimingOutcome outcome)
+    /// <param name="detail">The contributor entry for this renderer invocation.</param>
+    internal void EndReplay(
+        FrameTimingActiveCapture.Replay entry, FrameTimingSnapshot snapshot, long entryTick, FrameTimingOutcome outcome, DetailScope detail = default)
     {
         var paired = entry.Capture is not null && entry.Capture == this.elapsed.Capture && this.IsActive;
         if (!paired)
-            entry.CompleteIndependent(outcome);
+        {
+            entry.CompleteIndependent(outcome, detail);
+            this.End(outcome, FrameTimingTarget.Display, snapshot: snapshot, snapshotAgeSampleTick: entryTick);
+            return;
+        }
 
-        this.End(outcome, FrameTimingTarget.Display, snapshot: snapshot, snapshotAgeSampleTick: entryTick,
-                 replayIndex: paired ? entry.Index : -1);
+        this.EndCore(outcome, FrameTimingTarget.Display, null, snapshot, entryTick, entry.Index, detail);
     }
 
     /// <summary>Completes the measurement and releases admission for a root probe.</summary>
@@ -96,64 +106,14 @@ internal readonly ref struct FrameTimingProbe
     /// <param name="nativeStatus">The native return status, when available.</param>
     /// <param name="snapshot">The replayed snapshot. Replay metadata is recorded only for a snapshot from this session.</param>
     /// <param name="snapshotAgeSampleTick">The renderer-entry tick, or zero to use the start of this measurement.</param>
-    /// <param name="replayIndex">The corresponding renderer entry in this capture, when present.</param>
     /// <returns>The sampled end tick, or zero when the probe is inactive.</returns>
     internal long End(
         FrameTimingOutcome outcome = FrameTimingOutcome.Completed,
         FrameTimingTarget target = FrameTimingTarget.Unknown,
         int? nativeStatus = null,
         FrameTimingSnapshot snapshot = default,
-        long snapshotAgeSampleTick = 0,
-        int replayIndex = -1)
-    {
-        if (!this.IsActive)
-            return 0;
-
-        if (this.isRoot)
-            this.admission = default;
-
-        try
-        {
-            var writer = this.session.Buffer.SampleElapsedEnd(this.elapsed, out var sequence, out var stop);
-            var ageTick = this.span == FrameTimingSpan.MainReplay && snapshotAgeSampleTick > 0 && snapshotAgeSampleTick < this.startTick
-                              ? snapshotAgeSampleTick
-                              : this.startTick;
-            var knownSnapshot = snapshot.Id > 0 && snapshot.SessionId == this.session.Id && snapshot.RenderedTick <= ageTick;
-            var record = new FrameTimingRecord(
-                this.operationId,
-                this.startTick,
-                stop,
-                this.threadId,
-                this.source,
-                this.span,
-                FrameTimingRecordKind.Elapsed,
-                outcome,
-                target,
-                nativeStatus,
-                knownSnapshot ? snapshot.Id : null,
-                knownSnapshot ? ageTick - snapshot.RenderedTick : null,
-                SnapshotAgeSampleTick: knownSnapshot && ageTick != this.startTick ? ageTick : 0,
-                CadenceBeforeCaptureTick: this.elapsed.CadenceBeforeCaptureTick);
-            try
-            {
-                if (replayIndex >= 0)
-                    writer.CompleteReplay(replayIndex, stop, outcome);
-                writer.Add(record);
-            }
-            finally
-            {
-                writer.Dispose();
-            }
-
-            this.session.Buffer.Write(sequence, record);
-            return stop;
-        }
-        finally
-        {
-            if (this.isRoot)
-                this.session.Release();
-        }
-    }
+        long snapshotAgeSampleTick = 0) =>
+        this.EndCore(outcome, target, nativeStatus, snapshot, snapshotAgeSampleTick, -1, this.detail);
 
     /// <summary>Associates a finalized UI frame with a session-local snapshot ID.</summary>
     /// <param name="renderedTick">The UI finalization tick, or zero when unavailable.</param>
@@ -168,6 +128,7 @@ internal readonly ref struct FrameTimingProbe
         if (!this.IsActive || snapshot.Id == 0)
             return;
 
+        this.detail.Publish(snapshot);
         this.WritePoint(this.span, FrameTimingRecordKind.Publication, FrameTimingOutcome.Completed, FrameTimingTarget.Unknown, snapshot.Id);
     }
 
@@ -238,6 +199,69 @@ internal readonly ref struct FrameTimingProbe
         finally
         {
             writer.Dispose();
+        }
+    }
+
+    private long EndCore(
+        FrameTimingOutcome outcome, FrameTimingTarget target, int? nativeStatus, FrameTimingSnapshot snapshot,
+        long snapshotAgeSampleTick, int replayIndex, in DetailScope contributor)
+    {
+        if (!this.IsActive)
+            return 0;
+
+        if (this.isRoot)
+            this.admission = default;
+
+        try
+        {
+            FrameTimingActiveCapture.Writer writer;
+            long sequence;
+            long stop;
+            // The Summary append can seal both histories at capacity. Publish the same sampled
+            // completion to the contributor first, with uncertainty visible during the sample.
+            using (var returning = contributor.BeginReturn())
+            {
+                writer = this.session.Buffer.SampleElapsedEnd(this.elapsed, out sequence, out stop);
+                returning.Commit((DetailResult)outcome, sampledTick: stop);
+            }
+
+            var ageTick = this.span == FrameTimingSpan.MainReplay && snapshotAgeSampleTick > 0 && snapshotAgeSampleTick < this.startTick
+                              ? snapshotAgeSampleTick
+                              : this.startTick;
+            var knownSnapshot = snapshot.Id > 0 && snapshot.SessionId == this.session.Id && snapshot.RenderedTick <= ageTick;
+            var record = new FrameTimingRecord(
+                this.operationId,
+                this.startTick,
+                stop,
+                this.threadId,
+                this.source,
+                this.span,
+                FrameTimingRecordKind.Elapsed,
+                outcome,
+                target,
+                nativeStatus,
+                knownSnapshot ? snapshot.Id : null,
+                knownSnapshot ? ageTick - snapshot.RenderedTick : null,
+                SnapshotAgeSampleTick: knownSnapshot && ageTick != this.startTick ? ageTick : 0,
+                CadenceBeforeCaptureTick: this.elapsed.CadenceBeforeCaptureTick);
+            try
+            {
+                if (replayIndex >= 0)
+                    writer.CompleteReplay(replayIndex, stop, outcome);
+                writer.Add(record);
+            }
+            finally
+            {
+                writer.Dispose();
+            }
+
+            this.session.Buffer.Write(sequence, record);
+            return stop;
+        }
+        finally
+        {
+            if (this.isRoot)
+                this.session.Release();
         }
     }
 

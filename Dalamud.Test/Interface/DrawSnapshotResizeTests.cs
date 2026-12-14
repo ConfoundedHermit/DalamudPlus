@@ -9,6 +9,7 @@ using Xunit;
 
 namespace Dalamud.Test.Interface;
 
+[Collection("Native framework render synchronization")]
 public class DrawSnapshotResizeTests
 {
     [Fact]
@@ -431,7 +432,7 @@ public class DrawSnapshotResizeTests
         Assert.Null(workerException);
     }
 
-    private sealed class BackendFixture : IDisposable
+    internal sealed class BackendFixture : IDisposable
     {
         private readonly Lock renderLock = new();
         private readonly ReaderWriterLockSlim drawDataLock = new(LockRecursionPolicy.NoRecursion);

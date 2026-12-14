@@ -297,7 +297,7 @@ public class BackendConstructionTests
         }
     }
 
-    private sealed class NativeComObject : IDisposable
+    internal sealed class NativeComObject : IDisposable
     {
         private readonly nint vtable;
 

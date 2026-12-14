@@ -320,7 +320,8 @@ internal unsafe partial class Dx11Renderer
                 this.renderTargetView,
                 drawData,
                 clearRenderTarget,
-                pass);
+                pass,
+                secondary: !ReferenceEquals(this, this.parent.mainViewport));
         }
 
         public void PresentIfSwapChainAvailable(FrameTimingProbe probe = default)

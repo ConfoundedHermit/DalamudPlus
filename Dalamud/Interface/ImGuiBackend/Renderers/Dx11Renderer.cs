@@ -314,6 +314,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         }
 
         // Entry exists even if the draw later fails. Measure the draw separately from point publication.
+        var detail = FrameTimingDetail.BeginReplay(entry, snapshot);
         var replay = render.Begin(FrameTimingSpan.MainReplay);
         var outcome = FrameTimingOutcome.Failed;
         try
@@ -323,7 +324,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         }
         finally
         {
-            replay.EndReplay(entry, snapshot, entryTick, outcome);
+            replay.EndReplay(entry, snapshot, entryTick, outcome, detail);
         }
     }
 
@@ -332,7 +333,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         ID3D11RenderTargetView* renderTargetView,
         ImDrawDataPtr drawData,
         bool clearRenderTarget,
-        CallbackPass pass)
+        CallbackPass pass,
+        bool secondary = false)
     {
         // Do nothing when there's nothing to draw
         if (drawData.IsNull || !drawData.Valid)
@@ -358,7 +360,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         if (pass == CallbackPass.Composite && this.wholeFrameLayer)
         {
             this.SetupRenderState(drawData);
-            this.CompositeLayer(drawData, this.callbackLayers[0].Source);
+            this.CompositeLayer(drawData, this.callbackLayers[0].Source, DetailPass.CompositeWhole, 0);
             return;
         }
 
@@ -367,6 +369,17 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         if (cmdLists.IsEmpty)
             return;
 
+        var detailPass = pass switch
+        {
+            CallbackPass.Capture => this.wholeFrameLayer ? DetailPass.CaptureWhole : DetailPass.CaptureSegmented,
+            CallbackPass.Composite => DetailPass.CompositeSegmented,
+            _ => secondary ? DetailPass.Secondary : DetailPass.Direct,
+        };
+        // Only live secondary data has an owning viewport. Never consult live ImGui state on replay.
+        var viewportId = secondary && FrameTimingDetail.Enabled(DetailGroup.Renderer | DetailGroup.Blur) && !drawData.OwnerViewport.IsNull
+                             ? drawData.OwnerViewport.ID
+                             : 0u;
+
         // The main snapshot stays fixed across presents. A secondary viewport shares these
         // buffers and projection, so invalidate before any upload, including one that fails.
         if (pass != CallbackPass.Composite || !this.callbackGeometryUploaded)
@@ -374,7 +387,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             this.callbackGeometryUploaded = false;
             try
             {
-                this.UploadGeometry(drawData, cmdLists);
+                this.UploadGeometry(drawData, cmdLists, detailPass, viewportId);
             }
             catch (OutOfMemoryException) when (pass == CallbackPass.Capture)
             {
@@ -387,19 +400,33 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         }
         else
         {
+            using var reuse = FrameTimingDetail.Begin(DetailPhase.ReuseGeometry, DetailGroup.Renderer, detailPass);
             this.SetupRenderState(drawData);
+            reuse.End(DetailResult.Reused);
         }
 
-        this.RenderCommands(renderTargetTexture, renderTargetView, drawData, cmdLists, pass);
+        // One layer may span several lists. Close it at the next blur, end of stream or unwind.
+        var layer = default(DetailScope);
+        try
+        {
+            this.RenderCommands(renderTargetTexture, renderTargetView, drawData, cmdLists, pass, detailPass, viewportId, ref layer);
+            layer.End();
+        }
+        finally
+        {
+            layer.Dispose();
+        }
     }
 
-    private void UploadGeometry(ImDrawDataPtr drawData, Span<ImDrawListPtr> cmdLists)
+    private void UploadGeometry(ImDrawDataPtr drawData, Span<ImDrawListPtr> cmdLists, DetailPass pass, uint viewportId)
     {
+        using var upload = FrameTimingDetail.Begin(DetailPhase.UploadGeometry, DetailGroup.Renderer, pass, target: viewportId);
+
         // Create and grow vertex/index buffers if needed
-        if (this.vertexBufferSize < drawData.TotalVtxCount)
-            this.vertexBuffer.Dispose();
-        if (this.vertexBuffer.Get() is null)
+        if (this.vertexBufferSize < drawData.TotalVtxCount || this.vertexBuffer.Get() is null)
         {
+            using var growth = FrameTimingDetail.Begin(DetailPhase.GrowVertices, DetailGroup.Renderer, pass);
+            this.vertexBuffer.Dispose();
             this.vertexBufferSize = drawData.TotalVtxCount + 8192;
             var desc = new D3D11_BUFFER_DESC(
                 (uint)(sizeof(ImDrawVert) * this.vertexBufferSize),
@@ -409,12 +436,13 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             var buffer = default(ID3D11Buffer*);
             this.device.Get()->CreateBuffer(&desc, null, &buffer).ThrowOnError();
             this.vertexBuffer.Attach(buffer);
+            growth.End(DetailResult.Created, count: this.vertexBufferSize);
         }
 
-        if (this.indexBufferSize < drawData.TotalIdxCount)
-            this.indexBuffer.Dispose();
-        if (this.indexBuffer.Get() is null)
+        if (this.indexBufferSize < drawData.TotalIdxCount || this.indexBuffer.Get() is null)
         {
+            using var growth = FrameTimingDetail.Begin(DetailPhase.GrowIndices, DetailGroup.Renderer, pass);
+            this.indexBuffer.Dispose();
             this.indexBufferSize = drawData.TotalIdxCount + 16384;
             var desc = new D3D11_BUFFER_DESC(
                 (uint)(sizeof(ushort) * this.indexBufferSize),
@@ -424,6 +452,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             var buffer = default(ID3D11Buffer*);
             this.device.Get()->CreateBuffer(&desc, null, &buffer).ThrowOnError();
             this.indexBuffer.Attach(buffer);
+            growth.End(DetailResult.Created, count: this.indexBufferSize);
         }
 
         // Setup desired DX state
@@ -435,19 +464,24 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         try
         {
             // Upload vertex/index data into a single contiguous GPU buffer.
+            using var mapVertices = FrameTimingDetail.Begin(DetailPhase.MapVertices, DetailGroup.Renderer, pass);
             this.context.Get()->Map(
                 (ID3D11Resource*)this.vertexBuffer.Get(),
                 0,
                 D3D11_MAP.D3D11_MAP_WRITE_DISCARD,
                 0,
                 &vertexData).ThrowOnError();
+            mapVertices.End();
+            using var mapIndices = FrameTimingDetail.Begin(DetailPhase.MapIndices, DetailGroup.Renderer, pass);
             this.context.Get()->Map(
                 (ID3D11Resource*)this.indexBuffer.Get(),
                 0,
                 D3D11_MAP.D3D11_MAP_WRITE_DISCARD,
                 0,
                 &indexData).ThrowOnError();
+            mapIndices.End();
 
+            using var copy = FrameTimingDetail.Begin(DetailPhase.CopyGeometry, DetailGroup.Renderer, pass);
             var targetVertices = new Span<ImDrawVert>(vertexData.pData, this.vertexBufferSize);
             var targetIndices = new Span<ushort>(indexData.pData, this.indexBufferSize);
             foreach (ref var cmdList in cmdLists)
@@ -462,15 +496,19 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                 targetIndices = targetIndices[indices.Length..];
             }
 
+            copy.End(DetailResult.Completed, value: drawData.TotalVtxCount, count: drawData.TotalIdxCount);
+
             // Setup orthographic projection matrix into our constant buffer.
             // Our visible imgui space lies from DisplayPos (LT) to DisplayPos+DisplaySize (RB).
             // DisplayPos is (0,0) for single viewport apps.
+            using var mapProjection = FrameTimingDetail.Begin(DetailPhase.MapProjection, DetailGroup.Renderer, pass);
             this.context.Get()->Map(
                 (ID3D11Resource*)this.vertexConstantBuffer.Get(),
                 0,
                 D3D11_MAP.D3D11_MAP_WRITE_DISCARD,
                 0,
                 &constantBufferData).ThrowOnError();
+            mapProjection.End();
             *(Matrix4x4*)constantBufferData.pData = Matrix4x4.CreateOrthographicOffCenter(
                 drawData.DisplayPos.X,
                 drawData.DisplayPos.X + drawData.DisplaySize.X,
@@ -482,12 +520,21 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         finally
         {
             if (vertexData.pData != null)
-                this.context.Get()->Unmap((ID3D11Resource*)this.vertexBuffer.Get(), 0);
+                this.UnmapGeometry(this.vertexBuffer.Get(), pass, 0);
             if (indexData.pData != null)
-                this.context.Get()->Unmap((ID3D11Resource*)this.indexBuffer.Get(), 0);
+                this.UnmapGeometry(this.indexBuffer.Get(), pass, 1);
             if (constantBufferData.pData != null)
-                this.context.Get()->Unmap((ID3D11Resource*)this.vertexConstantBuffer.Get(), 0);
+                this.UnmapGeometry(this.vertexConstantBuffer.Get(), pass, 2);
         }
+
+        upload.End();
+    }
+
+    private void UnmapGeometry(ID3D11Buffer* buffer, DetailPass pass, int ordinal)
+    {
+        using var unmap = FrameTimingDetail.Begin(DetailPhase.UnmapGeometry, DetailGroup.Renderer, pass, ordinal: ordinal);
+        this.context.Get()->Unmap((ID3D11Resource*)buffer, 0);
+        unmap.End();
     }
 
     private void RenderCommands(
@@ -495,7 +542,10 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         ID3D11RenderTargetView* renderTargetView,
         ImDrawDataPtr drawData,
         Span<ImDrawListPtr> cmdLists,
-        CallbackPass pass)
+        CallbackPass pass,
+        DetailPass detailPass,
+        uint viewportId,
+        ref DetailScope layerDraw)
     {
         // Because we merged all buffers into a single one, we maintain our own offset into them.
         var range = 0;
@@ -503,17 +553,20 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         var inLayer = false;
         var vertexOffset = 0;
         var indexOffset = 0;
+        var commandOffset = 0;
         var clipOff = new Vector4(drawData.DisplayPos, drawData.DisplayPos.X, drawData.DisplayPos.Y);
         foreach (ref var cmdList in cmdLists)
         {
-            var cmds = new ImVectorWrapper<ImDrawCmd>(cmdList.Handle->CmdBuffer.ToUntyped());
-            foreach (ref var cmd in cmds.DataSpan)
+            var commands = new ImVectorWrapper<ImDrawCmd>(cmdList.Handle->CmdBuffer.ToUntyped()).DataSpan;
+            for (var i = 0; i < commands.Length; i++)
             {
+                ref var cmd = ref commands[i];
                 if (pass != CallbackPass.Direct)
                 {
                     // Capture and replay visit complementary ranges. Blurs always run on the live scene.
                     if ((nint)cmd.UserCallback == (nint)CustomImDrawCallbackEnum.Blur)
                     {
+                        layerDraw.End();
                         range++;
                         inLayer = false;
                     }
@@ -524,6 +577,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                         ref var layer = ref this.callbackLayers[layerIndex++];
                         if (pass == CallbackPass.Capture)
                         {
+                            layerDraw = FrameTimingDetail.Begin(
+                                DetailPhase.LayerDraw, DetailGroup.Renderer, detailPass, ordinal: commandOffset + i, layer: layerIndex - 1);
                             var target = layer.Target.Get();
                             var transparent = default(Vector4);
                             this.context.Get()->OMSetRenderTargets(1, &target, null);
@@ -533,7 +588,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                         }
                         else
                         {
-                            this.CompositeLayer(drawData, layer.Source);
+                            this.CompositeLayer(drawData, layer.Source, detailPass, layerIndex - 1);
                             this.SetupRenderState(drawData);
                         }
                     }
@@ -588,6 +643,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             if (blurV4.X >= blurV4.Z || blurV4.Y >= blurV4.W)
                                 break;
 
+                            using var blur = FrameTimingDetail.Begin(
+                                DetailPhase.Blur, DetailGroup.Blur, detailPass, ordinal: commandOffset + i, target: viewportId);
                             var w = (int)drawData.DisplaySize.X;
                             var h = (int)drawData.DisplaySize.Y;
 
@@ -775,12 +832,18 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
                             // Restore full ImGui render state for subsequent draw commands in this frame
                             this.SetupRenderState(drawData);
+                            blur.End(DetailResult.Completed, count: 1);
                             break;
                         }
 
-                        // User callback, registered via ImDrawList::AddCallback()
+                        // The native command has no registration identity. Never infer a plugin from
+                        // a callback pointer, borrowed payload or surrounding Draw dispatch.
                         var userCb = (delegate* unmanaged<ImDrawListPtr, ImDrawCmdPtr, void>)cmd.UserCallback;
+                        using var callback = FrameTimingDetail.Begin(
+                            DetailPhase.CustomCallback, DetailGroup.Renderer, detailPass,
+                            ordinal: commandOffset + i, layer: inLayer ? layerIndex - 1 : -1, target: viewportId);
                         userCb(cmdList, (ImDrawCmdPtr)Unsafe.AsPointer(ref cmd));
+                        callback.End(DetailResult.Completed, count: 1);
                         break;
                     }
                 }
@@ -788,6 +851,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
             indexOffset += cmdList.IdxBuffer.Size;
             vertexOffset += cmdList.VtxBuffer.Size;
+            commandOffset += commands.Length;
         }
     }
 

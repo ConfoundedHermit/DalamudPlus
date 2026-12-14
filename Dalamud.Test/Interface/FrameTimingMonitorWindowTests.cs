@@ -25,7 +25,7 @@ using Xunit;
 namespace Dalamud.Test.Interface;
 
 [Collection("Native framework render synchronization")]
-public class FrameTimingMonitorWindowTests
+public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
 {
     [Theory]
     [InlineData(false)]
@@ -203,6 +203,103 @@ public class FrameTimingMonitorWindowTests
     {
         await Task.Factory.StartNew(
             RunCaptureCapacityPreviewTest,
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task MeasureVisibleContributorControlsWhenRequested()
+    {
+        if (Environment.GetEnvironmentVariable("DALAMUD_FRAME_TIMING_COST") != "1")
+            return;
+
+        await Task.Factory.StartNew(() =>
+        {
+            using var fixture = new NativeFixture { WindowHeight = 1350 };
+            ImGui.GetIO().DisplaySize = new Vector2(1050, 1450);
+            Assert.True(fixture.Recorder.SetEnabled(true));
+            fixture.ClickControl("Captures###FrameTimingCaptures");
+            foreach (var mode in new[] { "Off", "Core", "All" })
+            {
+                fixture.ClickControl("Contributor probes");
+                fixture.ClickControl(mode, inPopup: true);
+                fixture.ClickControl("Done", inPopup: true);
+                for (var i = 0; i < 100; i++)
+                    fixture.Frame();
+
+                for (var round = 0; round < 5; round++)
+                {
+                    var ticks = new long[500];
+                    var before = GC.GetAllocatedBytesForCurrentThread();
+                    for (var i = 0; i < ticks.Length; i++)
+                    {
+                        var start = Stopwatch.GetTimestamp();
+                        fixture.Frame();
+                        ticks[i] = Stopwatch.GetTimestamp() - start;
+                    }
+
+                    var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                    Array.Sort(ticks);
+                    var scale = 1_000_000d / Stopwatch.Frequency;
+                    output.WriteLine($"visible={mode} round={round + 1} mean_us={ticks.Average() * scale:F3} p99_us={ticks[494] * scale:F3} bytes_per_frame={allocated / ticks.Length}");
+                }
+            }
+        }, TestContext.Current.CancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task NativeContributorControlsOptInOnlyForCaptureAndDisplayFrozenProgress()
+    {
+        await Task.Factory.StartNew(
+            () =>
+            {
+                var clock = new ManualClock();
+                clock.AdvanceRefreshInterval();
+                using var fixture = new NativeFixture(captureClock: clock) { WindowHeight = 1350 };
+                ImGui.GetIO().DisplaySize = new Vector2(1050, 1450);
+                Assert.True(fixture.Recorder.SetEnabled(true));
+                fixture.ClickControl("Captures###FrameTimingCaptures");
+                Assert.DoesNotContain("operations · ~", fixture.LoggedFrame());
+                fixture.ClickControl("Contributor probes");
+                fixture.ClickControl("Core", inPopup: true);
+                fixture.ClickControl("Done", inPopup: true);
+                Assert.Contains("Core ·", fixture.LoggedFrame());
+                fixture.ClickControl("Start manual capture");
+                fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
+                Assert.Null(fixture.Controller.CaptureError);
+                clock.Advance(TimeSpan.FromSeconds(11));
+                var update = fixture.Recorder.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _);
+                try
+                {
+                    using var completed = FrameTimingDetail.BeginPlugin(DetailPhase.PluginUpdateHandler, new("Test plugin", 1), ordinal: 0);
+                    clock.Advance(TimeSpan.FromMilliseconds(1));
+                    completed.End();
+                    using var child = FrameTimingDetail.BeginPlugin(DetailPhase.PluginUpdateHandler, new("Test plugin", 1));
+                    clock.Advance(TimeSpan.FromSeconds(1));
+                    fixture.Controller.StopCapture();
+                    fixture.FrameUntil(() => fixture.Controller.FrozenCapture is not null);
+                    var view = Assert.IsType<FrameTimingDetailProjection>(fixture.Controller.FrozenCapture!.DetailView);
+                    Assert.Equal(DetailGroup.Core, view.Groups);
+                    Assert.Equal(3, view.Progress.Length);
+                    Assert.Equal(view.Progress[0].Id, view.Progress[2].ParentId);
+                    fixture.ClickControl("Frozen capture · Contributor evidence");
+                    var report = fixture.LoggedFrame();
+                    Assert.Contains("Test plugin", report);
+                    Assert.Contains("PluginUpdateHandler", report);
+                    Assert.Contains("Outstanding at cutoff", report);
+                    Assert.Contains("Last · Completed", report);
+                    fixture.ClickControl("Contributor probes");
+                    fixture.ClickControl("Off", inPopup: true);
+                    fixture.ClickControl("Done", inPopup: true);
+                    Assert.DoesNotContain("operations · ~", fixture.LoggedFrame());
+                    Assert.Same(view, fixture.Controller.FrozenCapture!.DetailView);
+                }
+                finally
+                {
+                    update.End();
+                }
+            },
             TestContext.Current.CancellationToken,
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default);

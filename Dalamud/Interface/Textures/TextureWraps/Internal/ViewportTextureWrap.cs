@@ -8,6 +8,7 @@ using Dalamud.Interface.Textures.Internal;
 using Dalamud.Plugin.Internal.Types;
 using Dalamud.Storage.Assets;
 using Dalamud.Utility;
+using Dalamud.Utility.Timing;
 
 using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
@@ -236,6 +237,7 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
             texTemp.Swap(ref this.tex);
         }
 
+        using var copy = FrameTimingDetail.Begin(DetailPhase.ViewportCopy, DetailGroup.Readback, target: this.args.ViewportId);
         context.Get()->CopySubresourceRegion(
             (ID3D11Resource*)this.tex.Get(),
             0,
@@ -245,6 +247,7 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
             (ID3D11Resource*)backBuffer,
             0,
             &copyBox);
+        copy.End(value: textureChanged ? 1 : 0);
 
         if (!this.args.KeepTransparency)
         {

@@ -26,6 +26,9 @@ internal sealed class FrameTimingSession(long id, FrameTimingBuffer buffer)
     /// <summary>Gets the independently bounded capture attached to this session.</summary>
     internal FrameTimingActiveCapture? Capture => Volatile.Read(ref this.capture);
 
+    /// <summary>Gets or sets the bounded identity table shared by detailed plugin captures in this session.</summary>
+    internal DetailBuffer.OwnerTable? DetailOwners { get; set; }
+
     /// <summary>Gets a value indicating whether session closure has blocked new captures.</summary>
     internal bool CaptureAdmissionClosed => Volatile.Read(ref this.captureAdmissionClosed) != 0;
 

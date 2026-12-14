@@ -9,6 +9,7 @@ using Dalamud.Plugin.Internal.Types;
 using Dalamud.Plugin.Services;
 using Dalamud.Utility;
 using Dalamud.Utility.TerraFxCom;
+using Dalamud.Utility.Timing;
 
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 
@@ -228,6 +229,7 @@ internal sealed partial class TextureManager
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            using var readback = FrameTimingDetail.Begin(DetailPhase.ReadbackTexture, DetailGroup.Readback);
             var desc = tex2D.GetDesc();
 
             using var device = default(ComPtr<ID3D11Device>);
@@ -255,18 +257,28 @@ internal sealed partial class TextureManager
             var mapWhat = (ID3D11Resource*)(tmpTex.IsEmpty() ? tex2D.Get() : tmpTex.Get());
 
             D3D11_MAPPED_SUBRESOURCE mapped;
+            using var map = FrameTimingDetail.Begin(DetailPhase.ReadbackMap, DetailGroup.Readback, ordinal: 0);
             context.Get()->Map(mapWhat, 0, D3D11_MAP.D3D11_MAP_READ, 0, &mapped).ThrowOnError();
 
+            RawImageSpecification specs;
+            byte[] bytes;
             try
             {
-                var specs = new RawImageSpecification(desc, mapped.RowPitch);
-                var bytes = new Span<byte>(mapped.pData, checked((int)mapped.DepthPitch)).ToArray();
-                return (specs, bytes);
+                map.End();
+                using var copy = FrameTimingDetail.Begin(DetailPhase.ReadbackCopy, DetailGroup.Readback, ordinal: 0);
+                specs = new RawImageSpecification(desc, mapped.RowPitch);
+                bytes = new Span<byte>(mapped.pData, checked((int)mapped.DepthPitch)).ToArray();
+                copy.End(count: bytes.Length);
             }
             finally
             {
+                using var unmap = FrameTimingDetail.Begin(DetailPhase.ReadbackUnmap, DetailGroup.Readback, ordinal: 0);
                 context.Get()->Unmap(mapWhat, 0);
+                unmap.End();
             }
+
+            readback.End(count: 1);
+            return (specs, bytes);
         }
     }
 
@@ -285,6 +297,7 @@ internal sealed partial class TextureManager
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            using var readback = FrameTimingDetail.Begin(DetailPhase.ReadbackTexture, DetailGroup.Readback);
             var desc = tex2D.GetDesc();
 
             using var device = default(ComPtr<ID3D11Device>);
@@ -320,10 +333,13 @@ internal sealed partial class TextureManager
                     cancellationToken.ThrowIfCancellationRequested();
 
                     D3D11_MAPPED_SUBRESOURCE mapped;
+                    using var map = FrameTimingDetail.Begin(DetailPhase.ReadbackMap, DetailGroup.Readback, ordinal: (int)subresource);
                     context.Get()->Map(mapWhat, subresource, D3D11_MAP.D3D11_MAP_READ, 0, &mapped).ThrowOnError();
 
                     try
                     {
+                        map.End();
+                        using var copy = FrameTimingDetail.Begin(DetailPhase.ReadbackCopy, DetailGroup.Readback, ordinal: (int)subresource);
                         var specs = new RawImageSpecification(
                             (int)width,
                             (int)height,
@@ -331,14 +347,18 @@ internal sealed partial class TextureManager
                             (int)mapped.RowPitch);
                         var bytes = new Span<byte>(mapped.pData, checked((int)mapped.DepthPitch)).ToArray();
                         images[subresource] = (specs, bytes);
+                        copy.End(count: bytes.Length);
                     }
                     finally
                     {
+                        using var unmap = FrameTimingDetail.Begin(DetailPhase.ReadbackUnmap, DetailGroup.Readback, ordinal: 0);
                         context.Get()->Unmap(mapWhat, 0);
+                        unmap.End();
                     }
                 }
             }
 
+            readback.End(count: images.Length);
             return ((int)desc.MipLevels, images);
         }
     }

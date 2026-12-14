@@ -11,7 +11,7 @@ using Xunit;
 
 namespace Dalamud.Test.Utility;
 
-public class FrameTimingCaptureTests
+public partial class FrameTimingCaptureTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
     private static readonly FrameTimingCaptureOptions ManualOptions = new(

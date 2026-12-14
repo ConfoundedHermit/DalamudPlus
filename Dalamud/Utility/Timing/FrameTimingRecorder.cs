@@ -48,6 +48,9 @@ internal sealed class FrameTimingRecorder(
     /// <summary>Gets a value indicating whether the recorder currently admits probes.</summary>
     internal bool IsEnabled => Volatile.Read(ref this.admission) is FrameTimingSession;
 
+    /// <summary>Gets the capture accepting contributor entries, independent of the live Summary toggle.</summary>
+    internal DetailBuffer? Details => (Volatile.Read(ref this.admission) as FrameTimingSession)?.Capture?.Details;
+
     /// <summary>Gets the monotonic capture clock used by the probes and timer.</summary>
     internal long CaptureNow => captureClock?.GetTimestamp() ?? Stopwatch.GetTimestamp();
 
@@ -203,7 +206,8 @@ internal sealed class FrameTimingRecorder(
         prepared = default;
         if (options.LeadIn < TimeSpan.Zero || options.LeadIn > TimeSpan.FromMinutes(10) ||
             (options.Duration is { } duration && (duration <= TimeSpan.Zero || duration > TimeSpan.FromDays(1))) ||
-            !double.IsFinite(options.Settings.TargetRate) || options.Settings.TargetRate <= 0)
+            !double.IsFinite(options.Settings.TargetRate) || options.Settings.TargetRate <= 0 ||
+            (options.Details & ~DetailGroup.All) != 0)
         {
             error = "Capture timing or analysis settings are invalid.";
             return false;
@@ -264,7 +268,8 @@ internal sealed class FrameTimingRecorder(
             {
                 capture = new(id, options, session.Id,
                               this.GetCaptureCapacity(options.Duration, expectedCyclesPerSecond),
-                              captureClock ?? TimeProvider.System, this, monitorAnalysisActive);
+                              captureClock ?? TimeProvider.System, this, monitorAnalysisActive,
+                              owners: (options.Details & DetailGroup.Plugins) != 0 ? session.DetailOwners ??= new() : null);
             }
             catch (OutOfMemoryException)
             {
@@ -423,8 +428,9 @@ internal sealed class FrameTimingRecorder(
         root = new(session, operationId);
         // The measured work starts after cadence publication and can enter a capture that did
         // not see that cadence, including an attachment at the same clock tick.
+        var detail = FrameTimingDetail.BeginSpan(session, span, source, operationId);
         var startTick = session.SampleCaptureEntry(out var elapsed, cadenceCapture, source == FrameTimingSource.None ? null : entryTick);
-        return new(session, operationId, source, span, startTick, thread, ref root, true, elapsed);
+        return new(session, operationId, source, span, startTick, thread, ref root, true, elapsed, detail);
     }
 
     /// <summary>Measures an operation whose caller has no callback cadence source.</summary>

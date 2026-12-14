@@ -74,8 +74,8 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
 
     // Keep resources whose disposal was requested during UI construction alive across repeated presentations.
     // PostCopy promotes pending cleanup into a batch that runs after the following snapshot capture.
-    private readonly ConcurrentQueue<Action> pendingRetireQueue = new();
-    private readonly List<Action> frameRetireActions = [];
+    private readonly ConcurrentQueue<Retirement> pendingRetireQueue = new();
+    private readonly List<Retirement> frameRetireActions = [];
 
     [ServiceManager.ServiceDependency]
     private readonly DalamudConfiguration dalamudConfiguration = Service<DalamudConfiguration>.Get();
@@ -106,6 +106,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     private readonly GamepadAutoExit gamepadAutoExit = new();
 
     private Task? hookCleanupTask;
+    private int renderDepth;
     private IWin32Backend? backend;
     private volatile FrameTimingSource frameTimingOverlaySource;
     // Recursive presentation locks allow reentry, so construction needs a separate guard.
@@ -374,7 +375,12 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     /// <param name="action">
     /// The cleanup action to run during retirement.
     /// </param>
-    public void DeferUntilFrameRetired(Action action) => this.pendingRetireQueue.Enqueue(action);
+    public void DeferUntilFrameRetired(Action action)
+    {
+        using var request = FrameTimingDetail.Begin(DetailPhase.RetireRequest, DetailGroup.Retirement);
+        this.pendingRetireQueue.Enqueue(new(action, request.Id, request.CaptureId));
+        request.End();
+    }
 
     /// <summary>
     /// Queues a texture for disposal through <see cref="DeferUntilFrameRetired"/>.
@@ -397,12 +403,17 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     public Task RunBeforeImGuiRender(Action action)
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var enqueue = FrameTimingDetail.Begin(DetailPhase.EnqueueBefore, DetailGroup.Queue);
+        // Capture only numeric IDs. The consumer can run on another thread before Enqueue even returns.
+        var (request, capture) = (enqueue.Id, enqueue.CaptureId);
         this.runBeforeImGuiRender.Enqueue(
             () =>
             {
                 try
                 {
+                    using var call = FrameTimingDetail.Begin(DetailPhase.ExecuteBefore, DetailGroup.Queue, link: request, linkCapture: capture);
                     action();
+                    call.End();
                     tcs.SetResult();
                 }
                 catch (Exception e)
@@ -410,6 +421,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
                     tcs.SetException(e);
                 }
             });
+        enqueue.End();
         return tcs.Task;
     }
 
@@ -421,18 +433,24 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     public Task<T> RunBeforeImGuiRender<T>(Func<T> func)
     {
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var enqueue = FrameTimingDetail.Begin(DetailPhase.EnqueueBefore, DetailGroup.Queue);
+        var (request, capture) = (enqueue.Id, enqueue.CaptureId);
         this.runBeforeImGuiRender.Enqueue(
             () =>
             {
                 try
                 {
-                    tcs.SetResult(func());
+                    using var call = FrameTimingDetail.Begin(DetailPhase.ExecuteBefore, DetailGroup.Queue, link: request, linkCapture: capture);
+                    var result = func();
+                    call.End();
+                    tcs.SetResult(result);
                 }
                 catch (Exception e)
                 {
                     tcs.SetException(e);
                 }
             });
+        enqueue.End();
         return tcs.Task;
     }
 
@@ -443,12 +461,16 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     public Task RunAfterImGuiRender(Action action)
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var enqueue = FrameTimingDetail.Begin(DetailPhase.EnqueueAfter, DetailGroup.Queue);
+        var (request, capture) = (enqueue.Id, enqueue.CaptureId);
         this.runAfterImGuiRender.Enqueue(
             () =>
             {
                 try
                 {
+                    using var call = FrameTimingDetail.Begin(DetailPhase.ExecuteAfter, DetailGroup.Queue, link: request, linkCapture: capture);
                     action();
+                    call.End();
                     tcs.SetResult();
                 }
                 catch (Exception e)
@@ -456,6 +478,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
                     tcs.SetException(e);
                 }
             });
+        enqueue.End();
         return tcs.Task;
     }
 
@@ -467,18 +490,24 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     public Task<T> RunAfterImGuiRender<T>(Func<T> func)
     {
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var enqueue = FrameTimingDetail.Begin(DetailPhase.EnqueueAfter, DetailGroup.Queue);
+        var (request, capture) = (enqueue.Id, enqueue.CaptureId);
         this.runAfterImGuiRender.Enqueue(
             () =>
             {
                 try
                 {
-                    tcs.SetResult(func());
+                    using var call = FrameTimingDetail.Begin(DetailPhase.ExecuteAfter, DetailGroup.Queue, link: request, linkCapture: capture);
+                    var result = func();
+                    call.End();
+                    tcs.SetResult(result);
                 }
                 catch (Exception e)
                 {
                     tcs.SetException(e);
                 }
             });
+        enqueue.End();
         return tcs.Task;
     }
 
@@ -832,16 +861,16 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         // Middleware may hold the device lock needed by Step; waiting here can deadlock.
         // Reject contention before backend initialization, counters, or queued work.
         var admission = timing.Begin(FrameTimingSpan.MainAdmission);
-        var frameworkAcquired = false;
+        ThreadSafety.FrameworkScope framework = default;
         try
         {
             using (var frameworkGuard = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.MainFrameworkGuard)))
             {
-                frameworkAcquired = ThreadSafety.NativeFrameworkRenderSyncRoot.TryEnter();
-                frameworkGuard.End(frameworkAcquired ? FrameTimingOutcome.Completed : FrameTimingOutcome.Contended);
+                framework = ThreadSafety.EnterFramework(tryOnly: true);
+                frameworkGuard.End(framework.Acquired ? FrameTimingOutcome.Completed : FrameTimingOutcome.Contended);
             }
 
-            if (!frameworkAcquired)
+            if (!framework.Acquired)
             {
                 admission.End(FrameTimingOutcome.Contended);
                 admission = default;
@@ -849,7 +878,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
             }
 
             using var renderGuard = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.MainRenderGuard));
-            using var renderLock = this.renderDalamudLock.EnterScope();
+            using var renderLock = new FrameTimingRenderLock(this.renderDalamudLock, ref this.renderDepth);
             renderGuard.End();
 
             var readiness = this.RenderDalamudCheckAndInitialize(swapChain, flags, ref target);
@@ -890,8 +919,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         finally
         {
             admission.End(FrameTimingOutcome.Failed, target);
-            if (frameworkAcquired)
-                ThreadSafety.NativeFrameworkRenderSyncRoot.Exit();
+            framework.Dispose();
         }
     }
 
@@ -1115,7 +1143,12 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         }
 
         while (this.pendingRetireQueue.TryDequeue(out var action))
+        {
+            using var promotion = FrameTimingDetail.Begin(
+                DetailPhase.RetirePromotion, DetailGroup.Retirement, link: action.Request, linkCapture: action.CaptureId);
             this.frameRetireActions.Add(action);
+            promotion.End();
+        }
     }
 
     private unsafe void SetupHooks(
@@ -1633,6 +1666,35 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         else
         {
             this.DrawSuppressed?.Invoke();
+        }
+    }
+
+    /// <summary>Cleanup and its submission identity, without holding the recording session alive.</summary>
+    internal readonly record struct Retirement(Action Callback, long Request, long CaptureId)
+    {
+        /// <summary>Preserves the usual per-handler error boundary for multicast cleanup actions.</summary>
+        public void InvokeSafely()
+        {
+            if (!FrameTimingDetail.Enabled(DetailGroup.Retirement))
+            {
+                this.Callback.InvokeSafely();
+                return;
+            }
+
+            foreach (var action in Delegate.EnumerateInvocationList(this.Callback))
+            {
+                try
+                {
+                    using var call = FrameTimingDetail.Begin(
+                        DetailPhase.RetireAction, DetailGroup.Retirement, link: this.Request, linkCapture: this.CaptureId);
+                    action();
+                    call.End();
+                }
+                catch (Exception ex)
+                {
+                    Serilog.Log.Error(ex, "Exception during raise of {handler}", action.Method);
+                }
+            }
         }
     }
 

@@ -88,6 +88,7 @@ internal static class FrameTimingCaptureComparison
             summary.Records.Count, summary.Capacity, summary.DroppedRecords, summary.UnreadRecords)
         {
             Recovery = capture.Recovery,
+            Details = capture.DetailView ?? (capture.Details is { } details ? FrameTimingDetailProjection.Create(details, summary, cancellationToken) : null),
         };
 
         // Retain only aggregate statistics and the small amount of evidence used to explain them.
@@ -147,6 +148,12 @@ internal static class FrameTimingCaptureComparison
 
         if (!a.CoverageComplete || !b.CoverageComplete)
             yield return FrameTimingComparisonLimit.IncompleteCoverage;
+
+        if (a.Details?.Groups != b.Details?.Groups)
+            yield return FrameTimingComparisonLimit.ContributorGroupsDiffer;
+
+        if (a.Details is { Complete: false } || b.Details is { Complete: false })
+            yield return FrameTimingComparisonLimit.IncompleteContributorCoverage;
 
         if (a.Qualification.Status != FrameTimingCaptureQualificationStatus.Qualified || b.Qualification.Status != FrameTimingCaptureQualificationStatus.Qualified)
             yield return FrameTimingComparisonLimit.ClosedWindowNotQualified;

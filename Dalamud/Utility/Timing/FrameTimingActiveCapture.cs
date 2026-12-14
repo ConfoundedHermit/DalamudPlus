@@ -8,7 +8,7 @@ namespace Dalamud.Utility.Timing;
 /// <summary>Owns append-only storage and the monotonic bounds of one active capture.</summary>
 internal sealed class FrameTimingActiveCapture(
     long id, FrameTimingCaptureOptions options, long sessionId, int capacity, TimeProvider clock, FrameTimingRecorder? recorder = null,
-    bool monitorAnalysisActive = false, Action? afterCapacityPublication = null)
+    bool monitorAnalysisActive = false, Action? afterCapacityPublication = null, DetailBuffer.OwnerTable? owners = null)
 {
     // A single seal also snapshots which possible publications can still affect cadence adjacency.
     private const long UntrackedCadenceWriter = 1L << 42;
@@ -26,6 +26,9 @@ internal sealed class FrameTimingActiveCapture(
     private readonly long leadInTicks = FrameTimingCaptureTicks.FromDuration(options.LeadIn, clock.TimestampFrequency);
     private readonly long? durationTicks = options.Duration is { } duration ? FrameTimingCaptureTicks.FromDuration(duration, clock.TimestampFrequency) : null;
     private readonly TimeProvider clock = clock;
+    private readonly DetailBuffer? details = options.Details == DetailGroup.None ? null :
+        new(options.Details, id, sessionId, clock, Math.Min(DetailBuffer.Capacity, capacity * 3), owners);
+
     private Storage? storage = new(capacity);
     private StopRequest? stop;
     private ArmBoundary? arm;
@@ -43,7 +46,22 @@ internal sealed class FrameTimingActiveCapture(
     internal long ObservationId => this.ObserveAdmissionVersion() > 0 ? id : 0;
 
     /// <summary>Gets a value indicating whether any writers can still publish records for this capture.</summary>
-    internal bool HasWriters => this.ElapsedWrites.HasPending || (Volatile.Read(ref this.writers) & long.MaxValue) != 0;
+    internal bool HasWriters => this.ElapsedWrites.HasPending || (Volatile.Read(ref this.writers) & long.MaxValue) != 0 ||
+                                this.details is { HasWriters: true };
+
+    /// <summary>Gets the selected probes after establishing the same arm boundary used for Summary.</summary>
+    internal DetailBuffer? Details
+    {
+        get
+        {
+            if (this.details is null || this.ObservationId == 0)
+                return null;
+
+            var bounds = this.ElapsedBounds;
+            this.details.SetBounds(bounds.Start, bounds.End);
+            return this.details;
+        }
+    }
 
     /// <summary>Gets the live reservation counter shared with this capture for elapsed completions.</summary>
     internal FrameTimingBuffer.PendingWrites ElapsedWrites { get; } = new();
@@ -144,6 +162,7 @@ internal sealed class FrameTimingActiveCapture(
         // Already admitted writers keep their storage alive without delaying finalization.
         Interlocked.Or(ref this.writers, long.MinValue);
         this.ElapsedWrites.Seal();
+        this.details?.Discard();
         Interlocked.Exchange(ref this.storage, null);
         return null;
     }
@@ -152,6 +171,7 @@ internal sealed class FrameTimingActiveCapture(
     internal void Abandon()
     {
         this.RequestStop(this.clock.GetTimestamp(), FrameTimingCaptureStopReason.Disabled);
+        this.details?.Discard();
         Interlocked.Exchange(ref this.storage, null);
     }
 
@@ -252,6 +272,7 @@ internal sealed class FrameTimingActiveCapture(
                        Interlocked.CompareExchange(ref this.stop, new(tick, reason, publication, extendsCapacitySample), null) is null;
         Interlocked.Or(ref this.writers, long.MinValue);
         this.ElapsedWrites.Seal();
+        this.details?.Seal();
         try
         {
             if (accepted && publication != CapacityPublication.None)
@@ -353,6 +374,7 @@ internal sealed class FrameTimingActiveCapture(
         var target = Interlocked.Exchange(ref this.storage, null)!;
         var cutoff = request.Tick;
         var startTick = Math.Min(this.StartTick, cutoff);
+        var contributors = this.details?.Freeze(startTick, cutoff);
 
         // Read the stamps before copying slots. A stamp that disappeared since the seal has
         // already settled; any newly visible stamp from a rejected pin can only widen uncertainty.
@@ -432,24 +454,38 @@ internal sealed class FrameTimingActiveCapture(
             lossesValidated && unread == 0 && !pending, records, nonCadenceLosses, cadenceLosses,
             cadenceReadValidated, cadenceUncertainty: cadenceUncertainty, completionReadValidated: completionReadValidated);
         leadIn.Sort(FrameTimingCaptureSummary.CompareRecordTime);
-        return new(options, request.Reason, summary, this.ArmedTick, leadIn.ToImmutable(), leadInComplete) { Identity = id };
+        return new(options, request.Reason, summary, this.ArmedTick, leadIn.ToImmutable(), leadInComplete)
+        {
+            Identity = id,
+            Details = contributors,
+            DetailView = contributors is null ? null : FrameTimingDetailProjection.Create(contributors, summary),
+        };
     }
 
     /// <summary>Identifies an entry without pinning its storage or keeping a publication in flight.</summary>
-    internal readonly record struct Replay(FrameTimingActiveCapture? Capture, int Index)
+    internal readonly record struct Replay(FrameTimingActiveCapture? Capture, int Index, long OperationId = 0)
     {
         /// <summary>Records the renderer's return when no enclosing span can publish it.</summary>
         /// <param name="outcome">The outcome of this replay invocation.</param>
-        internal void CompleteIndependent(FrameTimingOutcome outcome)
+        /// <param name="detail">The associated contributor entry, if selected.</param>
+        internal void CompleteIndependent(FrameTimingOutcome outcome, DetailScope detail = default)
         {
             if (this.Capture is not { } capture)
+            {
+                detail.End((DetailResult)outcome);
                 return;
+            }
 
             var writer = capture.BeginWrite(mayPublishCadence: false);
             try
             {
-                if (writer.IsActive)
-                    writer.CompleteReplay(this.Index, capture.clock.GetTimestamp(), outcome);
+                using var returning = detail.BeginReturn();
+                if (!writer.IsActive)
+                    return;
+
+                var tick = capture.clock.GetTimestamp();
+                returning.Commit((DetailResult)outcome, sampledTick: tick);
+                writer.CompleteReplay(this.Index, tick, outcome);
             }
             finally
             {
@@ -574,7 +610,7 @@ internal sealed class FrameTimingActiveCapture(
             slot.Record = record;
             slot.ObservedByTick = controlsObservedByTick;
             if (record.Span == FrameTimingSpan.CaptureReplayEntry)
-                replay = new(capture, index);
+                replay = new(capture, index, record.OperationId);
             Volatile.Write(ref slot.State, record.Kind == FrameTimingRecordKind.Cadence ? ReservedCadence : ReservedNonCadence);
             if (index == this.target.Records.Length - 1)
                 this.CommitAtCapacity(capture, ref slot, Math.Max(record.EndTick, controlsObservedByTick), CapacityPublication.FinalRecord);

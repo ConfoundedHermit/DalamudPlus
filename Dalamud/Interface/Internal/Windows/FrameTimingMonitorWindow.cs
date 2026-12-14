@@ -17,7 +17,7 @@ using Dalamud.Utility.Timing;
 namespace Dalamud.Interface.Internal.Windows;
 
 /// <summary>Displays callback cadence, inclusive elapsed spans, and main UI age for timing sessions and capture comparisons.</summary>
-internal sealed class FrameTimingMonitorWindow : Window
+internal sealed partial class FrameTimingMonitorWindow : Window
 {
     private const ImGuiTableFlags TableFlags =
         ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.Resizable | ImGuiTableFlags.SizingStretchProp;
@@ -41,6 +41,7 @@ internal sealed class FrameTimingMonitorWindow : Window
     private int captureLeadInSeconds = 10;
     private int captureDurationSeconds = 60;
     private int captureExpectedCyclesPerSecond = FrameTimingCaptureLimits.DefaultPlanningCyclesPerSecond;
+    private DetailGroup captureDetails;
     private string captureWorkload = string.Empty;
     private string captureMachine = string.Empty;
     private string exportWorkload = string.Empty;
@@ -325,7 +326,7 @@ internal sealed class FrameTimingMonitorWindow : Window
         ImGui.Spacing();
         ImGui.TextWrapped("Why can the UI look frozen?"u8);
         ImGui.Separator();
-        ImGui.TextWrapped("If Main UI age keeps rising while presentation continues, the renderer may be reusing old draw commands. These CPU timings alone cannot identify a plugin, measure GPU time or confirm what reached the screen."u8);
+        ImGui.TextWrapped("Rising Main UI age during replay can indicate older draw commands. In Captures, select Contributor probes to see open operations and progress by thread. A blocked call alone cannot establish plugin fault, GPU progress or what reached the screen."u8);
         ImGui.TextWrapped("Before reproducing a freeze, set up automatic export in Captures and start a timed capture. Open the file in Inspect to find work still running at cutoff. Use Compare for two runs."u8);
         if (ImGui.Button("Close guide"u8))
             ImGui.CloseCurrentPopup();
@@ -775,6 +776,8 @@ internal sealed class FrameTimingMonitorWindow : Window
         FrameTimingComparisonLimit.ClosedWindowNotQualified => "Closed-window qualification was not demonstrated for both captures.",
         FrameTimingComparisonLimit.OperatorConfirmationMissing => "At least one capture lacks operator confirmation that controls were closed.",
         FrameTimingComparisonLimit.OperatorNotesDiffer => "Operator workload or machine notes differ.",
+        FrameTimingComparisonLimit.ContributorGroupsDiffer => "Contributor selections differ. Probe cost and observable work can differ between runs.",
+        FrameTimingComparisonLimit.IncompleteContributorCoverage => "Contributor evidence is incomplete in at least one capture. Check retention, missing links and owner mappings.",
         _ => "Unrecognized comparison limit.",
     };
 
@@ -910,6 +913,7 @@ internal sealed class FrameTimingMonitorWindow : Window
             ImGui.TextWrapped("Unrecognized collector version. Collector-specific timing and replay checks were skipped."u8);
 
         DrawRecovery("Saved capture", capture.Metadata.Recovery);
+        DrawContributors("Saved capture", capture.Metadata.Details);
         ImGui.Separator();
         ImGui.TextWrapped("Callback cadence through cutoff measures delivered entries. Displayed pacing is unavailable."u8);
         foreach (var row in capture.Cadence)
@@ -985,6 +989,8 @@ internal sealed class FrameTimingMonitorWindow : Window
 
         DrawRecovery("Baseline", result.Baseline.Recovery);
         DrawRecovery("Candidate", result.Candidate.Recovery);
+        DrawContributors("Baseline", result.Baseline.Details);
+        DrawContributors("Candidate", result.Candidate.Details);
         if (!result.Limits.IsEmpty)
         {
             ImGui.TextUnformatted("Comparability limits"u8);
@@ -1375,6 +1381,7 @@ internal sealed class FrameTimingMonitorWindow : Window
         ImGui.TextWrapped($"Manual capacity: {manualCapacity:N0} records (~{manualCapacity / estimatedRecordsPerSecond:F1} s at {expectedCycles} cycles/s).");
         ImGui.TextWrapped($"Timed capacity: {timedCapacity:N0} records (~{timedCapacity / estimatedRecordsPerSecond:F1} s at {expectedCycles} cycles/s).");
         ImGui.TextWrapped("Estimates assume one update, kernel present, and DXGI present with one replay per cycle. Extra work can shorten either run."u8);
+        this.DrawContributorSelection();
         ImGui.InputText("Run workload / warmup"u8, ref this.captureWorkload, MaximumNotesLength);
         ImGui.InputText("Run machine / graphics"u8, ref this.captureMachine, MaximumNotesLength);
         if (ImGui.Checkbox("Automatically export the next timed capture"u8, ref this.automaticExport) &&
@@ -1402,7 +1409,8 @@ internal sealed class FrameTimingMonitorWindow : Window
                 this.targetRate,
                 new(this.captureWorkload, this.captureMachine, false),
                 expectedCycles,
-                startTimed && this.automaticExport ? this.automaticExportPath : null);
+                startTimed && this.automaticExport ? this.automaticExportPath : null,
+                this.captureDetails);
         }
 
         ImGui.TextWrapped("Both modes use the lead-in. For a closed-window benchmark, use timed capture, close this window, and hide the Debug menu (/xldev) before the lead-in ends. Reopen with /xlframetimes after the deadline."u8);
@@ -1475,6 +1483,7 @@ internal sealed class FrameTimingMonitorWindow : Window
         }
 
         DrawRecovery("Frozen capture", capture.Recovery);
+        DrawContributors("Frozen capture", capture.DetailView);
         if (ImGui.Checkbox("Show frozen capture in charts"u8, ref this.showFrozenCapture))
             this.ClearSelection();
 

@@ -12,6 +12,7 @@ internal sealed class FrameTimingBuffer
     private const int MaxTrackedDrops = 256;
     private static readonly FrameTimingSource[] Sources = Enum.GetValues<FrameTimingSource>();
 
+    private readonly TimeProvider? clock;
     private readonly Slot[] slots;
     // A failed reservation leaves the previous record in its slot. Track the latest failure so readers can recover it.
     private readonly long[] droppedSequences;
@@ -23,7 +24,7 @@ internal sealed class FrameTimingBuffer
     // Ignore sequence stamps at or below this boundary when reading reused storage.
     private readonly long sequenceBase;
     private long nextSequence;
-    private int activeWrites;
+    private PendingWrites? captureWrites;
     private long droppedRecords;
     private long latestDroppedStartTick;
     private long cadenceDropCount;
@@ -35,9 +36,11 @@ internal sealed class FrameTimingBuffer
 
     /// <summary>Initializes a new instance of the <see cref="FrameTimingBuffer"/> class with its own ring storage.</summary>
     /// <param name="capacity">The maximum number of records the ring holds.</param>
-    internal FrameTimingBuffer(int capacity)
+    /// <param name="clock">An optional monotonic test clock.</param>
+    internal FrameTimingBuffer(int capacity, TimeProvider? clock = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+        this.clock = clock;
         this.slots = new Slot[capacity];
         this.droppedSequences = new long[capacity];
         var trackedDropCapacity = Math.Min(capacity, MaxTrackedDrops);
@@ -47,6 +50,7 @@ internal sealed class FrameTimingBuffer
 
     private FrameTimingBuffer(FrameTimingBuffer previous)
     {
+        this.clock = previous.clock;
         this.slots = previous.slots;
         this.droppedSequences = previous.droppedSequences;
         this.cadenceDrops = previous.cadenceDrops;
@@ -55,18 +59,77 @@ internal sealed class FrameTimingBuffer
         this.nextSequence = this.sequenceBase;
     }
 
+    /// <summary>Gets the live reservation counter used when no capture can retain the span.</summary>
+    internal PendingWrites LiveWrites { get; } = new();
+
+    private bool HasPendingWrites => Volatile.Read(ref this.captureWrites)?.HasPending == true || this.LiveWrites.HasPending;
+
     /// <summary>Starts a new history using the storage of a session that has no remaining writers or readers.</summary>
     /// <returns>A history that excludes all sequences written by the previous session.</returns>
     internal FrameTimingBuffer CreateSuccessor() => new(this);
+
+    /// <summary>Tracks pending completions in the attached capture after the previous counter has drained.</summary>
+    /// <param name="writes">The new capture's elapsed write counter.</param>
+    internal void TrackCaptureWrites(PendingWrites writes) => Volatile.Write(ref this.captureWrites, writes);
+
+    /// <summary>Samples the shared monotonic timing clock.</summary>
+    /// <returns>The current timestamp in clock ticks.</returns>
+    internal long GetTimestamp() => this.clock?.GetTimestamp() ?? Stopwatch.GetTimestamp();
+
+    /// <summary>Reserves one live write and samples elapsed completion identically with and without capture.</summary>
+    /// <param name="target">The reservation counter and optional capture selected at span start.</param>
+    /// <param name="sequence">The live history reservation to complete with <see cref="Write"/>.</param>
+    /// <param name="endTick">The completion timestamp shared by live history and capture.</param>
+    /// <returns>The capture writer to dispose after publication, inactive for live-only completions.</returns>
+    internal FrameTimingActiveCapture.Writer SampleElapsedEnd(
+        in FrameTimingSession.ElapsedTarget target, out long sequence, out long endTick)
+    {
+        // A late completion after freeze belongs only to live history. No reservation is
+        // held across the work itself, even if the callback never returns.
+        var writes = target.Writes;
+        if (!writes.TryReserve())
+        {
+            writes = this.LiveWrites;
+            writes.Reserve();
+        }
+
+        try
+        {
+            endTick = this.GetTimestamp();
+        }
+        catch
+        {
+            writes.Release();
+            throw;
+        }
+
+        if (writes == this.LiveWrites)
+        {
+            sequence = Interlocked.Increment(ref this.nextSequence);
+            return default;
+        }
+
+        // Keep the live read covered while the original reservation is handed off to
+        // the capture publication or released for an out-of-range end.
+        sequence = this.ReserveWrite();
+        return target.Capture!.BeginElapsedWrite(endTick);
+    }
 
     /// <summary>Reserves a write before sampling its completion or event tick.</summary>
     /// <param name="sequence">The reservation to complete with <see cref="Write"/>.</param>
     /// <returns>The timestamp sampled after reserving the sequence.</returns>
     internal long BeginWrite(out long sequence)
     {
-        Interlocked.Increment(ref this.activeWrites);
-        sequence = Interlocked.Increment(ref this.nextSequence);
-        return Stopwatch.GetTimestamp();
+        sequence = this.ReserveWrite();
+        return this.GetTimestamp();
+    }
+
+    /// <summary>Reserves an elapsed or point write before its shared timing sample.</summary>
+    /// <returns>The reservation to complete with <see cref="Write"/>.</returns>
+    internal long ReserveWrite()
+    {
+        this.LiveWrites.Reserve();
+        return Interlocked.Increment(ref this.nextSequence);
     }
 
     /// <summary>Samples a cadence tick while marking it pending until admission is resolved.</summary>
@@ -74,9 +137,12 @@ internal sealed class FrameTimingBuffer
     /// <remarks>Resolve the pending entry with <see cref="WriteCadence"/> or <see cref="CancelCadenceWrite"/>.</remarks>
     internal long BeginCadenceWrite()
     {
-        Interlocked.Increment(ref this.activeWrites);
-        return Stopwatch.GetTimestamp();
+        this.ReserveCadenceWrite();
+        return this.GetTimestamp();
     }
+
+    /// <summary>Marks a cadence entry pending before its shared timing sample.</summary>
+    internal void ReserveCadenceWrite() => this.LiveWrites.Reserve();
 
     /// <summary>Reserves a sequence only for an accepted cadence entry and publishes it.</summary>
     /// <param name="record">The cadence entry for the pending tick.</param>
@@ -84,7 +150,7 @@ internal sealed class FrameTimingBuffer
         this.Write(Interlocked.Increment(ref this.nextSequence), record);
 
     /// <summary>Clears a pending cadence write after admission closes.</summary>
-    internal void CancelCadenceWrite() => Interlocked.Decrement(ref this.activeWrites);
+    internal void CancelCadenceWrite() => this.LiveWrites.Release();
 
     /// <summary>Publishes the record or counts the loss without waiting for an occupied slot.</summary>
     /// <param name="sequence">The reserved sequence.</param>
@@ -139,7 +205,7 @@ internal sealed class FrameTimingBuffer
             Volatile.Write(ref slot.Stamp, sequence);
         }
 
-        Interlocked.Decrement(ref this.activeWrites);
+        this.LiveWrites.Release();
     }
 
     /// <summary>Reads retained records with a fixed admission state and closure tick.</summary>
@@ -170,7 +236,7 @@ internal sealed class FrameTimingBuffer
         beforeCutoffSampled?.Invoke();
         // Bracket the cutoff and loss counters to detect reservations or pending writes that can obscure coverage.
         var before = Volatile.Read(ref this.nextSequence);
-        var pendingBefore = Volatile.Read(ref this.activeWrites);
+        var pendingBefore = this.HasPendingWrites;
         var dropCount = Volatile.Read(ref this.droppedRecords);
         var droppedStartTick = Volatile.Read(ref this.latestDroppedStartTick);
         var cadenceDropCount = Volatile.Read(ref this.cadenceDropCount);
@@ -196,8 +262,8 @@ internal sealed class FrameTimingBuffer
                                      : default;
         var evicted = Volatile.Read(ref this.evictedRecords);
         var evictedStartTick = Volatile.Read(ref this.latestEvictedStartTick);
-        var readCutoff = Stopwatch.GetTimestamp();
-        var pendingAfter = Volatile.Read(ref this.activeWrites);
+        var readCutoff = this.GetTimestamp();
+        var pendingAfter = this.HasPendingWrites;
         var last = Volatile.Read(ref this.nextSequence);
         afterCutoffSampled?.Invoke(readCutoff);
 
@@ -206,7 +272,7 @@ internal sealed class FrameTimingBuffer
         var collecting = admitsProbes || readCutoff < openThroughTick;
         var confirmedThrough = admitsProbes ? cadenceCutoff : Math.Min(cadenceCutoff, openThroughTick);
         var canEstablishAdjacency = (admitsProbes || closedByTick != 0) &&
-                                     pendingBefore == 0 && pendingAfter == 0 && before == last;
+                                     !pendingBefore && !pendingAfter && before == last;
         var first = Math.Max(this.sequenceBase, last - this.slots.Length) + 1;
         // Start after the latest evicted start tick to exclude cadence entries that share that tick.
         var retainedFrom = Math.Max(startedTick, evictedStartTick + 1);
@@ -288,9 +354,10 @@ internal sealed class FrameTimingBuffer
                                ? this.cadenceDrops.AsSpan(0, (int)Math.Min(cadenceDropCount, this.cadenceDrops.Length))
                                : Span<CadenceDrop>.Empty;
         records = records[..recordCount];
-        records.Sort(CompareRecordTime);
+        records.Sort(FrameTimingCaptureSummary.CompareRecordTime);
         var previous = previousSummary?.SessionId == sessionId ? previousSummary : null;
-        var history = FrameTimingHistory.Create(records, previous?.Records);
+        var clockFrequency = this.clock?.TimestampFrequency ?? Stopwatch.Frequency;
+        var history = FrameTimingHistory.Create(records, previous?.Records, clockFrequency);
         // Reuse intervals when both reads validate the same history without drops or a change in included entries.
         var cadence = previous is { ReadValidated: true, DroppedRecords: 0 } && readValidated && dropCount == 0 &&
                       ReferenceEquals(history, previous.Records) &&
@@ -304,22 +371,10 @@ internal sealed class FrameTimingBuffer
             sessionId, startedTick, Math.Min(retainedFrom, cadenceCutoff), cadenceCutoff, confirmedThrough,
             collecting, this.slots.Length, dropCount, evicted, missing, recordCoverageComplete, history, cadence)
         {
+            ClockFrequency = clockFrequency,
             ReadValidated = readValidated,
             NonCadenceLosses = nonCadenceLosses,
         };
-    }
-
-    private static int CompareRecordTime(FrameTimingRecord left, FrameTimingRecord right)
-    {
-        var byStart = left.StartTick.CompareTo(right.StartTick);
-        if (byStart != 0)
-            return byStart;
-
-        // Break timestamp ties consistently so otherwise unchanged history blocks can be shared.
-        return (left.OperationId, left.EndTick, (byte)left.Kind, (byte)left.Source, (byte)left.Span, left.ThreadId,
-                (byte)left.Outcome, (byte)left.Target, left.NativeStatus, left.SnapshotId, left.SnapshotAgeTicks)
-            .CompareTo((right.OperationId, right.EndTick, (byte)right.Kind, (byte)right.Source, (byte)right.Span, right.ThreadId,
-                        (byte)right.Outcome, (byte)right.Target, right.NativeStatus, right.SnapshotId, right.SnapshotAgeTicks));
     }
 
     private static ImmutableArray<FrameTimingCadence> RefreshCadenceCoverage(
@@ -345,81 +400,21 @@ internal sealed class FrameTimingBuffer
         ReadOnlySpan<CadenceDrop> trackedDrops,
         ReadOnlySpan<DropRange> overflow)
     {
-        var cadence = ImmutableArray.CreateBuilder<FrameTimingCadence>(Sources.Length - 1);
-        var hasCadenceWindow = retainedFrom < cadenceCutoff;
-        Span<long> dropTickWorkspace = stackalloc long[trackedDrops.Length];
-        Span<int> entryCounts = stackalloc int[(int)Sources[^1] + 1];
-        entryCounts.Clear();
-        foreach (ref readonly var record in records)
-        {
-            if (record.StartTick >= cadenceCutoff)
-                break;
+        var lossCount = trackedDrops.Length + overflow.Length;
+        Span<FrameTimingCaptureCadenceLoss> losses = lossCount > 0 ? stackalloc FrameTimingCaptureCadenceLoss[lossCount] : [];
+        var count = 0;
+        foreach (var drop in trackedDrops)
+            losses[count++] = new(drop.Source, drop.Tick, drop.Tick);
 
-            if (record.Kind == FrameTimingRecordKind.Cadence && (int)record.Source < entryCounts.Length)
-                entryCounts[(int)record.Source]++;
+        for (var i = 0; i < overflow.Length; i++)
+        {
+            var range = overflow[i];
+            if (range.FirstTick <= range.LastTick)
+                losses[count++] = new((FrameTimingSource)i, range.FirstTick, range.LastTick);
         }
 
-        foreach (var source in Sources)
-        {
-            if (source == FrameTimingSource.None)
-                continue;
-
-            var overflowRange = overflow.IsEmpty ? DropRange.Empty : overflow[(int)source];
-            var overflowInWindow = hasCadenceWindow && overflowRange.Intersects(retainedFrom, cadenceCutoff - 1);
-            var dropTickCount = 0;
-            foreach (var drop in trackedDrops)
-            {
-                if (drop.Source == source && drop.Tick >= retainedFrom && drop.Tick < cadenceCutoff)
-                    dropTickWorkspace[dropTickCount++] = drop.Tick;
-            }
-
-            var droppedTicks = dropTickWorkspace[..dropTickCount];
-            var entryCount = entryCounts[(int)source];
-            var entries = ImmutableArray.CreateBuilder<FrameTimingRecord>(entryCount);
-            if (entryCount > 0)
-            {
-                foreach (ref readonly var record in records)
-                {
-                    if (record.Kind == FrameTimingRecordKind.Cadence && record.Source == source && record.StartTick < cadenceCutoff)
-                        entries.Add(record);
-                }
-            }
-
-            var intervals = ImmutableArray.CreateBuilder<FrameTimingInterval>(canEstablishAdjacency ? Math.Max(0, entryCount - 1) : 0);
-            if (canEstablishAdjacency)
-            {
-                droppedTicks.Sort();
-                var nextDrop = 0;
-                for (var i = 1; i < entries.Count; i++)
-                {
-                    var previousTick = entries[i - 1].StartTick;
-                    var currentTick = entries[i].StartTick;
-                    // A dropped entry sharing either endpoint's tick can make adjacency ambiguous.
-                    while (nextDrop < droppedTicks.Length && droppedTicks[nextDrop] < previousTick)
-                        nextDrop++;
-
-                    if ((nextDrop == droppedTicks.Length || droppedTicks[nextDrop] > currentTick) &&
-                        (!overflowInWindow || !overflowRange.Intersects(previousTick, currentTick)))
-                        intervals.Add(new(previousTick, currentTick));
-                }
-            }
-
-            var cadenceComplete = readComplete && droppedTicks.IsEmpty && !overflowInWindow;
-            var lossRanges = ImmutableArray.CreateBuilder<FrameTimingInterval>(dropTickCount + (overflowInWindow ? 1 : 0));
-            foreach (var tick in droppedTicks)
-                lossRanges.Add(new(tick, tick));
-
-            if (overflowInWindow)
-                lossRanges.Add(new(overflowRange.FirstTick, overflowRange.LastTick));
-
-            cadence.Add(new(source, cadenceComplete, entries.MoveToImmutable(), intervals.DrainToImmutable())
-            {
-                ReadValidated = readValidated,
-                LossRanges = lossRanges.MoveToImmutable(),
-            });
-        }
-
-        return cadence.MoveToImmutable();
+        return FrameTimingCaptureSummary.BuildCadence(records, cadenceCutoff, retainedFrom, canEstablishAdjacency,
+                                                     readValidated, readComplete, losses[..count]);
     }
 
     private static DropRange[] CreateDropRanges()
@@ -463,9 +458,6 @@ internal sealed class FrameTimingBuffer
         public long LastTick;
 
         public static DropRange Empty => new() { FirstTick = long.MaxValue };
-
-        public readonly bool Intersects(long firstTick, long lastTick) =>
-            this.FirstTick <= this.LastTick && this.FirstTick <= lastTick && this.LastTick >= firstTick;
     }
 
     private struct Slot
@@ -473,5 +465,35 @@ internal sealed class FrameTimingBuffer
         // Zero is empty. A negative sequence reserves the slot. A positive sequence identifies a committed record.
         public long Stamp;
         public FrameTimingRecord Record;
+    }
+
+    /// <summary>Counts pending live writes. A capture seals its own counter when freezing.</summary>
+    internal sealed class PendingWrites
+    {
+        private int count;
+
+        /// <summary>Gets a value indicating whether any reservations remain outstanding.</summary>
+        internal bool HasPending => (Volatile.Read(ref this.count) & int.MaxValue) != 0;
+
+        /// <summary>Reserves a write on the live history counter, which always remains open.</summary>
+        internal void Reserve() => Interlocked.Increment(ref this.count);
+
+        /// <summary>Reserves a write unless the counter is already sealed.</summary>
+        /// <returns><c>true</c> if the caller acquired a reservation it must release.</returns>
+        internal bool TryReserve()
+        {
+            if (Interlocked.Increment(ref this.count) > 0)
+                return true;
+
+            this.Release();
+            return false;
+        }
+
+        /// <summary>Releases one reservation after publication or cancellation.</summary>
+        internal void Release() => Interlocked.Decrement(ref this.count);
+
+        /// <summary>Closes the capture counter to new reservations without waiting for writers.</summary>
+        /// <returns>Whether any reservations were outstanding when this call sampled the counter.</returns>
+        internal bool Seal() => (Interlocked.Or(ref this.count, int.MinValue) & int.MaxValue) != 0;
     }
 }

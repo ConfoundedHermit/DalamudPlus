@@ -4,10 +4,12 @@ namespace Dalamud.Utility.Timing;
 /// <param name="probe">The active span, if timing is enabled.</param>
 /// <param name="target">The presentation target when known.</param>
 /// <param name="snapshot">The replay snapshot when applicable.</param>
+/// <param name="snapshotAgeSampleTick">The renderer-entry tick, or zero to use the elapsed start.</param>
 internal ref struct FrameTimingSpanScope(
     FrameTimingProbe probe,
     FrameTimingTarget target = FrameTimingTarget.Unknown,
-    FrameTimingSnapshot snapshot = default)
+    FrameTimingSnapshot snapshot = default,
+    long snapshotAgeSampleTick = 0)
 {
     private readonly FrameTimingProbe probe = probe;
     private bool ended;
@@ -22,7 +24,7 @@ internal ref struct FrameTimingSpanScope(
             return 0;
 
         this.ended = true;
-        return this.probe.End(outcome, target, nativeStatus, snapshot);
+        return this.probe.End(outcome, target, nativeStatus, snapshot, snapshotAgeSampleTick);
     }
 
     /// <summary>Records failure if the scope exits before an outcome is supplied.</summary>

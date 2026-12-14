@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 
@@ -54,6 +55,12 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     // Protected by drawDataLock. Timing metadata belongs to the same published draw data.
     private bool hasSnapshot;
     private FrameTimingSnapshot snapshotTiming;
+    private long capturePublicationId;
+    private long capturePublicationVisibility;
+
+    // Step runs on the game thread. Only the first observation of an already visible state needs a point.
+    private long captureVisibleId;
+    private long captureVisibleState;
 
     // Detects resize during UI construction, which runs outside drawDataLock.
     private long resizeGeneration;
@@ -445,6 +452,20 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         if (this.IsResizeInProgress)
             return FrameTimingOutcome.Suspended;
 
+        var captureId = step.CaptureObservationId;
+        // The capture can arm during UI construction. Snapshot visibility does not depend on capture admission.
+        var controls = FrameTimingCaptureControls.Instance;
+        var controlsAtBuild = controls.State;
+        var controlsGeneration = FrameTimingCaptureControls.GetGeneration(controlsAtBuild);
+        var hiddenObservedTick = captureId != 0 && FrameTimingCaptureControls.IsHidden(controlsAtBuild) ? Stopwatch.GetTimestamp() : 0;
+        if (captureId != 0 && FrameTimingCaptureControls.IsVisible(controlsAtBuild) &&
+            (captureId != this.captureVisibleId || controlsAtBuild != this.captureVisibleState) &&
+            step.RecordVisibleControls(controls, controlsAtBuild, captureId))
+        {
+            this.captureVisibleId = captureId;
+            this.captureVisibleState = controlsAtBuild;
+        }
+
         using (var uiBuild = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.UiBuild)))
         {
             this.imguiRenderer.OnNewFrame();
@@ -468,6 +489,11 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             ImGui.Render();
             finalizedTick = uiFinalize.End();
         }
+
+        var controlsAtFinalize = controls.State;
+        var controlsWereVisible = FrameTimingCaptureControls.IsVisible(controlsAtBuild) ||
+                                  FrameTimingCaptureControls.IsVisible(controlsAtFinalize) ||
+                                  (FrameTimingCaptureControls.IsHidden(controlsAtBuild) && controlsAtBuild != controlsAtFinalize);
 
         // Complete platform updates, main capture, and secondary presentation under write exclusion.
         // Native factory hooks may acquire the device lock, so enter it first to preserve lock ordering.
@@ -532,9 +558,18 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             }
 
             // Publish only after main capture, secondary presentation, and retirement succeed.
-            this.snapshotTiming = step.CreateSnapshot(finalizedTick);
+            this.snapshotTiming = step.CreateSnapshot(finalizedTick) with { HasCaptureControls = controlsWereVisible };
             this.hasSnapshot = true;
             step.RecordPublication(this.snapshotTiming);
+            if (hiddenObservedTick != 0 && controlsAtBuild == controlsAtFinalize && this.snapshotTiming.Id > 0 &&
+                (captureId != this.capturePublicationId || controlsAtBuild != this.capturePublicationVisibility) &&
+                step.RecordCapturePoint(FrameTimingSpan.CaptureHiddenPublication, this.snapshotTiming, hiddenObservedTick, captureId,
+                                        controlsGeneration: controlsGeneration))
+            {
+                this.capturePublicationId = captureId;
+                this.capturePublicationVisibility = controlsAtBuild;
+            }
+
             return FrameTimingOutcome.Completed;
         }
         finally
@@ -581,10 +616,8 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             if (!this.hasSnapshot)
                 return FrameTimingOutcome.MissingSnapshot;
 
-            // A normal renderer return counts as a replay even for empty draw data.
-            using var replay = new FrameTimingSpanScope(render.Begin(FrameTimingSpan.MainReplay), target, this.snapshotTiming);
-            this.imguiRenderer.RenderDrawData(new ImDrawDataPtr(this.snapshot.Handle));
-            replay.End();
+            this.imguiRenderer.RenderDrawData(
+                new ImDrawDataPtr(this.snapshot.Handle), render, this.snapshotTiming, FrameTimingRecorder.Instance);
             return FrameTimingOutcome.Completed;
         }
         finally

@@ -492,8 +492,8 @@ public class FrameTimingRecorderTests
         var after = buffer.Read(1, started, static () => (true, 0, 0), previousSummary: before);
 
         Assert.NotSame(before.Records, after.Records);
-        Assert.True(before.Records.Blocks[1] == after.Records.Blocks[0]);
-        Assert.True(before.Records.Blocks[2] == after.Records.Blocks[1]);
+        Assert.True(before.Records.Blocks[1].Equals(after.Records.Blocks[0]));
+        Assert.True(before.Records.Blocks[2].Equals(after.Records.Blocks[1]));
         Assert.Equal(new long[] { 1, 2, 3 }, before.Records.Select(record => record.OperationId));
         Assert.Equal(new long[] { 2, 3, 4 }, after.Records.Select(record => record.OperationId));
         Assert.Equal(1, after.EvictedRecords);

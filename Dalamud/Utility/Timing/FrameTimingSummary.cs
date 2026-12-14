@@ -38,7 +38,10 @@ internal sealed record FrameTimingSummary(
     ImmutableArray<FrameTimingCadence> Cadence)
 {
     /// <summary>Gets the frequency for all raw ticks in the view.</summary>
-    internal long ClockFrequency => Stopwatch.Frequency;
+    internal long ClockFrequency { get; init; } = Stopwatch.Frequency;
+
+    /// <summary>Gets cutoff evidence for a frozen capture.</summary>
+    internal FrameTimingRecovery Recovery { get; init; } = FrameTimingRecovery.Empty;
 
     /// <summary>Gets a value indicating whether the stopped session retains a confirmed range before its uncertain stop boundary.</summary>
     internal bool CanExcludeUncertainStopBoundary => !this.Collecting &&
@@ -49,6 +52,12 @@ internal sealed record FrameTimingSummary(
 
     /// <summary>Gets a value indicating whether the sampled slots and loss metadata support checking coverage of a subrange.</summary>
     internal bool ReadValidated { get; init; }
+
+    /// <summary>Gets a value indicating whether the frozen read can rule out missing returns outside known loss bounds.</summary>
+    internal bool CompletionReadValidated { get; init; }
+
+    /// <summary>Gets the legacy uncertainty bound shared by every cadence source, when present.</summary>
+    internal long? CadenceUncertainFromTick { get; init; }
 
     /// <summary>Gets the endpoint bounds of lost spans and events when the read validated the loss metadata.</summary>
     internal ImmutableArray<FrameTimingRecordLoss> NonCadenceLosses { get; init; } = [];
@@ -79,6 +88,9 @@ internal sealed record FrameTimingCadence(
 {
     /// <summary>Gets a value indicating whether the read supports checking cadence coverage of a subrange.</summary>
     internal bool ReadValidated { get; init; }
+
+    /// <summary>Gets the first possible tick of an unresolved entry for this source, when known.</summary>
+    internal long? UncertainFromTick { get; init; }
 
     /// <summary>Gets the inclusive tick bounds where cadence entries are known or suspected to have been lost.</summary>
     internal ImmutableArray<FrameTimingInterval> LossRanges { get; init; } = [];

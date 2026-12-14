@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Reflection;
@@ -93,12 +94,6 @@ internal class DalamudInterface : IInternalDisposableService
     private Exception? lastDrawError = null;
     private bool isDrawSuppressed = false;
 
-#if DEBUG
-    private bool isImGuiDrawDevMenu = true;
-#else
-    private bool isImGuiDrawDevMenu = false;
-#endif
-
 #if BOOT_AGING
         private bool signaledBoot = false;
 #endif
@@ -138,7 +133,9 @@ internal class DalamudInterface : IInternalDisposableService
         this.pluginStatWindow = new PluginStatWindow { IsOpen = false };
         var frameTimingMonitor = new FrameTimingMonitorController(
             configuration, FrameTimingRecorder.Instance, () => interfaceManager.FrameTimingOverlaySource);
-        this.frameTimingMonitorWindow = new FrameTimingMonitorWindow(frameTimingMonitor);
+        var configurationPath = dalamud.StartInfo.ConfigurationPath;
+        this.frameTimingMonitorWindow = new FrameTimingMonitorWindow(
+            frameTimingMonitor, configurationPath is not null ? Path.GetDirectoryName(configurationPath) : null);
         this.pluginWindow = new PluginInstallerWindow(pluginImageCache, configuration) { IsOpen = false };
         this.settingsWindow = new SettingsWindow { IsOpen = false };
         this.selfTestWindow = new SelfTestWindow(selfTestRegistry) { IsOpen = false };
@@ -188,7 +185,11 @@ internal class DalamudInterface : IInternalDisposableService
         this.interfaceManager.ShowAsserts = configuration.DevMode == true &&
                                             configuration.ImGuiAssertsEnabledAtStartup == true;
 
-        this.isImGuiDrawDevMenu = this.isImGuiDrawDevMenu || configuration.DevBarOpenAtStartup;
+#if DEBUG
+        FrameTimingCaptureControls.Instance.Initialize(debugMenuOpen: true);
+#else
+        FrameTimingCaptureControls.Instance.Initialize(configuration.DevBarOpenAtStartup);
+#endif
 
         this.interfaceManager.Draw += this.OnDraw;
         // Skipped draw dispatch bypasses window callbacks that would release the readout.
@@ -217,7 +218,7 @@ internal class DalamudInterface : IInternalDisposableService
                     titleScreenMenu.AddEntryCore(
                         Loc.Localize("TSMDalamudDevMenu", "Developer Menu"),
                         new ForwardingSharedImmediateTexture(dalamudAssetManager.GetDalamudTextureWrap(DalamudAsset.LogoSmall)),
-                        () => this.isImGuiDrawDevMenu = !this.isImGuiDrawDevMenu);
+                        this.ToggleDevMenu);
                 }
             });
 
@@ -265,8 +266,8 @@ internal class DalamudInterface : IInternalDisposableService
     /// </summary>
     public bool IsDevMenuOpen
     {
-        get => this.isImGuiDrawDevMenu;
-        set => this.isImGuiDrawDevMenu = value;
+        get => FrameTimingCaptureControls.Instance.IsDebugMenuOpen;
+        set => FrameTimingCaptureControls.Instance.SetDebugMenuOpen(value);
     }
 
     /// <summary>
@@ -328,7 +329,7 @@ internal class DalamudInterface : IInternalDisposableService
     /// <summary>
     /// Opens the dev menu bar.
     /// </summary>
-    public void OpenDevMenu() => this.isImGuiDrawDevMenu = true;
+    public void OpenDevMenu() => this.IsDevMenuOpen = true;
 
     /// <summary>
     /// Opens the <see cref="ConsoleWindow"/>.
@@ -357,8 +358,22 @@ internal class DalamudInterface : IInternalDisposableService
     /// <summary>Opens and focuses the Frame Timing Monitor.</summary>
     public void OpenFrameTimingMonitor()
     {
-        this.frameTimingMonitorWindow.IsOpen = true;
-        this.frameTimingMonitorWindow.BringToFront();
+        // Commands can run on a worker. Keep the actual monitor flag and its observation on the window owner.
+        if (ThreadSafety.IsMainThread)
+            OpenOnOwner();
+        else
+            _ = Service<Framework>.Get().RunOnFrameworkThread(OpenOnOwner);
+
+        void OpenOnOwner()
+        {
+            // Framework scheduling can run inline after destruction.
+            if (!ThreadSafety.IsMainThread)
+                return;
+
+            FrameTimingCaptureControls.Instance.SetMonitorOpen(true);
+            this.frameTimingMonitorWindow.IsOpen = true;
+            this.frameTimingMonitorWindow.BringToFront();
+        }
     }
 
     /// <summary>
@@ -479,7 +494,7 @@ internal class DalamudInterface : IInternalDisposableService
     /// <summary>
     /// Toggles the dev menu bar.
     /// </summary>
-    public void ToggleDevMenu() => this.isImGuiDrawDevMenu ^= true;
+    public void ToggleDevMenu() => this.IsDevMenuOpen = !this.IsDevMenuOpen;
 
     /// <summary>
     /// Toggles the <see cref="ConsoleWindow"/>.
@@ -580,6 +595,25 @@ internal class DalamudInterface : IInternalDisposableService
             });
     }
 
+    /// <summary>Draws the windows and reconciles the monitor's capture visibility before snapshot publication.</summary>
+    /// <param name="windowSystem">The window system that contains the monitor.</param>
+    /// <param name="monitor">The frame timing monitor window.</param>
+    /// <param name="controls">The shared capture visibility tracker.</param>
+    internal static void DrawWindowsAndTrackFrameTimingMonitor(
+        WindowSystem windowSystem, FrameTimingMonitorWindow monitor, FrameTimingCaptureControls controls)
+    {
+        try
+        {
+            windowSystem.Draw();
+        }
+        finally
+        {
+            // An earlier window can open the monitor, and its host can close it in the same draw.
+            if (!monitor.IsOpen)
+                controls.SetMonitorOpen(false);
+        }
+    }
+
     private void OnDraw()
     {
         this.FrameCount++;
@@ -613,7 +647,7 @@ internal class DalamudInterface : IInternalDisposableService
                     return;
                 }
 
-                this.WindowSystem.Draw();
+                DrawWindowsAndTrackFrameTimingMonitor(this.WindowSystem, this.frameTimingMonitorWindow, FrameTimingCaptureControls.Instance);
 
                 if (this.isImGuiTestWindowsInMonospace)
                     ImGui.PushFont(InterfaceManager.MonoFont);
@@ -820,7 +854,7 @@ internal class DalamudInterface : IInternalDisposableService
         style.Push(ImGuiStyleVar.WindowBorderSize, 0);
         style.Push(ImGuiStyleVar.FrameBorderSize, 0);
 
-        if (!this.isImGuiDrawDevMenu && !condition.Any())
+        if (!this.IsDevMenuOpen && !condition.Any())
         {
             using var color = ImRaii.PushColor(ImGuiCol.Button, Vector4.Zero);
             color.Push(ImGuiCol.ButtonActive, Vector4.Zero);
@@ -837,7 +871,7 @@ internal class DalamudInterface : IInternalDisposableService
             {
                 ImGui.SetNextItemWidth(40);
                 if (ImGui.Button("###devMenuOpener"u8, new Vector2(20, 20)))
-                    this.isImGuiDrawDevMenu = true;
+                    this.OpenDevMenu();
             }
 
             ImGui.End();
@@ -868,7 +902,7 @@ internal class DalamudInterface : IInternalDisposableService
 
     private unsafe void DrawDevMenu()
     {
-        if (this.isImGuiDrawDevMenu)
+        if (this.IsDevMenuOpen)
         {
             using var barColor = ImRaii.PushColor(ImGuiCol.WindowBg, new Vector4(0.060f, 0.060f, 0.060f, 0.773f));
             barColor.Push(ImGuiCol.MenuBarBg, Vector4.Zero);
@@ -880,7 +914,9 @@ internal class DalamudInterface : IInternalDisposableService
 
                 if (ImGui.BeginMenu("Dalamud"u8))
                 {
-                    ImGui.MenuItem("Draw dev menu"u8, (byte*)null, ref this.isImGuiDrawDevMenu);
+                    var devMenuOpen = this.IsDevMenuOpen;
+                    if (ImGui.MenuItem("Draw dev menu"u8, (byte*)null, ref devMenuOpen))
+                        this.IsDevMenuOpen = devMenuOpen;
 
                     if (ImGui.MenuItem("Draw dev menu at startup"u8, (byte*)null, this.configuration.DevBarOpenAtStartup))
                     {

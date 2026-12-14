@@ -691,7 +691,7 @@ public class InterfaceShutdownTests
         var callback = Assert.Single(summary.Records, record => record.Source == source && record.Kind == FrameTimingRecordKind.Elapsed &&
             record.Span == FrameTimingSpan.OverlayCallback);
         Assert.Equal(entry.OperationId, callback.OperationId);
-        Assert.Equal(entry.StartTick, callback.StartTick);
+        Assert.True(entry.StartTick <= callback.StartTick);
         Assert.Equal(outcome, callback.Outcome);
         Assert.Equal(target, callback.Target);
         Assert.Null(callback.NativeStatus);

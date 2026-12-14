@@ -290,6 +290,43 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         return new UnknownTextureWrap((IUnknown*)srvTemp.Get(), specs.Width, specs.Height, true);
     }
 
+    /// <summary>Enters the renderer with the main snapshot under the backend's read lock.</summary>
+    /// <param name="drawData">The stable main snapshot draw data.</param>
+    /// <param name="render">The parent render probe, if one is active.</param>
+    /// <param name="snapshot">The timing metadata for that snapshot.</param>
+    /// <param name="captureRecorder">The recorder that can observe entry independently of the parent probe.</param>
+    internal void RenderDrawData(
+        ImDrawDataPtr drawData, FrameTimingProbe render, FrameTimingSnapshot snapshot, FrameTimingRecorder? captureRecorder)
+    {
+        // Record from inside the renderer. This point can fill the capture without implying that the
+        // draw body completed, and it still records entry for an inactive or older parent probe.
+        long entryTick;
+        FrameTimingActiveCapture.Replay entry;
+        var observation = captureRecorder?.BeginCapturePoint() ?? default;
+        try
+        {
+            entryTick = observation.IsActive ? observation.SampleReplayEntryTick() : render.SampleReplayEntryTick(snapshot);
+            entry = observation.RecordReplay(snapshot, entryTick, render);
+        }
+        finally
+        {
+            observation.Dispose();
+        }
+
+        // Entry exists even if the draw later fails. Measure the draw separately from point publication.
+        var replay = render.Begin(FrameTimingSpan.MainReplay);
+        var outcome = FrameTimingOutcome.Failed;
+        try
+        {
+            this.RenderDrawData(drawData);
+            outcome = FrameTimingOutcome.Completed;
+        }
+        finally
+        {
+            replay.EndReplay(entry, snapshot, entryTick, outcome);
+        }
+    }
+
     private void RenderDrawDataInternal(
         ID3D11Texture2D* renderTargetTexture,
         ID3D11RenderTargetView* renderTargetView,

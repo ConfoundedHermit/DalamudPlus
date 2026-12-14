@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Reflection;
@@ -15,6 +16,8 @@ using Dalamud.Configuration.Internal;
 using Dalamud.Game;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Internal.Windows;
+using Dalamud.Interface.Windowing;
+using Dalamud.IoC.Internal;
 using Dalamud.Utility.Timing;
 
 using Xunit;
@@ -24,11 +27,85 @@ namespace Dalamud.Test.Interface;
 [Collection("Native framework render synchronization")]
 public class FrameTimingMonitorWindowTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TrackingFollowsAMonitorOpenedByAnEarlierWindowInTheSameDraw(bool closeInSameDraw)
+    {
+        await Task.Factory.StartNew(
+            () =>
+            {
+                using var services = new WindowSystemServiceScope();
+                Action? duringMonitorDraw = null;
+                using var fixture = new NativeFixture(getOverlaySource: () =>
+                {
+                    duringMonitorDraw?.Invoke();
+                    return FrameTimingSource.DxgiPresent;
+                });
+                var controls = new FrameTimingCaptureControls(fixture.Recorder);
+                controls.Initialize(debugMenuOpen: false);
+                var monitor = fixture.Window;
+                monitor.IsOpen = false;
+                var sawVisibleMonitor = false;
+                duringMonitorDraw = () =>
+                {
+                    sawVisibleMonitor = monitor.IsOpen && FrameTimingCaptureControls.IsVisible(controls.State);
+                    if (closeInSameDraw)
+                        monitor.IsOpen = false;
+                    duringMonitorDraw = null;
+                };
+
+                var windowSystem = new WindowSystem();
+                windowSystem.AddWindow(new ActionWindow(() =>
+                {
+                    controls.SetMonitorOpen(true);
+                    monitor.IsOpen = true;
+                    monitor.BringToFront();
+                }) { IsOpen = true });
+                windowSystem.AddWindow(monitor);
+
+                ImGui.NewFrame();
+                try
+                {
+                    DalamudInterface.DrawWindowsAndTrackFrameTimingMonitor(windowSystem, monitor, controls);
+                }
+                finally
+                {
+                    ImGui.Render();
+                }
+
+                Assert.True(sawVisibleMonitor);
+                Assert.Equal(!closeInSameDraw, monitor.IsOpen);
+                Assert.Equal(closeInSameDraw, FrameTimingCaptureControls.IsHidden(controls.State));
+            },
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
     [Fact]
     public async Task NativePlotsDrawAndSelectTheKnownCadenceSpike()
     {
         await Task.Factory.StartNew(
             RunNativePlotTest,
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task NativeGuideOpensBeforeMonitoringAndLeavesCollectionOff()
+    {
+        await Task.Factory.StartNew(
+            () =>
+            {
+                using var fixture = new NativeFixture();
+                fixture.ClickControl("Guide");
+                fixture.Frame(() => Assert.True(ImGui.IsPopupOpen("Frame timing guide"u8)));
+                fixture.ClickControl("Close guide", inPopup: true);
+                fixture.Frame(() => Assert.False(ImGui.IsPopupOpen("Frame timing guide"u8)));
+                Assert.False(fixture.Controller.IsEnabled);
+            },
             TestContext.Current.CancellationToken,
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default);
@@ -122,6 +199,86 @@ public class FrameTimingMonitorWindowTests
     }
 
     [Fact]
+    public async Task NativeCapturePreviewsDistinguishManualAndTimedCapacity()
+    {
+        await Task.Factory.StartNew(
+            RunCaptureCapacityPreviewTest,
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task NativeCaptureControlsSwitchBetweenFrozenAndLiveCharts()
+    {
+        await Task.Factory.StartNew(
+            RunFrozenCaptureViewTest,
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task NativeCaptureExportUsesTheEnteredPath()
+    {
+        await Task.Factory.StartNew(
+            RunCaptureExportPathTest,
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task NativeTimedExportAndSingleFileInspectionWorkAcrossMonitorInstances()
+    {
+        await Task.Factory.StartNew(
+            RunAutomaticExportAndInspectionTest,
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task NativeCompareViewSuspendsChartsAndPollsSharedControls()
+    {
+        await Task.Factory.StartNew(
+            RunCompareViewSharedControlsTest,
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task NativeCompareReadsTheEnteredPathsWithMonitoringOff()
+    {
+        await Task.Factory.StartNew(
+            RunSavedCaptureComparisonTest,
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task NativeCompareUsesTheCurrentFrozenCaptureAndEditedExportNotes()
+    {
+        await Task.Factory.StartNew(
+            RunFrozenCandidateComparisonTest,
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task NativeCaptureFinalizationPreservesSelectedLiveHitch()
+    {
+        await Task.Factory.StartNew(
+            RunLiveHitchThroughCaptureFinalizationTest,
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
     public async Task NativeLegendRescalesCadenceAndTogglesSelectionOfCoincidentPoints()
     {
         await Task.Factory.StartNew(
@@ -149,6 +306,16 @@ public class FrameTimingMonitorWindowTests
     {
         await Task.Factory.StartNew(
             () => RunLiveRefreshSelectionTest(plotName),
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task NativeAgeAxisUsesPlottedMaximumWithoutChangingDistribution()
+    {
+        await Task.Factory.StartNew(
+            RunClippedAgeAxisTest,
             TestContext.Current.CancellationToken,
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default);
@@ -382,6 +549,30 @@ public class FrameTimingMonitorWindowTests
         var hitch = Assert.Single(cadence.Hitches);
         Assert.Equal(1, cadence.Statistics.OverBudget);
 
+        fixture.Frame(() =>
+        {
+            foreach (var name in new[] { "Callback cadence", "Phase elapsed", "Main UI age at replay entry" })
+            {
+                var plot = ImPlot.GetPlot(name);
+                Assert.False(plot.IsNull);
+                Assert.True(plot.Axes[(int)ImAxis.X1].HasLabel());
+                ref var y = ref plot.Axes[(int)ImAxis.Y1];
+                Assert.False(y.HasLabel());
+                var previousY = float.PositiveInfinity;
+                foreach (var tick in y.Ticker.Ticks.AsSpan())
+                {
+                    if (tick.ShowLabel == 0)
+                        continue;
+
+                    Assert.EndsWith(" ms", y.Ticker.GetTextS(tick));
+                    Assert.True(previousY - tick.PixelPos >= tick.LabelSize.Y, $"Overlapping labels on {name}.");
+                    previousY = tick.PixelPos;
+                }
+
+                Assert.True(float.IsFinite(previousY));
+            }
+        });
+
         var detail = SelectPlotSample(fixture, cadence, 0);
         Assert.Equal(hitch, detail.Hitch);
         var span = Assert.Single(detail.Records, record => record.Span == FrameTimingSpan.FrameworkNativeUpdate);
@@ -410,6 +601,7 @@ public class FrameTimingMonitorWindowTests
         var full = Assert.Single(phases, phase => phase.Span == FrameTimingSpan.FrameworkUpdate).Samples;
 
         ChoosePhase(nativePhase);
+        Assert.Contains("Time inside the game's own update", fixture.LoggedFrame());
         var selected = SelectPlotSample(fixture, original, 0, "Phase elapsed");
         Assert.Equal(original.Hitches[0], selected.Hitch);
         Assert.Contains(selected.Records, record => record.Span == FrameTimingSpan.FrameworkUpdate);
@@ -419,6 +611,7 @@ public class FrameTimingMonitorWindowTests
         Assert.Equal(selected.Hitch, fixture.Controller.HitchDetail?.Hitch);
         var text = ReadText();
         Assert.Contains($"{{ {fullPhase} }} Plotted phase", text);
+        Assert.Contains("The whole game update", text);
         Assert.Contains($"Original native update {original.Milliseconds[0]:F3} ms · Game update", text);
 
         Assert.Equal(full.Hitches[0], SelectPlotSample(fixture, full, 0, "Phase elapsed").Hitch);
@@ -663,14 +856,14 @@ public class FrameTimingMonitorWindowTests
 
         fixture.FrameUntil(() => fixture.Controller.Readout is { Summary.IsFinal: true });
         var initial = fixture.Controller.Readout!;
-        Assert.Contains($"Frame budget {1000.0 / 60:F2} ms", LoggedFrame());
+        Assert.Contains($"Frame budget {1000.0 / 60:F2} ms", fixture.LoggedFrame());
         Assert.Equal(0, OverBudget(initial));
 
         // Enter an exact rate through the slider's numeric input mode.
         fixture.Frame(beforeDraw: () => ImGui.GetCurrentContext().NavActivateInputId = ImGui.GetID("Target rate"u8));
         var io = ImGui.GetIO();
         io.AddInputCharacters("120"u8);
-        var pending = LoggedFrame();
+        var pending = fixture.LoggedFrame();
         Assert.Contains(preparing, pending);
         Assert.DoesNotContain("Frame budget", pending);
         Assert.DoesNotContain("Game update", pending);
@@ -678,11 +871,11 @@ public class FrameTimingMonitorWindowTests
         io.AddKeyEvent(ImGuiKey.Enter, true);
         fixture.Frame();
         io.AddKeyEvent(ImGuiKey.Enter, false);
-        Assert.Contains("120 fps", LoggedFrame());
+        Assert.Contains("120 fps", fixture.LoggedFrame());
 
         clock.AdvanceRefreshInterval();
         fixture.FrameUntil(() => fixture.Controller.Readout is { } range && !ReferenceEquals(initial, range));
-        var updated = LoggedFrame();
+        var updated = fixture.LoggedFrame();
         Assert.DoesNotContain(preparing, updated);
         Assert.Contains($"Frame budget {1000.0 / 120:F2} ms", updated);
         Assert.Equal(1, OverBudget(fixture.Controller.Readout!));
@@ -709,19 +902,6 @@ public class FrameTimingMonitorWindowTests
                 FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, FrameTimingRecordKind.Cadence);
             session.Buffer.BeginWrite(out var sequence);
             session.Buffer.Write(sequence, entry);
-        }
-
-        string LoggedFrame()
-        {
-            var text = string.Empty;
-            fixture.Frame(
-                () =>
-                {
-                    text = Encoding.UTF8.GetString(ImGui.GetCurrentContext().LogBuffer.Buf.AsSpan()[..^1]);
-                    ImGui.LogFinish();
-                },
-                beforeDraw: () => ImGuiP.LogToBuffer(0));
-            return text;
         }
     }
 
@@ -1052,6 +1232,12 @@ public class FrameTimingMonitorWindowTests
         var initial = fixture.Controller.Readout!;
         var initialSeries = GetSeries(initial);
         var expectedHitch = Assert.Single(initialSeries.Hitches);
+        if (plotName == "Main UI age at replay entry")
+        {
+            Assert.Equal(Tick(1), Assert.Single(initialSeries.SampleTicks));
+            Assert.Equal((Tick(1) - initial.StartTick) / (double)Stopwatch.Frequency, Assert.Single(initialSeries.Seconds));
+        }
+
         fixture.Frame();
         var mouse = Vector2.Zero;
         fixture.Frame(() => mouse = GetPointPosition(initialSeries));
@@ -1084,6 +1270,19 @@ public class FrameTimingMonitorWindowTests
         fixture.Frame(() => Assert.True(Math.Abs(mouse.Y - GetPointPosition(refreshedSeries).Y) > 9));
         var detail = Assert.IsType<FrameTimingHitchDetail>(fixture.Controller.HitchDetail);
         Assert.Equal(expectedHitch, detail.Hitch);
+        if (plotName == "Main UI age at replay entry")
+        {
+            Assert.Equal(Tick(2), detail.Hitch.StartTick);
+            Assert.Equal(Tick(2) + 1, detail.Hitch.EndTick);
+            fixture.Frame(
+                () =>
+                {
+                    var text = Encoding.UTF8.GetString(ImGui.GetCurrentContext().LogBuffer.Buf.AsSpan()[..^1]);
+                    ImGui.LogFinish();
+                    Assert.Contains("0.010 s from session start", text);
+                },
+                beforeDraw: () => ImGuiP.LogToBuffer(0));
+        }
 
         FrameTimingPlotSeries GetSeries(FrameTimingRange range) => plotName switch
         {
@@ -1123,13 +1322,55 @@ public class FrameTimingMonitorWindowTests
             Write(new(session.NextOperationId(), tick, Tick(offset + duration), thread, FrameTimingSource.KernelPresent,
                 FrameTimingSpan.Step, FrameTimingRecordKind.Elapsed, FrameTimingOutcome.Completed));
             Write(new(session.NextOperationId(), tick, tick + 1, thread, FrameTimingSource.DxgiPresent, FrameTimingSpan.MainReplay,
-                FrameTimingRecordKind.Elapsed, FrameTimingOutcome.Completed, SnapshotId: 1, SnapshotAgeTicks: duration * tenMilliseconds));
+                FrameTimingRecordKind.Elapsed, FrameTimingOutcome.Completed, SnapshotId: 1, SnapshotAgeTicks: duration * tenMilliseconds,
+                SnapshotAgeSampleTick: Tick(offset - 1)));
         }
 
         void Write(FrameTimingRecord record)
         {
             session.Buffer.BeginWrite(out var sequence);
             session.Buffer.Write(sequence, record);
+        }
+    }
+
+    private static void RunClippedAgeAxisTest()
+    {
+        var clock = new ManualClock();
+        clock.AdvanceRefreshInterval();
+        using var fixture = new NativeFixture(captureClock: clock);
+        Assert.True(fixture.Recorder.SetEnabled(true));
+        var pin = fixture.Recorder.Begin(FrameTimingSpan.Step, out var admission);
+        var session = admission.Session;
+        var selectedStart = session.StartedTick + TimeSpan.FromSeconds(3).Ticks;
+        WriteReplay(10, -1, 2000);
+        WriteReplay(30, 29, 10);
+        WriteReplay(50, 49, 20);
+        pin.End();
+        clock.Advance(TimeSpan.FromSeconds(13));
+
+        fixture.FrameUntil(() => fixture.Controller.Readout is not null);
+        var range = fixture.Controller.Readout!;
+        Assert.Equal(selectedStart, range.StartTick);
+        Assert.Equal(3, range.CompletedReplays);
+        Assert.Equal(new FrameTimingStatistics(3, 20, 2000, 2000, 2000, 0), range.MainUiAge.Statistics);
+        Assert.Equal<double>([10, 20], range.MainUiAge.Milliseconds);
+        fixture.Frame(() =>
+        {
+            var plot = ImPlot.GetPlot("Main UI age at replay entry"u8);
+            Assert.False(plot.IsNull);
+            Assert.Equal(21.6, plot.Axes[(int)ImAxis.Y1].Range.Max, precision: 10);
+        });
+
+        void WriteReplay(int drawMilliseconds, int sampleMilliseconds, int ageMilliseconds)
+        {
+            var drawTick = selectedStart + TimeSpan.FromMilliseconds(drawMilliseconds).Ticks;
+            var sampleTick = selectedStart + TimeSpan.FromMilliseconds(sampleMilliseconds).Ticks;
+            var row = new FrameTimingRecord(
+                session.NextOperationId(), drawTick, drawTick + 1, Environment.CurrentManagedThreadId,
+                FrameTimingSource.DxgiPresent, FrameTimingSpan.MainReplay, FrameTimingRecordKind.Elapsed, FrameTimingOutcome.Completed,
+                SnapshotId: session.NextSnapshotId(), SnapshotAgeTicks: TimeSpan.FromMilliseconds(ageMilliseconds).Ticks, SnapshotAgeSampleTick: sampleTick);
+            session.Buffer.BeginWrite(out var sequence);
+            session.Buffer.Write(sequence, row);
         }
     }
 
@@ -1238,6 +1479,490 @@ public class FrameTimingMonitorWindowTests
         }
     }
 
+    private static void RunLiveHitchThroughCaptureFinalizationTest()
+    {
+        var clock = new ManualClock();
+        using var fixture = new NativeFixture(timeProvider: clock);
+        Assert.True(fixture.Recorder.SetEnabled(true));
+        fixture.Controller.StartCapture(TimeSpan.Zero, null, 120, new("Fixture", "", false));
+        fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
+        Assert.Null(fixture.Controller.CaptureError);
+
+        fixture.Recorder.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _).End();
+        Thread.Sleep(20);
+        fixture.Recorder.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _).End();
+        clock.AdvanceRefreshInterval();
+        fixture.FrameUntil(() => UpdateCadence()?.EntryCount == 2);
+
+        var detail = SelectPlotSample(fixture, UpdateCadence()!.Samples, 0);
+        Assert.True(fixture.Recorder.StopCapture());
+        fixture.FrameUntil(() => fixture.Controller.FrozenCapture is not null);
+
+        // Draw after publication even if the recorder finished between the last draw and its predicate.
+        var text = fixture.LoggedFrame();
+        Assert.Contains("Clear selection", text);
+        Assert.Contains("from session start", text);
+        Assert.Same(detail, fixture.Controller.HitchDetail);
+        Assert.NotSame(fixture.Controller.FrozenCapture!.Summary, fixture.Controller.Readout!.Summary);
+
+        FrameTimingCadenceView? UpdateCadence() =>
+            fixture.Controller.Readout?.Cadence.Single(series => series.Source == FrameTimingSource.FrameworkUpdate);
+    }
+
+    private static void RunCaptureCapacityPreviewTest()
+    {
+        using var fixture = new NativeFixture();
+        fixture.Controller.SetEnabled(true);
+        fixture.FrameUntil(() => fixture.Controller.IsEnabled && !fixture.Controller.IsChangingCollection);
+        fixture.ClickControl("Captures###FrameTimingCaptures");
+
+        var manualCapacity = fixture.Recorder.GetCaptureCapacity(null);
+        var defaultTimedCapacity = fixture.Recorder.GetCaptureCapacity(TimeSpan.FromSeconds(60));
+        AssertPreview(defaultTimedCapacity, FrameTimingCaptureLimits.DefaultPlanningCyclesPerSecond);
+
+        ChangeCaptureSlider(expectedRate: true);
+        var highRefreshCapacity = fixture.Recorder.GetCaptureCapacity(TimeSpan.FromSeconds(60), 240);
+        Assert.NotEqual(defaultTimedCapacity, highRefreshCapacity);
+        AssertPreview(highRefreshCapacity, 240);
+
+        ChangeCaptureSlider(expectedRate: false);
+        var longTimedCapacity = fixture.Recorder.GetCaptureCapacity(TimeSpan.FromSeconds(300), 240);
+        Assert.NotEqual(manualCapacity, longTimedCapacity);
+        AssertPreview(longTimedCapacity, 240);
+
+        void AssertPreview(int timedCapacity, int cyclesPerSecond)
+        {
+            var estimatedRecordsPerSecond = (double)cyclesPerSecond * FrameTimingCaptureLimits.SimpleDxgiRecordsPerCycle;
+            var text = fixture.LoggedFrame();
+            Assert.Contains($"Manual capacity: {manualCapacity:N0} records (~{manualCapacity / estimatedRecordsPerSecond:F1} s at {cyclesPerSecond} cycles/s)", text);
+            Assert.Contains($"Timed capacity: {timedCapacity:N0} records (~{timedCapacity / estimatedRecordsPerSecond:F1} s at {cyclesPerSecond} cycles/s)", text);
+            Assert.Contains("60 fps", text);
+        }
+
+        void ChangeCaptureSlider(bool expectedRate)
+        {
+            fixture.Frame(beforeDraw: () => ImGui.GetCurrentContext().NavActivateInputId =
+                              ImGui.GetID(expectedRate ? "Expected callback cycles/s"u8 : "Timed duration"u8));
+            var io = ImGui.GetIO();
+            io.AddInputCharacters(expectedRate ? "240"u8 : "300"u8);
+            fixture.Frame();
+            io.AddKeyEvent(ImGuiKey.Enter, true);
+            fixture.Frame();
+            io.AddKeyEvent(ImGuiKey.Enter, false);
+        }
+    }
+
+    private static void RunFrozenCaptureViewTest()
+    {
+        using var fixture = new NativeFixture();
+        fixture.Controller.SetEnabled(true);
+        fixture.FrameUntil(() => fixture.Controller.IsEnabled && !fixture.Controller.IsChangingCollection);
+        fixture.Controller.StartCapture(TimeSpan.Zero, null, 120, new("Fixture", "", false));
+        fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
+        Assert.Null(fixture.Controller.CaptureError);
+
+        fixture.Recorder.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _).End();
+        Thread.Sleep(20);
+        // A stalled renderer contributes an entry point without a completed replay span.
+        using (var replay = fixture.Recorder.BeginCapturePoint())
+            Assert.True(replay.Record(FrameTimingSpan.CaptureReplayEntry));
+
+        fixture.Recorder.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _).End();
+        fixture.Controller.StopCapture();
+        fixture.FrameUntil(() => fixture.Controller.FrozenCapture is not null);
+        var frozen = Assert.IsType<FrameTimingFrozenCapture>(fixture.Controller.FrozenCapture);
+        Assert.False(ReferenceEquals(frozen.Summary, fixture.Controller.Readout?.Summary));
+        fixture.Controller.SetEnabled(false);
+        // Publishing the stopped readout can insert an uncertain-boundary control above the capture panel.
+        fixture.FrameUntil(() => fixture.Controller.Readout is { Summary.IsFinal: true });
+
+        fixture.ClickControl("Captures###FrameTimingCaptures");
+        fixture.ClickControl("Show frozen capture in charts");
+        fixture.FrameUntil(() => ReferenceEquals(frozen.Summary, fixture.Controller.Readout?.Summary));
+        Assert.Equal(1000.0 / 120, fixture.Controller.Readout!.BudgetMilliseconds);
+
+        fixture.ClickControl("Captures###FrameTimingCaptures");
+        var frozenRange = fixture.Controller.Readout!;
+        var cadence = frozenRange.Cadence.Single(series => series.Source == FrameTimingSource.FrameworkUpdate);
+        var detail = SelectPlotSample(fixture, cadence.Samples, 0);
+        Assert.Contains(detail.Records, record => record is { Kind: FrameTimingRecordKind.Point, Span: FrameTimingSpan.CaptureReplayEntry });
+        Assert.DoesNotContain(detail.Records, record => record.Span == FrameTimingSpan.MainReplay);
+        Assert.DoesNotContain("Unknown boundary", fixture.LoggedFrame());
+
+        fixture.ClickControl("Enable monitoring");
+        fixture.FrameUntil(() => fixture.Controller.IsEnabled && !fixture.Controller.IsChangingCollection);
+        AssertFrozenHitchIsUnchanged();
+
+        ChangeLiveSlider(targetRate: false);
+        Assert.Contains("30 s", fixture.LoggedFrame());
+        AssertFrozenHitchIsUnchanged();
+
+        ChangeLiveSlider(targetRate: true);
+        Assert.Contains("240 fps", fixture.LoggedFrame());
+        AssertFrozenHitchIsUnchanged();
+
+        fixture.ClickControl("Captures###FrameTimingCaptures");
+        fixture.ClickControl("Show frozen capture in charts");
+        fixture.FrameUntil(() => fixture.Controller.Readout is { } range && !ReferenceEquals(frozen.Summary, range.Summary));
+        Assert.Equal(1000.0 / 240, fixture.Controller.Readout!.BudgetMilliseconds);
+        Assert.Null(fixture.Controller.HitchDetail);
+        Assert.Same(frozen, fixture.Controller.FrozenCapture);
+
+        void AssertFrozenHitchIsUnchanged()
+        {
+            var text = fixture.LoggedFrame();
+            Assert.Same(frozenRange, fixture.Controller.Readout);
+            Assert.Same(detail, fixture.Controller.HitchDetail);
+            Assert.Contains("Recorded target 120 fps", text);
+            Assert.Contains("from capture start", text);
+            Assert.Contains("| Main snapshot replay entry |", text);
+        }
+
+        void ChangeLiveSlider(bool targetRate)
+        {
+            fixture.Frame(beforeDraw: () => ImGui.GetCurrentContext().NavActivateInputId =
+                              targetRate ? ImGui.GetID("Target rate"u8) : ImGui.GetID("Visible history"u8));
+            var io = ImGui.GetIO();
+            io.AddInputCharacters(targetRate ? "240"u8 : "30"u8);
+            fixture.Frame();
+            io.AddKeyEvent(ImGuiKey.Enter, true);
+            fixture.Frame();
+            io.AddKeyEvent(ImGuiKey.Enter, false);
+        }
+    }
+
+    private static void RunCaptureExportPathTest()
+    {
+        using var fixture = new NativeFixture();
+        fixture.Controller.SetEnabled(true);
+        fixture.FrameUntil(() => fixture.Controller.IsEnabled && !fixture.Controller.IsChangingCollection);
+        fixture.Controller.StartCapture(TimeSpan.Zero, null, 60, new("Fixture", "", false));
+        fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
+        Assert.Null(fixture.Controller.CaptureError);
+        fixture.Controller.StopCapture();
+        fixture.FrameUntil(() => fixture.Controller.FrozenCapture is not null);
+
+        var sibling = $"frame-timing-export-{Guid.NewGuid():N}";
+        var directories = new[] { $" {sibling}", sibling };
+        var enteredPath = Path.Combine(directories[0], "capture.frametime");
+        var trimmedPath = Path.Combine(directories[1], "capture.frametime");
+        try
+        {
+            foreach (var directory in directories)
+                Directory.CreateDirectory(directory);
+
+            fixture.ClickControl("Captures###FrameTimingCaptures");
+            fixture.EnterText("Export path", enteredPath, replace: true);
+            fixture.ClickControl("Export frozen capture");
+            fixture.FrameUntil(() => fixture.Controller.ExportedCapturePath is not null || fixture.Controller.CaptureExportError is not null);
+
+            Assert.Null(fixture.Controller.CaptureExportError);
+            Assert.Equal(enteredPath, fixture.Controller.ExportedCapturePath);
+            Assert.True(File.Exists(enteredPath));
+            Assert.False(File.Exists(trimmedPath));
+        }
+        finally
+        {
+            foreach (var directory in directories)
+            {
+                if (!Directory.Exists(directory))
+                    continue;
+
+                File.Delete(Path.Combine(directory, "capture.frametime"));
+                Directory.Delete(directory);
+            }
+        }
+    }
+
+    private static void RunAutomaticExportAndInspectionTest()
+    {
+        var directory = Directory.CreateTempSubdirectory("dalamud-native-recovery-");
+        var path = Path.Combine(directory.FullName, "saved.frametime");
+        try
+        {
+            var clock = new ManualClock();
+            clock.AdvanceRefreshInterval();
+            using (var fixture = new NativeFixture(captureClock: clock))
+            {
+                Assert.True(fixture.Recorder.SetEnabled(true));
+                fixture.ClickControl("Inspect##FrameTimingView");
+                fixture.ClickControl("Captures###FrameTimingCaptures");
+                Assert.DoesNotContain("Automatic export path", fixture.LoggedFrame());
+                fixture.EnterText("Run workload / warmup", "Pause at 58 seconds");
+                fixture.EnterText("Run machine / graphics", "Fixture host");
+                fixture.ClickControl("Automatically export the next timed capture");
+                fixture.EnterText("Automatic export path", directory.FullName);
+                fixture.ClickControl("Start timed capture");
+                fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
+                Assert.NotNull(fixture.Controller.CaptureError);
+                Assert.Null(fixture.Controller.CaptureStatus);
+                Assert.Null(fixture.Controller.AutomaticExport);
+
+                fixture.EnterText("Automatic export path", path, replace: true);
+                fixture.ClickControl("Start timed capture");
+                fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
+                Assert.Null(fixture.Controller.CaptureError);
+                Assert.Equal(path, fixture.Controller.AutomaticExport?.Path);
+                Assert.Contains(path, fixture.LoggedFrame());
+                clock.Advance(TimeSpan.FromSeconds(10 + 58));
+                var update = fixture.Recorder.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _);
+                try
+                {
+                    clock.Advance(TimeSpan.FromSeconds(2));
+                    fixture.Controller.SetEnabled(false);
+                    fixture.FrameUntil(() => !fixture.Controller.HasCaptureWork);
+                    Assert.Null(fixture.Controller.AutomaticExport?.Error);
+                    var text = fixture.LoggedFrame();
+                    Assert.Contains("Automatic export saved", text);
+                    Assert.DoesNotContain("Automatic export path", text);
+                    Assert.Contains("Outstanding at cutoff", text);
+                }
+                finally
+                {
+                    update.End();
+                }
+            }
+
+            using var review = new NativeFixture();
+            review.ClickControl("Inspect##FrameTimingView");
+            review.EnterText("Saved capture", path);
+            review.ClickControl("Inspect");
+            review.FrameUntil(() => !review.Controller.IsComparingCaptures);
+            Assert.Null(review.Controller.ComparisonError);
+            var saved = Assert.IsType<FrameTimingCaptureProjection>(review.Controller.Inspection);
+            Assert.Equal(new FrameTimingCaptureNotes("Pause at 58 seconds", "Fixture host", false), saved.Metadata.Notes);
+            Assert.Equal(FrameTimingCaptureStopReason.Deadline, saved.Metadata.StopReason);
+            Assert.Equal(2000d, Assert.Single(saved.Metadata.Recovery.Operations).MillisecondsToCutoff);
+            var report = review.LoggedFrame();
+            Assert.Contains("Outstanding at cutoff", report);
+            Assert.Contains("At least 2000 ms without another entry", report);
+            Assert.DoesNotContain("Baseline", report);
+            Assert.DoesNotContain("Deltas", report);
+
+            var legacy = Path.Combine(AppContext.BaseDirectory, "Utility", "Fixtures", "frame-timing-v1-smoke.frametime");
+            review.EnterText("Saved capture", legacy, replace: true);
+            Assert.Null(review.Controller.Inspection);
+            review.ClickControl("Inspect");
+            review.FrameUntil(() => !review.Controller.IsComparingCaptures);
+            Assert.Null(review.Controller.ComparisonError);
+            Assert.Contains("Renderer completion evidence is unavailable", review.LoggedFrame());
+            Assert.Null(review.Controller.Comparison);
+            Assert.False(review.Controller.IsEnabled);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private static void RunCompareViewSharedControlsTest()
+    {
+        var clock = new ManualClock();
+        using var fixture = new NativeFixture(timeProvider: clock);
+        Assert.True(fixture.Recorder.SetEnabled(true));
+        RecordUpdate();
+        Thread.Sleep(40);
+        RecordUpdate();
+        fixture.FrameUntil(() => fixture.Controller.Readout?.Cadence
+                                         .Single(series => series.Source == FrameTimingSource.FrameworkUpdate).EntryCount == 2);
+        var initial = fixture.Controller.Readout!;
+        var cadence = initial.Cadence.Single(series => series.Source == FrameTimingSource.FrameworkUpdate);
+        var initialHitch = SelectPlotSample(fixture, cadence.Samples, 0);
+        Assert.Same(initialHitch, fixture.Controller.HitchDetail);
+
+        var readoutJob = typeof(FrameTimingMonitorController).GetField("readoutJob", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        fixture.FrameUntil(() => readoutJob.GetValue(fixture.Controller) is null);
+        fixture.ClickControl("Compare##FrameTimingView");
+        Assert.Null(fixture.Controller.PlotReadout);
+        Assert.Null(fixture.Controller.HitchDetail);
+
+        fixture.Controller.SetEnabled(false);
+        Assert.False(fixture.Controller.IsEnabled);
+        fixture.Controller.SetEnabled(true);
+        Assert.True(fixture.Controller.IsChangingCollection);
+        fixture.FrameUntil(() => fixture.Controller.IsEnabled && !fixture.Controller.IsChangingCollection);
+        Assert.Null(fixture.Controller.CollectionError);
+
+        fixture.Controller.StartCapture(TimeSpan.Zero, null, 60, new("Compare view fixture", "", false));
+        Assert.True(fixture.Controller.IsStartingCapture);
+        fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
+        Assert.Null(fixture.Controller.CaptureError);
+        Assert.NotNull(fixture.Controller.CaptureStatus);
+        RecordUpdate();
+        fixture.Controller.StopCapture();
+        fixture.FrameUntil(() => fixture.Controller.FrozenCapture is not null);
+
+        var directory = Directory.CreateTempSubdirectory("dalamud-native-comparison-");
+        var path = Path.Combine(directory.FullName, "export.frametime");
+        try
+        {
+            var frozen = fixture.Controller.FrozenCapture!;
+            fixture.Controller.ExportCapture(frozen, path, frozen.Options.Notes);
+            Assert.True(fixture.Controller.IsExportingCapture);
+            fixture.FrameUntil(() => !fixture.Controller.IsExportingCapture);
+            Assert.Null(fixture.Controller.CaptureExportError);
+            Assert.Equal(path, fixture.Controller.ExportedCapturePath);
+            Assert.True(File.Exists(path));
+        }
+        finally
+        {
+            File.Delete(path);
+            directory.Delete();
+        }
+
+        // A live refresh would be due if the Charts view were still requesting one.
+        clock.AdvanceRefreshInterval();
+        fixture.Frame();
+        Assert.Null(readoutJob.GetValue(fixture.Controller));
+        Assert.Null(fixture.Controller.PlotReadout);
+        Assert.Null(fixture.Controller.HitchDetail);
+        Assert.False(fixture.Controller.IsReadingHitch);
+
+        fixture.ClickControl("Charts##FrameTimingView");
+        fixture.FrameUntil(() => fixture.Controller.Readout is not null);
+        Assert.NotEqual(initial.Summary.SessionId, fixture.Controller.Readout!.Summary.SessionId);
+        Assert.Null(fixture.Controller.HitchDetail);
+
+        void RecordUpdate() => fixture.Recorder.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _).End();
+    }
+
+    private static void RunSavedCaptureComparisonTest()
+    {
+        using var fixture = new NativeFixture();
+        var directory = Directory.CreateTempSubdirectory("dalamud-native-comparison-");
+        var baselinePath = Path.Combine(directory.FullName, "baseline.frametime");
+        var candidatePath = Path.Combine(directory.FullName, "candidate.frametime");
+        try
+        {
+            WriteCapture(baselinePath, 20, "Baseline fixture");
+            WriteCapture(candidatePath, 32, "Candidate fixture", elapsedTicks: 7);
+            var candidateLines = File.ReadAllLines(candidatePath);
+            candidateLines[1] = candidateLines[1].Replace(
+                $"\"collectorVersion\":{FrameTimingCaptureFile.CollectorVersion}", "\"collectorVersion\":99", StringComparison.Ordinal);
+            File.WriteAllLines(candidatePath, candidateLines);
+            Assert.False(fixture.Controller.IsEnabled);
+            fixture.ClickControl("Compare##FrameTimingView");
+            fixture.EnterText("Baseline", baselinePath);
+            fixture.EnterText("Candidate", candidatePath);
+            fixture.ClickControl("Compare");
+            fixture.FrameUntil(() => fixture.Controller.Comparison is not null || fixture.Controller.ComparisonError is not null);
+            Assert.Null(fixture.Controller.ComparisonError);
+            var result = Assert.IsType<FrameTimingCaptureComparisonResult>(fixture.Controller.Comparison);
+            Assert.Equal("Baseline fixture", result.Baseline.Notes.Workload);
+            Assert.Equal("Candidate fixture", result.Candidate.Notes.Workload);
+            var cadence = Assert.Single(result.Cadence, row => row.Source == FrameTimingSource.FrameworkUpdate);
+            Assert.Equal(20d, cadence.Statistics.P50.Baseline);
+            Assert.Equal(32d, cadence.Statistics.P50.Candidate);
+            Assert.Equal(12d, cadence.Statistics.P50.Delta);
+            Assert.False(fixture.Controller.IsEnabled);
+            Assert.Null(fixture.Controller.PlotReadout);
+
+            fixture.ClickControl("Charts##FrameTimingView");
+            Assert.Same(result, fixture.Controller.Comparison);
+            fixture.ClickControl("Compare##FrameTimingView");
+            Assert.Same(result, fixture.Controller.Comparison);
+
+            fixture.Window.IsOpen = false;
+            fixture.Window.OnClose();
+            fixture.Window.PreDraw();
+            fixture.Window.PostDraw();
+            fixture.Window.IsOpen = true;
+            fixture.Frame();
+            Assert.Same(result, fixture.Controller.Comparison);
+            Assert.False(fixture.Controller.IsComparingCaptures);
+
+            var report = fixture.LoggedFrame();
+            Assert.Contains("Baseline fixture", report);
+            Assert.Contains("Candidate fixture", report);
+            Assert.Contains("Candidate uses an unrecognized collector version.", report);
+            Assert.DoesNotContain("Baseline uses an unrecognized collector version.", report);
+            Assert.Contains("Collector versions differ despite compatible metric definitions.", report);
+            Assert.Contains("Full game update (Game update)", report);
+            Assert.Contains("+6 ms (+600%)", report);
+
+            // Reuse the same window and phase names with different elapsed values.
+            fixture.EnterText("Candidate", baselinePath, replace: true);
+            fixture.ClickControl("Compare");
+            fixture.FrameUntil(() => fixture.Controller.Comparison is not null || fixture.Controller.ComparisonError is not null);
+            Assert.Null(fixture.Controller.ComparisonError);
+            var refreshed = fixture.LoggedFrame();
+            Assert.Contains("Full game update (Game update)", refreshed);
+            Assert.DoesNotContain("+6 ms (+600%)", refreshed);
+        }
+        finally
+        {
+            File.Delete(baselinePath);
+            File.Delete(candidatePath);
+            directory.Delete();
+        }
+
+        static void WriteCapture(string path, long intervalTicks, string workload, long elapsedTicks = 1)
+        {
+            const long start = 1000;
+            const long cutoff = 2000;
+            var first = new FrameTimingRecord(1, 1100, 1100, 1, FrameTimingSource.FrameworkUpdate,
+                                              FrameTimingSpan.FrameworkUpdate, FrameTimingRecordKind.Cadence);
+            var second = first with { OperationId = 2, StartTick = 1100 + intervalTicks, EndTick = 1100 + intervalTicks };
+            var summary = FrameTimingCaptureSummary.Create(
+                1, start, cutoff, 1000, 8, 0, 0, true,
+                [first, first with { EndTick = first.StartTick + elapsedTicks, Kind = FrameTimingRecordKind.Elapsed, Outcome = FrameTimingOutcome.Completed },
+                 second, second with { EndTick = second.StartTick + elapsedTicks, Kind = FrameTimingRecordKind.Elapsed, Outcome = FrameTimingOutcome.Completed }]);
+            var settings = new FrameTimingCaptureSettings(60, FrameTimingSource.DxgiPresent, false, false, "fixture", "fixture", null);
+            var options = new FrameTimingCaptureOptions(TimeSpan.Zero, null, settings, new(workload, "", false));
+            FrameTimingCaptureFile.Write(path, new(options, FrameTimingCaptureStopReason.Manual, summary, start, [], true));
+        }
+    }
+
+    private static void RunFrozenCandidateComparisonTest()
+    {
+        using var fixture = new NativeFixture();
+        Assert.True(fixture.Recorder.SetEnabled(true));
+        var recordedNotes = new FrameTimingCaptureNotes("Initial workload", "Initial machine", false);
+        fixture.Controller.StartCapture(TimeSpan.Zero, TimeSpan.FromMinutes(1), 60, recordedNotes);
+        fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
+        Assert.Null(fixture.Controller.CaptureError);
+        Assert.NotNull(fixture.Controller.CaptureStatus);
+        fixture.Recorder.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _).End();
+        fixture.Controller.StopCapture();
+        fixture.FrameUntil(() => fixture.Controller.FrozenCapture is not null);
+        var frozen = fixture.Controller.FrozenCapture!;
+        fixture.Controller.SetEnabled(false);
+        Assert.False(fixture.Controller.IsEnabled);
+
+        var directory = Directory.CreateTempSubdirectory("dalamud-native-frozen-comparison-");
+        var baselinePath = Path.Combine(directory.FullName, "baseline.frametime");
+        try
+        {
+            FrameTimingCaptureFile.Write(baselinePath, frozen);
+            fixture.ClickControl("Compare##FrameTimingView");
+            fixture.EnterText("Baseline", baselinePath);
+            fixture.ClickControl("Use current frozen capture");
+
+            const string capturePanel = "Captures (frozen capture available)###FrameTimingCaptures";
+            fixture.ClickControl(capturePanel);
+            fixture.EnterText("Export workload / warmup", "Edited workload", replace: true);
+            fixture.EnterText("Export machine / graphics", "Edited machine", replace: true);
+            fixture.ClickControl("Confirm closed-window run");
+            fixture.ClickControl(capturePanel);
+
+            // Leave the saved Candidate path empty so only the frozen selection can satisfy the request.
+            fixture.ClickControl("Compare");
+            fixture.FrameUntil(() => fixture.Controller.Comparison is not null || fixture.Controller.ComparisonError is not null);
+            Assert.Null(fixture.Controller.ComparisonError);
+            var result = Assert.IsType<FrameTimingCaptureComparisonResult>(fixture.Controller.Comparison);
+            Assert.Equal(recordedNotes, result.Baseline.Notes);
+            Assert.Equal(new FrameTimingCaptureNotes("Edited workload", "Edited machine", true), result.Candidate.Notes);
+            Assert.Equal(result.Baseline.Qualification, result.Candidate.Qualification);
+            Assert.Equal(recordedNotes, frozen.Options.Notes);
+            Assert.Same(frozen, fixture.Controller.FrozenCapture);
+        }
+        finally
+        {
+            File.Delete(baselinePath);
+            directory.Delete();
+        }
+    }
+
     private static (int Vertices, int Indices) GetGeometry()
     {
         var data = ImGui.GetDrawData();
@@ -1273,6 +1998,27 @@ public class FrameTimingMonitorWindowTests
     private static float ToPixels(ImPlotAxis axis, double value) =>
         (float)(axis.PixelMin + ((value - axis.ScaleMin) * axis.ScaleToPixel));
 
+    private sealed class ActionWindow(Action draw) : Window("Earlier window")
+    {
+        public override void Draw() => draw();
+    }
+
+    private sealed class WindowSystemServiceScope : IDisposable
+    {
+        private static readonly FieldInfo ContainerSource = typeof(Service<ServiceContainer>).GetField("instanceTcs", BindingFlags.NonPublic | BindingFlags.Static)!;
+        private readonly object previousSource = ContainerSource.GetValue(null)!;
+
+        internal WindowSystemServiceScope()
+        {
+            // WindowSystem's optional services register themselves when first queried.
+            var source = new TaskCompletionSource<ServiceContainer>();
+            source.SetResult(new ServiceContainer());
+            ContainerSource.SetValue(null, source);
+        }
+
+        public void Dispose() => ContainerSource.SetValue(null, this.previousSource);
+    }
+
     private sealed class ManualClock : TimeProvider
     {
         private long ticks;
@@ -1281,7 +2027,9 @@ public class FrameTimingMonitorWindowTests
 
         public override long GetTimestamp() => this.ticks;
 
-        internal void AdvanceRefreshInterval() => this.ticks += TimeSpan.FromMilliseconds(500).Ticks;
+        internal void AdvanceRefreshInterval() => this.Advance(TimeSpan.FromMilliseconds(500));
+
+        internal void Advance(TimeSpan duration) => this.ticks += duration.Ticks;
     }
 
     private sealed class NativeFixture : IDisposable
@@ -1296,7 +2044,8 @@ public class FrameTimingMonitorWindowTests
             int capacity = 64,
             Func<FrameTimingSource>? getOverlaySource = null,
             Action<FrameTimingRecorder>? beforeStopCommit = null,
-            TimeProvider? timeProvider = null)
+            TimeProvider? timeProvider = null,
+            TimeProvider? captureClock = null)
         {
             this.previousGui = ImGui.GetCurrentContext();
             this.previousPlot = ImPlot.GetCurrentContext();
@@ -1314,7 +2063,7 @@ public class FrameTimingMonitorWindowTests
             io.Fonts.AddFontDefault();
             io.Fonts.Build();
 
-            this.Recorder = new FrameTimingRecorder(capacity, beforeStopCommit);
+            this.Recorder = new FrameTimingRecorder(capacity, beforeStopCommit, captureClock: captureClock);
             this.Controller = new FrameTimingMonitorController(
                 new DalamudConfiguration(), this.Recorder, getOverlaySource ?? (() => FrameTimingSource.DxgiPresent), timeProvider);
             this.window = new FrameTimingMonitorWindow(this.Controller) { IsOpen = true };
@@ -1329,6 +2078,43 @@ public class FrameTimingMonitorWindowTests
         public float WindowWidth { get; set; } = 1000;
 
         public float WindowHeight { get; set; } = 790;
+
+        public string LoggedFrame()
+        {
+            var text = string.Empty;
+            this.Frame(
+                () =>
+                {
+                    text = Encoding.UTF8.GetString(ImGui.GetCurrentContext().LogBuffer.Buf.AsSpan()[..^1]);
+                    ImGui.LogFinish();
+                },
+                beforeDraw: () => ImGuiP.LogToBuffer(0));
+            return text;
+        }
+
+        public void ClickControl(string label, bool inPopup = false)
+        {
+            var control = this.GetVisibleControlRect(label, inPopup: inPopup);
+            this.Click((control.Min + control.Max) / 2);
+        }
+
+        public void EnterText(string label, string text, bool replace = false)
+        {
+            this.ClickControl(label);
+            var io = ImGui.GetIO();
+            if (replace)
+            {
+                io.AddKeyEvent(ImGuiKey.ModCtrl, true);
+                io.AddKeyEvent(ImGuiKey.A, true);
+                this.Frame();
+                io.AddKeyEvent(ImGuiKey.A, false);
+                io.AddKeyEvent(ImGuiKey.ModCtrl, false);
+            }
+
+            io.AddInputCharacters(text);
+            this.Frame();
+            this.Frame();
+        }
 
         public void Click(Vector2 mouse)
         {

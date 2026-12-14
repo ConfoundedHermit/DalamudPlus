@@ -1,4 +1,9 @@
 using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
 using System.Numerics;
 using System.Threading;
 
@@ -11,7 +16,7 @@ using Dalamud.Utility.Timing;
 
 namespace Dalamud.Interface.Internal.Windows;
 
-/// <summary>Displays callback cadence, inclusive elapsed spans, and main UI age for a live or stopped timing session.</summary>
+/// <summary>Displays callback cadence, inclusive elapsed spans, and main UI age for timing sessions and capture comparisons.</summary>
 internal sealed class FrameTimingMonitorWindow : Window
 {
     private const ImGuiTableFlags TableFlags =
@@ -20,8 +25,11 @@ internal sealed class FrameTimingMonitorWindow : Window
     // With the axes locked, route mouse-wheel scrolling to the monitor window.
     private const ImPlotFlags PlotFlags = ImPlotFlags.NoMouseText | ImPlotFlags.NoMenus | ImPlotFlags.NoBoxSelect | ImPlotFlags.NoChild;
     private const float PlotBucketWidth = 8f;
+    private const int MaximumNotesLength = 1024;
+    private const int MaximumPathLength = 4096;
 
     private readonly FrameTimingMonitorController controller;
+    private readonly string? captureExportDirectory;
 
     // Serializes draw-time access to the controller with close and shutdown cleanup.
     private readonly Lock readoutLock = new();
@@ -30,6 +38,28 @@ internal sealed class FrameTimingMonitorWindow : Window
     private int ageBuckets;
     private int historySeconds = 10;
     private int targetRate = 60;
+    private int captureLeadInSeconds = 10;
+    private int captureDurationSeconds = 60;
+    private int captureExpectedCyclesPerSecond = FrameTimingCaptureLimits.DefaultPlanningCyclesPerSecond;
+    private string captureWorkload = string.Empty;
+    private string captureMachine = string.Empty;
+    private string exportWorkload = string.Empty;
+    private string exportMachine = string.Empty;
+    private string captureExportPath = string.Empty;
+    private bool automaticExport;
+    private string automaticExportPath = string.Empty;
+    private long? lastAutomaticCapture;
+    private string inspectionPath = string.Empty;
+    private string baselinePath = string.Empty;
+    private string candidatePath = string.Empty;
+    private FrameTimingCaptureNotes? exportNotes;
+    private FormattedPhases? formattedPhases;
+    private FormattedInspection? formattedInspection;
+    private bool confirmClosedControls;
+    private bool showFrozenCapture;
+    private MonitorView view;
+    private bool useFrozenCandidate;
+    private long? lastFrozenCapture;
     private bool includeUncertainStopBoundary;
     private (FrameTimingSource Source, FrameTimingSpan Span)? phaseSelection;
     private SelectedPoint? selection;
@@ -38,13 +68,22 @@ internal sealed class FrameTimingMonitorWindow : Window
 
     /// <summary>Initializes a new instance of the <see cref="FrameTimingMonitorWindow"/> class.</summary>
     /// <param name="controller">The background collector and readout controller.</param>
-    internal FrameTimingMonitorWindow(FrameTimingMonitorController controller)
+    /// <param name="captureExportDirectory">The existing directory for the default capture export path.</param>
+    internal FrameTimingMonitorWindow(FrameTimingMonitorController controller, string? captureExportDirectory = null)
         : base("Frame Timing Monitor###DalamudFrameTimingMonitor")
     {
         this.controller = controller;
+        this.captureExportDirectory = captureExportDirectory;
         this.Size = new Vector2(910, 745);
         this.SizeCondition = ImGuiCond.FirstUseEver;
         this.DisableFadeInFadeOut = true;
+    }
+
+    private enum MonitorView
+    {
+        Charts,
+        Compare,
+        Inspect,
     }
 
     /// <inheritdoc/>
@@ -57,7 +96,7 @@ internal sealed class FrameTimingMonitorWindow : Window
     public override void PostDraw()
     {
         // Collapsed windows still run PostDraw, so stop requesting readouts when content is hidden.
-        if (!this.drewContents || !this.IsOpen)
+        if (!this.IsOpen || !this.drewContents)
             this.StopReadout();
     }
 
@@ -76,12 +115,14 @@ internal sealed class FrameTimingMonitorWindow : Window
             if (this.shuttingDown)
                 return;
 
+            this.controller.RecordCaptureMonitorDraw();
             this.DrawContents();
             this.drewContents = true;
         }
         catch
         {
             this.ClearReadout();
+            this.controller.InvalidateComparison();
             throw;
         }
         finally
@@ -90,7 +131,7 @@ internal sealed class FrameTimingMonitorWindow : Window
         }
     }
 
-    /// <summary>Clears the selection and stops requesting background readouts.</summary>
+    /// <summary>Clears live charts and cancels unpublished comparisons when the monitor stops drawing.</summary>
     internal void StopReadout()
     {
         if (this.shuttingDown)
@@ -99,16 +140,22 @@ internal sealed class FrameTimingMonitorWindow : Window
         lock (this.readoutLock)
         {
             if (!this.shuttingDown)
+            {
                 this.ClearReadout();
+                this.controller.CancelPendingComparison();
+            }
         }
     }
 
-    /// <summary>Prevents new draws and clears the readout after any in-progress draw finishes.</summary>
+    /// <summary>Prevents new draws and cancels the comparison after any in-progress draw finishes.</summary>
     internal void Shutdown()
     {
         this.shuttingDown = true;
         lock (this.readoutLock)
+        {
             this.ClearReadout();
+            this.controller.ShutdownComparison();
+        }
     }
 
     private static string SourceLabel(FrameTimingSource source) => source switch
@@ -157,8 +204,132 @@ internal sealed class FrameTimingMonitorWindow : Window
         FrameTimingSpan.ReplayRenderGuard => "Replay render guard",
         FrameTimingSpan.ReplayReaderGuard => "Replay snapshot reader guard",
         FrameTimingSpan.MainReplay => "Main snapshot replay",
+        FrameTimingSpan.CaptureControlsVisible => "Capture controls visible",
+        FrameTimingSpan.CaptureControlsHidden => "Capture controls hidden",
+        FrameTimingSpan.CaptureMonitorActivity => "Timing monitor draw",
+        FrameTimingSpan.CaptureHiddenPublication => "Hidden-controls snapshot publication",
+        FrameTimingSpan.CaptureReplayEntry => "Main snapshot replay entry",
+        FrameTimingSpan.CaptureLiveAnalysisActive => "Monitor analysis active",
+        FrameTimingSpan.CaptureLiveAnalysisIdle => "Monitor analysis idle",
         _ => "Unknown boundary",
     };
+
+    private static ReadOnlySpan<byte> PhaseDescription(FrameTimingSpan span) => span switch
+    {
+        FrameTimingSpan.FrameworkUpdate => "The whole game update, including Dalamud and plugin callbacks."u8,
+        FrameTimingSpan.FrameworkManagedTick => "Dalamud's update work, including scheduled tasks and plugin Framework callbacks."u8,
+        FrameTimingSpan.FrameworkGuard => "Time to acquire the lock that keeps the game update from overlapping with rendering."u8,
+        FrameTimingSpan.FrameworkNativeUpdate => "Time inside the game's own update, after Dalamud runs its update callbacks."u8,
+        FrameTimingSpan.KernelPresent => "The game's full presentation callback, including UI preparation and the native Present call."u8,
+        FrameTimingSpan.KernelStepAdmission => "Checks whether the UI backend and fonts are ready to build a new frame."u8,
+        FrameTimingSpan.KernelNativePresent => "Time inside the game's original Present call, after the UI update attempt."u8,
+        FrameTimingSpan.FrameworkReacquisition => "Time to regain the framework lock after the game returns from Present."u8,
+        FrameTimingSpan.OverlayCallback => "The whole overlay callback, including the original Present call when Dalamud wraps it."u8,
+        FrameTimingSpan.MainAdmission => "Checks and lock acquisition before drawing the main overlay, including backend setup if needed."u8,
+        FrameTimingSpan.MainFrameworkGuard => "A quick check for access to the framework. If it is busy, the overlay can skip this draw."u8,
+        FrameTimingSpan.MainRenderGuard => "Time to acquire the interface lock before checking whether the main overlay can draw."u8,
+        FrameTimingSpan.MainPreQueue => "Runs tasks queued to execute before the main overlay draw."u8,
+        FrameTimingSpan.MainPostQueue => "Runs tasks queued to execute after the main overlay draw attempt."u8,
+        FrameTimingSpan.DxgiNativePresent => "Time inside the original DXGI Present call, including any waiting before it returns."u8,
+        FrameTimingSpan.LegacyReShadeContinuation => "Time in the original legacy ReShade handler after Dalamud hands control back."u8,
+        FrameTimingSpan.Step => "Prepares a new UI frame, saves the main window's draw commands and draws detached windows."u8,
+        FrameTimingSpan.UiBuild => "Sets up input and builds the UI, including all plugin Draw callbacks that run."u8,
+        FrameTimingSpan.UiFinalize => "ImGui turns the finished UI layout into draw commands for the renderer."u8,
+        FrameTimingSpan.StepDeviceGuard => "Time to secure access to the graphics device for UI preparation, including protection changes."u8,
+        FrameTimingSpan.StepWriterGuard => "Time to get exclusive access to replace the UI snapshot. An ongoing replay can delay this."u8,
+        FrameTimingSpan.Platform => "ImGui creates, moves, resizes or closes separate windows for detached UI."u8,
+        FrameTimingSpan.SnapshotCopy => "Copies the main window's draw commands so later draws can reuse them."u8,
+        FrameTimingSpan.SecondaryWork => "Processes all eligible detached windows, including drawing and presenting them."u8,
+        FrameTimingSpan.SecondaryDraw => "Time in the renderer for one detached window, before its Present call."u8,
+        FrameTimingSpan.SecondaryPresent => "Time inside the Present call for one detached window."u8,
+        FrameTimingSpan.Retirement => "Runs cleanup after copying the UI, including releasing resources used by older frames."u8,
+        FrameTimingSpan.MainRender => "The main draw attempt, including graphics locks, snapshot checks and any replay."u8,
+        FrameTimingSpan.ReplayDeviceGuard => "Time to secure access to the graphics device for replay, including protection changes."u8,
+        FrameTimingSpan.ReplayRenderGuard => "Time to acquire the renderer lock before reading the main UI snapshot."u8,
+        FrameTimingSpan.ReplayReaderGuard => "Time to get read access to the snapshot. A new UI frame being published can delay this."u8,
+        FrameTimingSpan.MainReplay => "Time the renderer spends drawing the saved UI commands for the main window."u8,
+        _ => "No description is available for this phase."u8,
+    };
+
+    private static ReadOnlySpan<byte> SourceDescription(FrameTimingSource source) => source switch
+    {
+        FrameTimingSource.FrameworkUpdate => "Game update runs the logic for a game tick."u8,
+        FrameTimingSource.KernelPresent => "Kernel Present is where the game prepares to hand a frame to the graphics system."u8,
+        FrameTimingSource.DxgiPresent => "DXGI Present is the graphics call that submits a frame for display."u8,
+        FrameTimingSource.LegacyReShadePresent => "This work ran in the older ReShade Present handler."u8,
+        FrameTimingSource.ReShadePresent => "ReShade called Dalamud when a frame was submitted for presentation."u8,
+        FrameTimingSource.ReShadeOverlay => "ReShade called Dalamud to draw the overlay."u8,
+        _ => "Standalone work has no enclosing update or presentation callback recorded."u8,
+    };
+
+    private static void DrawPhaseTooltip(string label, FrameTimingSource source, FrameTimingSpan span)
+    {
+        if (!ImGui.IsItemHovered())
+            return;
+
+        // Leave the other options visible when there is room beside the picker.
+        var viewport = ImGui.GetWindowViewport();
+        var width = Math.Min(28 * ImGui.GetFontSize(), viewport.WorkSize.X * 0.9f);
+        var nextToItem = new Vector2(ImGui.GetItemRectMax().X + ImGui.GetFontSize(), ImGui.GetItemRectMin().Y);
+        var room = viewport.WorkPos + viewport.WorkSize - nextToItem;
+        if (room.X >= width + ImGui.GetStyle().WindowPadding.X && room.Y >= 12 * ImGui.GetFontSize())
+            ImGui.SetNextWindowPos(nextToItem);
+
+        ImGui.SetNextWindowBgAlpha(1);
+        using var tooltip = ImRaii.Tooltip();
+        using var wrap = ImRaii.TextWrapPos(width);
+        ImGui.TextUnformatted(label);
+        ImGui.Separator();
+        ImGui.TextUnformatted(PhaseDescription(span));
+        ImGui.TextUnformatted(SourceDescription(source));
+    }
+
+    private static void DrawGuide()
+    {
+        var button = "Guide"u8;
+        var popupId = "Frame timing guide"u8;
+        var style = ImGui.GetStyle();
+        var buttonWidth = ImGui.CalcTextSize(button).X + (2 * style.FramePadding.X);
+        if (ImGui.GetItemRectMax().X + style.ItemSpacing.X + buttonWidth <= ImGui.GetCursorScreenPos().X + ImGui.GetContentRegionAvail().X)
+            ImGui.SameLine();
+        if (ImGui.Button(button))
+            ImGui.OpenPopup(popupId);
+
+        if (!ImGui.IsPopupOpen(popupId))
+            return;
+
+        var bounds = ImGui.GetWindowViewport().WorkSize * 0.9f;
+        var width = Math.Min(38 * ImGui.GetFontSize(), bounds.X);
+        ImGui.SetNextWindowSizeConstraints(new(width, 0), new(width, bounds.Y));
+        ImGui.SetNextWindowBgAlpha(1);
+        using var popup = ImRaii.Popup(popupId);
+        if (!popup)
+            return;
+
+        ImGui.TextWrapped("How do I find a hitch?"u8);
+        ImGui.Separator();
+        ImGui.TextWrapped("Enable monitoring and click a spike in Callback cadence to see nearby work. Each point measures the gap between calls to the same source. At 60 fps the budget is 16.67 ms."u8);
+
+        ImGui.Spacing();
+        ImGui.TextWrapped("Which phase should I plot?"u8);
+        ImGui.Separator();
+        ImGui.TextWrapped("Plotted phase changes the middle chart only. The part before the slash names the work. The part after it tells you where it ran. Hover over an option for details."u8);
+        ImGui.TextWrapped("Game stutter? Start with Full game update. Compare Managed framework tick with Original native update to separate Dalamud and plugin work from the game's own update."u8);
+        ImGui.TextWrapped("UI hitch? Start with Backend Step. Check UI construction for plugin Draw calls and Main snapshot replay for time spent drawing saved commands."u8);
+
+        ImGui.Spacing();
+        ImGui.TextWrapped("How do I read Phase elapsed?"u8);
+        ImGui.Separator();
+        ImGui.TextWrapped("Each point shows when a phase started and how long it took. Both ends must fall in the visible range. Durations include waits and nested work, so adding phases can double-count time."u8);
+
+        ImGui.Spacing();
+        ImGui.TextWrapped("Why can the UI look frozen?"u8);
+        ImGui.Separator();
+        ImGui.TextWrapped("If Main UI age keeps rising while presentation continues, the renderer may be reusing old draw commands. These CPU timings alone cannot identify a plugin, measure GPU time or confirm what reached the screen."u8);
+        ImGui.TextWrapped("Before reproducing a freeze, set up automatic export in Captures and start a timed capture. Open the file in Inspect to find work still running at cutoff. Use Compare for two runs."u8);
+        if (ImGui.Button("Close guide"u8))
+            ImGui.CloseCurrentPopup();
+    }
 
     private static string OutcomeLabel(FrameTimingOutcome outcome) => outcome switch
     {
@@ -169,23 +340,43 @@ internal sealed class FrameTimingMonitorWindow : Window
         _ => outcome.ToString(),
     };
 
-    private static void DrawRangeStatus(FrameTimingRange range)
+    private static void DrawRangeStatus(FrameTimingRange range, FrameTimingFrozenCapture? capture)
     {
         var summary = range.Summary;
         var frequency = summary.ClockFrequency;
         var retainedSeconds = (summary.CutoffTick - summary.RetainedFromTick) / (double)frequency;
         var elapsedSeconds = (summary.CutoffTick - summary.StartedTick) / (double)frequency;
-        ImGui.TextUnformatted($"Session {summary.SessionId} · Began {elapsedSeconds:F2} s before readout cutoff");
+        ImGui.TextUnformatted(capture is not null
+                                  ? $"Frozen capture · Session {summary.SessionId} · Recorded target {capture.Options.Settings.TargetRate:G} fps"
+                                  : $"Session {summary.SessionId} · Began {elapsedSeconds:F2} s before readout cutoff");
         ImGui.TextUnformatted($"Selected {range.DurationSeconds:F2} s · Retained {retainedSeconds:F2} s · Capacity {summary.Capacity:N0} records");
         ImGui.TextUnformatted($"Dropped {summary.DroppedRecords:N0} · Unread {summary.UnreadRecords:N0} this read · Evicted {summary.EvictedRecords:N0}");
         if (!range.CoverageComplete)
             ImGui.TextWrapped("Record coverage is incomplete in the selected range."u8);
     }
 
-    private static void SetupPlot(double duration, ReadOnlySpan<byte> yLabel, double maxMilliseconds)
+    private static string CaptureStopLabel(FrameTimingCaptureStopReason reason) => reason switch
     {
-        ImPlot.SetupAxes("Seconds from range start"u8, yLabel, ImPlotAxisFlags.Lock, ImPlotAxisFlags.Lock);
+        FrameTimingCaptureStopReason.Manual => "Manual stop",
+        FrameTimingCaptureStopReason.Deadline => "Timed deadline",
+        FrameTimingCaptureStopReason.Disabled => "Monitoring turned off",
+        FrameTimingCaptureStopReason.Capacity => "Capture capacity reached",
+        FrameTimingCaptureStopReason.Shutdown => "Shutdown",
+        _ => reason.ToString(),
+    };
+
+    private static void SetupPlot(double duration, double maxMilliseconds, bool compact)
+    {
+        // ImPlot's vertical text path cannot select the right texture for every glyph in a Dalamud font.
+        ImPlot.SetupAxis(ImAxis.X1, "Seconds from range start"u8, ImPlotAxisFlags.Lock);
+        ImPlot.SetupAxis(ImAxis.Y1, ImPlotAxisFlags.Lock);
+        ImPlot.SetupAxisFormat(ImAxis.Y1, "%.4g ms"u8);
         var limit = Math.Max(0.1, maxMilliseconds);
+
+        // The automatic tick spacing can overlap labels on the shorter plots.
+        if (compact)
+            ImPlot.SetupAxisTicks(ImAxis.Y1, 0, limit, 3);
+
         ImPlot.SetupAxesLimits(0, duration, -limit * 0.04, limit * 1.08, ImPlotCond.Always);
     }
 
@@ -478,15 +669,400 @@ internal sealed class FrameTimingMonitorWindow : Window
         }
     }
 
+    private static void DrawRecovery(string label, FrameTimingRecovery recovery)
+    {
+        var operations = recovery.Operations;
+        var entries = operations.Length == 1 ? "1 entry" : $"{operations.Length:N0} entries";
+        ImGui.TextWrapped($"{label} · {entries} without a retained completion at cutoff · " +
+                          (recovery.CoverageComplete ? "Complete coverage" : "Incomplete coverage"));
+        if (!recovery.HasReplayEvidence)
+            ImGui.TextWrapped("Renderer completion evidence is unavailable for this collector."u8);
+        if (recovery.Truncated)
+            ImGui.TextWrapped("The list was truncated. Additional operations may be missing."u8);
+        if (operations.IsEmpty)
+            return;
+
+        using var id = ImRaii.PushId(label);
+        using var table = ImRaii.Table(
+            "Operations at cutoff"u8,
+            5,
+            TableFlags | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
+            new Vector2(0, (2 + (2 * Math.Min(operations.Length, 5))) * ImGui.GetTextLineHeightWithSpacing()),
+            Math.Max(ImGui.GetContentRegionAvail().X, 72 * ImGui.GetFontSize()));
+        if (!table)
+            return;
+
+        ImGui.TableSetupScrollFreeze(0, 1);
+        ImGui.TableSetupColumn("Operation / parent"u8);
+        ImGui.TableSetupColumn("Source / boundary"u8);
+        ImGui.TableSetupColumn("Thread / snapshot"u8);
+        ImGui.TableSetupColumn("Entry tick"u8);
+        ImGui.TableSetupColumn("Status / time since entry"u8);
+        ImGui.TableHeadersRow();
+        ImGuiClip.ClippedDraw(operations, static operation =>
+        {
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"#{operation.OperationId}");
+            ImGui.TextUnformatted(operation.ParentOperationId is { } parent ? $"Parent #{parent}" : "—");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(SourceLabel(operation.Source));
+            ImGui.TextUnformatted(SpanLabel(operation.Span));
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"Managed thread {operation.ThreadId}");
+            if (operation.SnapshotId is { } snapshot)
+                ImGui.TextUnformatted($"Snapshot #{snapshot}");
+            else
+                ImGui.TextDisabled(operation.Span == FrameTimingSpan.CaptureReplayEntry ? "Unknown snapshot"u8 : "—"u8);
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"{operation.EntryTick}");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(operation.CompletionUnknown ? "Completion unknown"u8 : "Outstanding at cutoff"u8);
+            ImGui.TextUnformatted($"{operation.MillisecondsToCutoff:G6} ms since entry");
+        }, -1f);
+    }
+
+    private static void DrawComparisonMetadata(FrameTimingComparisonMetadata capture)
+    {
+        var settings = capture.Settings;
+        var notes = capture.Notes;
+        var qualification = capture.Qualification;
+        var presentation = settings.EffectivePresentationSource == FrameTimingSource.None
+                               ? "unavailable"
+                               : SourceLabel(settings.EffectivePresentationSource);
+        var requested = capture.RequestedDuration is { } duration ? $"{duration.TotalSeconds:G6} s requested" : "manual duration";
+        ImGui.TextWrapped($"Build {settings.BuildVersion}\nRevision {settings.Revision ?? "unavailable"}\nSCM {settings.ScmVersion ?? "unavailable"}");
+        ImGui.TextWrapped($"Collector {capture.CollectorVersion} · Clock {capture.ClockFrequency:N0} Hz");
+        ImGui.TextWrapped($"Presentation: {presentation}\nRecorded budget: {capture.BudgetMilliseconds:G6} ms ({settings.TargetRate:G6} Hz)");
+        ImGui.TextWrapped(
+            $"Legacy tracking at arm time: Draw {(settings.DrawTrackingEnabled ? "on" : "off")}, Framework {(settings.FrameworkTrackingEnabled ? "on" : "off")}");
+        ImGui.TextWrapped(
+            $"{capture.DurationSeconds:G6} s actual · {requested} · {capture.LeadIn.TotalSeconds:G6} s lead-in\nStop: {CaptureStopLabel(capture.StopReason)}");
+        ImGui.TextWrapped(
+            $"Coverage: {(capture.CoverageComplete ? "complete" : "incomplete")} · {capture.RecordCount:N0} records\n" +
+            $"Capacity {capture.Capacity:N0} · Dropped {capture.DroppedRecords:N0} · Unread {capture.UnreadRecords:N0}");
+        ImGui.TextWrapped($"Closed-window qualification: {qualification.Status}. {qualification.Reason}");
+        ImGui.TextWrapped($"Observed replay entries: {qualification.ReplayEntries:N0}");
+        if (qualification.VerifiedSnapshotId is { } snapshot)
+            ImGui.TextWrapped($"Verified hidden snapshot: #{snapshot}");
+
+        ImGui.TextWrapped($"Operator confirmed closed controls: {(notes.ConfirmClosedControls ? "yes" : "no")}");
+        if (!string.IsNullOrEmpty(notes.Workload))
+            ImGui.TextWrapped($"Workload / warmup: {notes.Workload}");
+
+        if (!string.IsNullOrEmpty(notes.Machine))
+            ImGui.TextWrapped($"Machine / graphics: {notes.Machine}");
+    }
+
+    private static string ComparisonLimitLabel(FrameTimingComparisonLimit limit) => limit switch
+    {
+        FrameTimingComparisonLimit.CollectorVersionsDiffer => "Collector versions differ despite compatible metric definitions.",
+        FrameTimingComparisonLimit.BaselineCollectorValidationReduced =>
+            "Baseline uses an unrecognized collector version. Collector-specific timing and replay checks were skipped.",
+        FrameTimingComparisonLimit.CandidateCollectorValidationReduced =>
+            "Candidate uses an unrecognized collector version. Collector-specific timing and replay checks were skipped.",
+        FrameTimingComparisonLimit.RevisionUnavailable => "Revision metadata is unavailable for at least one build.",
+        FrameTimingComparisonLimit.PresentationSourcesDiffer => "Effective presentation sources differ. Raw cadence from different hooks or events is not interchangeable.",
+        FrameTimingComparisonLimit.PresentationSourceUnknown => "The effective presentation source was not identified.",
+        FrameTimingComparisonLimit.TargetRatesDiffer => "Target rates differ. Over-budget counts use each capture's recorded budget.",
+        FrameTimingComparisonLimit.LegacyTrackingNotRecordedDuringCapture =>
+            "Legacy tracking changes during lead-in or measurement are not recorded. Matching arm-time samples do not establish matching settings during measurement.",
+        FrameTimingComparisonLimit.LegacyTrackingSamplesDiffer => "Legacy Draw or Framework tracking samples differ at arm time.",
+        FrameTimingComparisonLimit.CapacitiesDiffer => "Capture capacities differ.",
+        FrameTimingComparisonLimit.RequestedTimingDiffers => "Requested duration or lead-in differs.",
+        FrameTimingComparisonLimit.ActualTimingDiffers => "Actual capture duration or stop reason differs.",
+        FrameTimingComparisonLimit.IncompleteCoverage => "Coverage is incomplete in at least one capture. Observed samples are not a complete workload distribution.",
+        FrameTimingComparisonLimit.ClosedWindowNotQualified => "Closed-window qualification was not demonstrated for both captures.",
+        FrameTimingComparisonLimit.OperatorConfirmationMissing => "At least one capture lacks operator confirmation that controls were closed.",
+        FrameTimingComparisonLimit.OperatorNotesDiffer => "Operator workload or machine notes differ.",
+        _ => "Unrecognized comparison limit.",
+    };
+
+    private static void DrawComparisonCadence(FrameTimingCaptureComparisonResult result)
+    {
+        if (!ImGui.CollapsingHeader("Cadence (complete adjacent intervals)"u8, ImGuiTreeNodeFlags.DefaultOpen))
+            return;
+
+        ImGui.TextWrapped("Raw callback or event cadence does not measure displayed pacing. Trailing gaps are shown separately and are not completed intervals."u8);
+        using var table = ImRaii.Table("Comparison cadence"u8, 4, TableFlags);
+        if (!table)
+            return;
+
+        SetupComparisonColumns();
+        foreach (var row in result.Cadence)
+        {
+            DrawComparisonRow(SourceLabel(row.Source), CadenceCoverage(row.Baseline), CadenceCoverage(row.Candidate));
+            DrawComparisonCount("Entries", new(row.Baseline?.EntryCount, row.Candidate?.EntryCount));
+            DrawComparisonCount("Unconfirmed intervals", new(row.Baseline?.UnconfirmedIntervalCount, row.Candidate?.UnconfirmedIntervalCount));
+            FormatComparisonStatistics(row.Statistics, DrawComparisonRow);
+            var overBudget = row.Statistics.OverBudget;
+            DrawComparisonRow(
+                "Over budget",
+                FormatBudgetCount(overBudget.Baseline, result.Baseline),
+                FormatBudgetCount(overBudget.Candidate, result.Candidate),
+                FormatCountDelta(overBudget.Delta));
+            DrawComparisonRow(
+                "Observed trailing gap",
+                FormatComparisonGap(row.Baseline),
+                FormatComparisonGap(row.Candidate),
+                FormatMeasurementDelta(row.TrailingGap));
+            if (row.Baseline?.UnfinishedEntry is not null || row.Candidate?.UnfinishedEntry is not null)
+                DrawComparisonRow("Entry without an in-range completion", FormatUnfinished(row.Baseline), FormatUnfinished(row.Candidate));
+        }
+    }
+
+    private static string CadenceCoverage(FrameTimingComparisonCadence? row) =>
+        row is null ? "—" : row.CoverageComplete ? "Complete coverage" : "Incomplete coverage";
+
+    private static string FormatBudgetCount(int? count, FrameTimingComparisonMetadata run) =>
+        count is { } value ? $"{value:N0} (> {run.BudgetMilliseconds:G6} ms at {run.Settings.TargetRate:G6} Hz)" : "—";
+
+    private static string FormatComparisonGap(FrameTimingComparisonCadence? row) =>
+        row?.TrailingGapMilliseconds is not { } gap ? "—"
+            : row.TrailingGapIsLowerBound ? $"At least {gap:G6} ms without another entry"
+            : $"{gap:G6} ms since the last observed entry (incomplete endpoint coverage)";
+
+    private static string FormatUnfinished(FrameTimingComparisonCadence? row) =>
+        row?.UnfinishedEntry is { } entry ? $"{SpanLabel(entry.Span)} on managed thread {entry.ThreadId}" : "—";
+
+    private static void DrawComparisonReplay(FrameTimingComparisonReplayRow replay)
+    {
+        if (!ImGui.CollapsingHeader("Main UI age at replay entry"u8, ImGuiTreeNodeFlags.DefaultOpen))
+            return;
+
+        ImGui.TextWrapped("Main UI age uses same-session metadata from completed in-range replay measurements."u8);
+        using var table = ImRaii.Table("Comparison replay"u8, 4, TableFlags);
+        if (!table)
+            return;
+
+        SetupComparisonColumns();
+        FormatComparisonStatistics(replay.MainUiAge, DrawComparisonRow);
+        DrawComparisonCount("Unknown age", replay.UnknownAges);
+        DrawComparisonCount("Ready attempts", replay.ReadyAttempts);
+        DrawComparisonCount("Publications", replay.Publications);
+        DrawComparisonCount("Completed replays", replay.CompletedReplays);
+        DrawComparisonCount("Completed replays with unknown snapshot", replay.UnknownSnapshots);
+    }
+
+    private static void SetupComparisonColumns()
+    {
+        ImGui.TableSetupColumn("Statistic"u8);
+        ImGui.TableSetupColumn("Baseline"u8);
+        ImGui.TableSetupColumn("Candidate"u8);
+        ImGui.TableSetupColumn("Candidate − Baseline"u8);
+        ImGui.TableHeadersRow();
+    }
+
+    private static void FormatComparisonStatistics(FrameTimingComparedStatistics statistics, Action<ComparisonRow> addRow)
+    {
+        addRow(FormatComparisonCount("Samples", statistics.Count));
+        AddMeasurement("p50", statistics.P50);
+        AddMeasurement("p95", statistics.P95);
+        AddMeasurement("p99", statistics.P99);
+        AddMeasurement("Max", statistics.Max);
+
+        void AddMeasurement(string label, FrameTimingComparedMeasurement measurement) =>
+            addRow(new(
+                label,
+                measurement.Baseline is { } baseline ? $"{baseline:G6} ms" : "—",
+                measurement.Candidate is { } candidate ? $"{candidate:G6} ms" : "—",
+                FormatMeasurementDelta(measurement)));
+    }
+
+    private static void DrawComparisonCount(string label, FrameTimingComparedCount count) =>
+        DrawComparisonRow(FormatComparisonCount(label, count));
+
+    private static ComparisonRow FormatComparisonCount(string label, FrameTimingComparedCount count) =>
+        new(label, count.Baseline?.ToString("N0") ?? "—", count.Candidate?.ToString("N0") ?? "—", FormatCountDelta(count.Delta));
+
+    private static string FormatCountDelta(int? delta) => delta is { } count ? $"{count:+#,0;-#,0;0}" : "—";
+
+    private static string FormatMeasurementDelta(FrameTimingComparedMeasurement measurement)
+    {
+        if (measurement.Delta is not { } delta)
+            return "—";
+
+        var milliseconds = $"{(delta > 0 ? "+" : string.Empty)}{delta:G6} ms";
+        return measurement.PercentChange is { } percent ? $"{milliseconds} ({percent:+0.##;-0.##;0}%)" : milliseconds;
+    }
+
+    private static void DrawComparisonRow(ComparisonRow row) =>
+        DrawComparisonRow(row.Label, row.Baseline, row.Candidate, row.Delta);
+
+    private static void DrawComparisonRow(string label, string baseline = "", string candidate = "", string delta = "")
+    {
+        ImGui.TableNextRow();
+        ImGui.TableNextColumn();
+        ImGui.TextWrapped(label);
+        ImGui.TableNextColumn();
+        ImGui.TextWrapped(baseline);
+        ImGui.TableNextColumn();
+        ImGui.TextWrapped(candidate);
+        ImGui.TableNextColumn();
+        ImGui.TextWrapped(delta);
+    }
+
+    private void DrawInspectionResult(FrameTimingCaptureProjection capture)
+    {
+        ImGui.Separator();
+        DrawComparisonMetadata(capture.Metadata);
+        if (capture.Metadata.HasReducedCollectorValidation)
+            ImGui.TextWrapped("Unrecognized collector version. Collector-specific timing and replay checks were skipped."u8);
+
+        DrawRecovery("Saved capture", capture.Metadata.Recovery);
+        ImGui.Separator();
+        ImGui.TextWrapped("Callback cadence through cutoff measures delivered entries. Displayed pacing is unavailable."u8);
+        foreach (var row in capture.Cadence)
+        {
+            ImGui.TextWrapped($"{SourceLabel(row.Source)} · {row.EntryCount:N0} entries · {CadenceCoverage(row)} · " +
+                              $"{row.UnconfirmedIntervalCount:N0} unconfirmed intervals · {FormatComparisonGap(row)}");
+        }
+
+        var replay = capture.Replay;
+        ImGui.TextWrapped($"Ready attempts {replay.ReadyAttempts:N0} · Publications {replay.Publications:N0} · Completed replays {replay.CompletedReplays:N0}");
+        ImGui.TextWrapped($"Unknown snapshot IDs {replay.UnknownSnapshots:N0} · Unknown ages {replay.UnknownAges:N0}");
+        ImGui.TextWrapped("Completed intervals and inclusive spans in ms. Trailing gaps and outstanding work are excluded. Only cadence uses the recorded budget."u8);
+        using var table = ImRaii.Table("Saved capture statistics"u8, 7, TableFlags);
+        if (!table)
+            return;
+
+        ImGui.TableSetupColumn("Series"u8);
+        SetupDistributionColumns();
+        ImGui.TableSetupColumn("> Budget"u8);
+        ImGui.TableHeadersRow();
+        // The projection is immutable. Keep column wrapping dynamic while reusing the formatted values.
+        var format = NumberFormatInfo.CurrentInfo;
+        if (this.formattedInspection is not { } cached || !ReferenceEquals(cached.Capture, capture) || cached.Format != format)
+        {
+            var rows = new List<string?[]>(capture.Cadence.Length + capture.Phases.Length + 1);
+            foreach (var row in capture.Cadence)
+                rows.Add(FormatRow($"{SourceLabel(row.Source)} cadence", row.Statistics, true));
+            foreach (var phase in capture.Phases)
+                rows.Add(FormatRow($"{SpanLabel(phase.Span)} ({SourceLabel(phase.Source)})", phase.Statistics));
+            rows.Add(FormatRow("Main UI age at replay entry", replay.MainUiAge));
+            this.formattedInspection = cached = new(capture, format, rows);
+        }
+
+        foreach (var row in cached.Rows)
+        {
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            ImGui.TextWrapped(row[0]!);
+            for (var i = 1; i < row.Length; i++)
+            {
+                ImGui.TableNextColumn();
+                if (row[i] is { } text)
+                    ImGui.TextUnformatted(text);
+                else
+                    ImGui.TextDisabled("—"u8);
+            }
+        }
+
+        static string?[] FormatRow(string label, FrameTimingStatistics stats, bool cadence = false) =>
+        [
+            label, stats.Count.ToString("N0"), stats.P50?.ToString("F2"), stats.P95?.ToString("F2"),
+            stats.P99?.ToString("F2"), stats.Max?.ToString("F2"), cadence ? stats.OverBudget.ToString("N0") : "—",
+        ];
+    }
+
+    private void DrawComparisonResult(FrameTimingCaptureComparisonResult result)
+    {
+        ImGui.Separator();
+        using (var metadata = ImRaii.Table("Comparison metadata"u8, 2, TableFlags))
+        {
+            if (metadata)
+            {
+                ImGui.TableSetupColumn("Baseline"u8);
+                ImGui.TableSetupColumn("Candidate"u8);
+                ImGui.TableHeadersRow();
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                DrawComparisonMetadata(result.Baseline);
+                ImGui.TableNextColumn();
+                DrawComparisonMetadata(result.Candidate);
+            }
+        }
+
+        DrawRecovery("Baseline", result.Baseline.Recovery);
+        DrawRecovery("Candidate", result.Candidate.Recovery);
+        if (!result.Limits.IsEmpty)
+        {
+            ImGui.TextUnformatted("Comparability limits"u8);
+            foreach (var limit in result.Limits)
+                ImGui.TextWrapped($"• {ComparisonLimitLabel(limit)}");
+        }
+
+        ImGui.TextWrapped("Deltas are candidate minus baseline. — means unavailable. Percent change needs a nonzero baseline."u8);
+        DrawComparisonCadence(result);
+        this.DrawComparisonElapsed(result);
+        DrawComparisonReplay(result.Replay);
+    }
+
+    private void DrawComparisonElapsed(FrameTimingCaptureComparisonResult result)
+    {
+        if (!ImGui.CollapsingHeader("Inclusive elapsed spans"u8, ImGuiTreeNodeFlags.DefaultOpen))
+            return;
+
+        ImGui.TextWrapped("Only completed spans with both endpoints in range count. Spans include nested work and waiting and can overlap."u8);
+        if (result.Phases.IsEmpty)
+        {
+            ImGui.TextDisabled("No completed elapsed samples."u8);
+            return;
+        }
+
+        using var table = ImRaii.Table("Comparison elapsed spans"u8, 4, TableFlags);
+        if (!table)
+            return;
+
+        // Only cache the text. ImGui still wraps each cell at the current column width.
+        var format = NumberFormatInfo.CurrentInfo;
+        if (this.formattedPhases is not { } cached || cached.Phases != result.Phases || cached.Format != format)
+        {
+            var rows = new List<ComparisonRow>(result.Phases.Length * 6);
+            Action<ComparisonRow> addRow = rows.Add;
+            foreach (var phase in result.Phases)
+            {
+                rows.Add(new($"{SpanLabel(phase.Span)} ({SourceLabel(phase.Source)})"));
+                FormatComparisonStatistics(phase.Statistics, addRow);
+            }
+
+            this.formattedPhases = cached = new(result.Phases, format, rows);
+        }
+
+        SetupComparisonColumns();
+        foreach (var row in cached.Rows)
+            DrawComparisonRow(row);
+    }
+
     private void ClearReadout()
     {
+        this.formattedPhases = null;
+        this.formattedInspection = null;
         this.selection = null;
         this.controller.StopReadout();
     }
 
     private void DrawContents()
     {
-        if (this.DrawControls())
+        this.controller.UpdateCollectionControls();
+        this.controller.UpdateCaptureControls();
+        this.DrawViewSelector();
+        if (this.view == MonitorView.Charts)
+            this.controller.UpdateComparison();
+
+        var liveSettingsChanged = this.DrawControls();
+        var frozenCapture = this.DrawCaptureControls();
+        if (this.controller.CollectionError is { } collectionError)
+            ImGui.TextWrapped(collectionError);
+
+        if (this.view != MonitorView.Charts)
+        {
+            this.DrawComparison(frozenCapture?.Identity);
+            return;
+        }
+
+        var capture = this.showFrozenCapture ? frozenCapture : null;
+        if (liveSettingsChanged && capture is null)
             this.ClearSelection();
 
         // Estimate the initial bucket counts until ImPlot reports the actual chart widths.
@@ -501,10 +1077,9 @@ internal sealed class FrameTimingMonitorWindow : Window
             this.targetRate,
             this.includeUncertainStopBoundary,
             new(this.cadenceBuckets, this.phaseBuckets, this.ageBuckets),
-            deferPublication);
+            deferPublication,
+            capture);
 
-        if (this.controller.CollectionError is { } collectionError)
-            ImGui.TextWrapped(collectionError);
         var readoutError = this.controller.ReadoutError;
         if (readoutError is not null)
             ImGui.TextWrapped(readoutError);
@@ -523,24 +1098,125 @@ internal sealed class FrameTimingMonitorWindow : Window
         if (this.selection is { } selected && selected.SessionId != range.Summary.SessionId)
             this.selection = null;
 
-        DrawRangeStatus(range);
+        DrawRangeStatus(range, capture);
         var phase = this.DrawPhaseSelector(range);
 
         using (ImRaii.AlignedPlots("Frame timing charts"u8))
         {
             this.DrawCadencePlot(readout);
             this.DrawMetricPlot(
-                "Phase elapsed"u8, "Elapsed (ms)"u8, readout, phase?.Samples, "Elapsed span", "No completed phase samples"u8,
+                "Phase elapsed"u8, readout, phase?.Samples, "Elapsed span", "No completed phase samples"u8,
                 ref this.phaseBuckets, labelSelectionBySpan: true);
             this.DrawMetricPlot(
-                "Main UI age at replay entry"u8, "Age (ms)"u8, readout, range.MainUiAge, "Main UI age", "No known replay ages"u8,
-                ref this.ageBuckets);
+                "Main UI age at replay entry"u8, readout, range.MainUiAge, "Main UI age", "No known replay ages sampled in this range"u8,
+                ref this.ageBuckets, scaleToPlottedValues: true);
         }
 
-        this.DrawHitchDetails();
-        DrawCadenceStatistics(range, this.controller.ActiveOverlaySource);
+        this.DrawHitchDetails(capture is not null);
+        var overlaySource = capture is null ? this.controller.ActiveOverlaySource : capture.Options.Settings.EffectivePresentationSource;
+        DrawCadenceStatistics(range, overlaySource is FrameTimingSource.None ? null : overlaySource);
         DrawDistributionStatistics(range);
         DrawReplayStatistics(range);
+    }
+
+    private void DrawViewSelector()
+    {
+        if (ImGui.RadioButton("Charts##FrameTimingView"u8, this.view == MonitorView.Charts) && this.view != MonitorView.Charts)
+        {
+            this.view = MonitorView.Charts;
+            this.formattedInspection = null;
+            this.controller.CancelPendingComparison();
+        }
+
+        ImGui.SameLine();
+        if (ImGui.RadioButton("Compare##FrameTimingView"u8, this.view == MonitorView.Compare) && this.view != MonitorView.Compare)
+        {
+            this.view = MonitorView.Compare;
+            this.ClearReadout();
+        }
+
+        ImGui.SameLine();
+        if (ImGui.RadioButton("Inspect##FrameTimingView"u8, this.view == MonitorView.Inspect) && this.view != MonitorView.Inspect)
+        {
+            this.view = MonitorView.Inspect;
+            this.ClearReadout();
+        }
+
+        DrawGuide();
+    }
+
+    private void DrawComparison(long? frozenCaptureIdentity)
+    {
+        ImGui.Separator();
+        var inspect = this.view == MonitorView.Inspect;
+        // Synchronize edits first so completed jobs cannot publish against old inputs.
+        if (inspect)
+        {
+            ImGui.TextWrapped("Open one saved .frametime capture, even with monitoring Off. Results use its recorded target rate."u8);
+            ImGui.InputText("Saved capture"u8, ref this.inspectionPath, MaximumPathLength);
+            this.controller.SetInspectionPath(this.inspectionPath);
+        }
+        else
+        {
+            ImGui.TextWrapped("Compare two .frametime captures, even with monitoring Off. Results use each capture's recorded target rate."u8);
+            ImGui.InputText("Baseline"u8, ref this.baselinePath, MaximumPathLength);
+            if (frozenCaptureIdentity is null)
+                this.useFrozenCandidate = false;
+
+            using (ImRaii.Disabled(frozenCaptureIdentity is null))
+                ImGui.Checkbox("Use current frozen capture"u8, ref this.useFrozenCandidate);
+
+            if (this.useFrozenCandidate)
+                ImGui.TextDisabled("Candidate uses the frozen capture and its export notes."u8);
+            else
+                ImGui.InputText("Candidate"u8, ref this.candidatePath, MaximumPathLength);
+
+            this.controller.SetComparisonPaths(
+                this.baselinePath,
+                this.candidatePath,
+                this.useFrozenCandidate ? frozenCaptureIdentity : null,
+                this.useFrozenCandidate ? this.GetExportNotes() : null);
+        }
+
+        this.controller.UpdateComparison();
+
+        using (ImRaii.Disabled(!this.controller.CanStartComparison))
+        {
+            if (ImGui.Button(inspect ? "Inspect"u8 : "Compare"u8))
+                this.controller.TryStartComparison();
+        }
+
+        if (this.controller.IsComparingCaptures)
+        {
+            ImGui.SameLine();
+            using (ImRaii.Disabled(this.controller.IsCancelingComparison))
+            {
+                if (ImGui.Button("Cancel"u8))
+                    this.controller.InvalidateComparison();
+            }
+
+            if (this.controller.IsComparingCaptures)
+            {
+                ImGui.TextDisabled(this.controller.IsCancelingComparison ? "Waiting for the canceled analysis to finish…"u8
+                                       : inspect ? "Reading capture…"u8 : "Comparing captures…"u8);
+            }
+        }
+        else if (this.controller.HasCaptureWork)
+        {
+            ImGui.TextDisabled("Finish the capture or export before opening saved captures."u8);
+        }
+
+        if (this.controller.Comparison is null)
+            this.formattedPhases = null;
+        if (this.controller.Inspection is null)
+            this.formattedInspection = null;
+
+        if (this.controller.ComparisonError is { } error)
+            ImGui.TextWrapped(error);
+        else if (this.controller.Inspection is { } inspection)
+            this.DrawInspectionResult(inspection);
+        else if (this.controller.Comparison is { } comparison)
+            this.DrawComparisonResult(comparison);
     }
 
     private bool DrawControls()
@@ -571,18 +1247,21 @@ internal sealed class FrameTimingMonitorWindow : Window
             ImGui.TextDisabled("Active overlay callback unavailable"u8);
 
         var historyLabel = "Visible history"u8;
-        var rateLabel = "Target rate"u8;
+        var rateLabel = this.view != MonitorView.Charts ? "Capture target rate"u8 : "Target rate"u8;
         var style = ImGui.GetStyle();
         var sliderWidth = Math.Max(1, MathF.Floor(9 * ImGui.GetFontSize()));
-        var historyLabelWidth = ImGui.CalcTextSize(historyLabel).X + style.ItemInnerSpacing.X;
         var rateLabelWidth = ImGui.CalcTextSize(rateLabel).X + style.ItemInnerSpacing.X;
         var availableWidth = ImGui.GetContentRegionAvail().X;
-        var rowWidth = (2 * sliderWidth) + historyLabelWidth + rateLabelWidth + style.ItemSpacing.X;
-
-        ImGui.SetNextItemWidth(Math.Clamp(availableWidth - historyLabelWidth, 1, sliderWidth));
-        var settingsChanged = ImGui.SliderInt(historyLabel, ref this.historySeconds, 1, 60, "%d s"u8, ImGuiSliderFlags.AlwaysClamp);
-        if (rowWidth <= availableWidth)
-            ImGui.SameLine();
+        var settingsChanged = false;
+        if (this.view == MonitorView.Charts)
+        {
+            var historyLabelWidth = ImGui.CalcTextSize(historyLabel).X + style.ItemInnerSpacing.X;
+            var rowWidth = (2 * sliderWidth) + historyLabelWidth + rateLabelWidth + style.ItemSpacing.X;
+            ImGui.SetNextItemWidth(Math.Clamp(availableWidth - historyLabelWidth, 1, sliderWidth));
+            settingsChanged = ImGui.SliderInt(historyLabel, ref this.historySeconds, 1, 60, "%d s"u8, ImGuiSliderFlags.AlwaysClamp);
+            if (rowWidth <= availableWidth)
+                ImGui.SameLine();
+        }
 
         ImGui.SetNextItemWidth(Math.Clamp(ImGui.GetContentRegionAvail().X - rateLabelWidth, 1, sliderWidth));
         settingsChanged |= ImGui.SliderInt(rateLabel, ref this.targetRate, 10, 500, "%d fps"u8, ImGuiSliderFlags.AlwaysClamp);
@@ -592,7 +1271,7 @@ internal sealed class FrameTimingMonitorWindow : Window
             settingsChanged |= this.includeUncertainStopBoundary;
             this.includeUncertainStopBoundary = false;
         }
-        else if (this.controller.LatestSummary is { CanExcludeUncertainStopBoundary: true } summary)
+        else if (this.view == MonitorView.Charts && this.controller.LatestSummary is { CanExcludeUncertainStopBoundary: true } summary)
         {
             var boundaryMilliseconds = (summary.CutoffTick - summary.AdmissionConfirmedThroughTick) * 1000.0 / summary.ClockFrequency;
             settingsChanged |= ImGui.Checkbox("Include uncertain stop boundary"u8, ref this.includeUncertainStopBoundary);
@@ -601,6 +1280,230 @@ internal sealed class FrameTimingMonitorWindow : Window
         }
 
         return settingsChanged;
+    }
+
+    private FrameTimingFrozenCapture? DrawCaptureControls()
+    {
+        var capture = this.controller.FrozenCapture;
+        if (capture is not null)
+        {
+            if (this.lastFrozenCapture != capture.Identity)
+            {
+                this.lastFrozenCapture = capture.Identity;
+                if (this.showFrozenCapture)
+                    this.ClearSelection();
+
+                this.PrepareFrozenCaptureControls(capture);
+            }
+        }
+        else if (this.showFrozenCapture)
+        {
+            this.showFrozenCapture = false;
+            this.ClearSelection();
+        }
+
+        var status = this.controller.CaptureStatus;
+        var automatic = this.controller.AutomaticExport;
+        if (automatic is not null && this.lastAutomaticCapture != automatic.CaptureId)
+        {
+            // Consume the opt-in only after successful arming. Leave invalid input in place for correction.
+            this.lastAutomaticCapture = automatic.CaptureId;
+            this.automaticExport = false;
+            this.automaticExportPath = string.Empty;
+        }
+
+        var label = status is not null ? "Captures (in progress)###FrameTimingCaptures"u8
+                  : this.controller.CaptureError is not null ? "Captures (error)###FrameTimingCaptures"u8
+                  : this.controller.IsExportingCapture ? "Captures (exporting)###FrameTimingCaptures"u8
+                  : automatic?.Error is not null && this.controller.ExportedCapturePath is null ? "Captures (automatic export failed)###FrameTimingCaptures"u8
+                  : capture is not null ? "Captures (frozen capture available)###FrameTimingCaptures"u8
+                  : "Captures###FrameTimingCaptures"u8;
+        if (!ImGui.CollapsingHeader(label))
+            return capture;
+
+        if (automatic is not null)
+        {
+            var state = automatic.Error is not null ? "failed"
+                      : automatic.IsCompleted ? "saved"
+                      : this.controller.IsExportingCapture ? "writing" : "armed";
+            ImGui.TextWrapped($"Capture #{automatic.CaptureId} · Automatic export {state} · {automatic.Path}");
+            if (automatic.Error is { } failure)
+            {
+                ImGui.TextWrapped(failure);
+                if (capture?.Identity == automatic.CaptureId && this.controller.ExportedCapturePath is null)
+                    ImGui.TextWrapped("Use Export frozen capture below to retry with a new path."u8);
+            }
+        }
+
+        if (this.view == MonitorView.Charts && this.controller.IsCancelingComparison)
+            ImGui.TextWrapped("Waiting for the canceled analysis to finish before starting or exporting a capture."u8);
+
+        if (this.controller.IsStartingCapture)
+            ImGui.TextDisabled("Preparing capture storage…"u8);
+        else if (status is { } active)
+            this.DrawActiveCaptureControls(active);
+        else
+            this.DrawCaptureStartControls();
+
+        if (this.controller.CaptureError is { } error)
+            ImGui.TextWrapped(error);
+
+        if (capture is not null)
+            this.DrawFrozenCaptureControls(capture);
+
+        return capture;
+    }
+
+    private void DrawCaptureStartControls()
+    {
+        var unavailable = !this.controller.IsEnabled || this.controller.IsChangingCollection ||
+                          this.controller.IsExportingCapture || this.controller.IsComparingCaptures;
+        using var disabled = ImRaii.Disabled(unavailable);
+        ImGui.SetNextItemWidth(8 * ImGui.GetFontSize());
+        ImGui.SliderInt("Lead-in"u8, ref this.captureLeadInSeconds, 0, 60, "%d s"u8, ImGuiSliderFlags.AlwaysClamp);
+        ImGui.SetNextItemWidth(8 * ImGui.GetFontSize());
+        ImGui.SliderInt("Timed duration"u8, ref this.captureDurationSeconds, 1, 300, "%d s"u8, ImGuiSliderFlags.AlwaysClamp);
+        ImGui.SetNextItemWidth(8 * ImGui.GetFontSize());
+        ImGui.SliderInt("Expected callback cycles/s"u8, ref this.captureExpectedCyclesPerSecond,
+                        FrameTimingCaptureLimits.MinimumPlanningCyclesPerSecond, FrameTimingCaptureLimits.MaximumPlanningCyclesPerSecond,
+                        "%d"u8, ImGuiSliderFlags.AlwaysClamp);
+        var timedDuration = TimeSpan.FromSeconds(this.captureDurationSeconds);
+        var expectedCycles = this.captureExpectedCyclesPerSecond;
+        var manualCapacity = this.controller.GetCaptureCapacity(null);
+        var timedCapacity = this.controller.GetCaptureCapacity(timedDuration, expectedCycles);
+        var estimatedRecordsPerSecond = (double)expectedCycles * FrameTimingCaptureLimits.SimpleDxgiRecordsPerCycle;
+        ImGui.TextWrapped($"Manual capacity: {manualCapacity:N0} records (~{manualCapacity / estimatedRecordsPerSecond:F1} s at {expectedCycles} cycles/s).");
+        ImGui.TextWrapped($"Timed capacity: {timedCapacity:N0} records (~{timedCapacity / estimatedRecordsPerSecond:F1} s at {expectedCycles} cycles/s).");
+        ImGui.TextWrapped("Estimates assume one update, kernel present, and DXGI present with one replay per cycle. Extra work can shorten either run."u8);
+        ImGui.InputText("Run workload / warmup"u8, ref this.captureWorkload, MaximumNotesLength);
+        ImGui.InputText("Run machine / graphics"u8, ref this.captureMachine, MaximumNotesLength);
+        if (ImGui.Checkbox("Automatically export the next timed capture"u8, ref this.automaticExport) &&
+            this.automaticExport && this.automaticExportPath.Length == 0 && this.captureExportDirectory is { Length: > 0 } directory)
+        {
+            this.automaticExportPath = Path.Combine(directory, $"dalamud-frame-timing-{Guid.NewGuid():N}.frametime");
+        }
+
+        if (this.automaticExport)
+        {
+            ImGui.InputText("Automatic export path"u8, ref this.automaticExportPath, MaximumPathLength);
+            if (this.automaticExportPath.Length > 0)
+                ImGui.TextWrapped($"Destination · {this.automaticExportPath}");
+            ImGui.TextWrapped("Enter the full path to a new .frametime file in an existing folder. The timed run saves the notes above without post-run confirmation, even if stopped early."u8);
+        }
+
+        var startManual = ImGui.Button("Start manual capture"u8);
+        ImGui.SameLine();
+        var startTimed = ImGui.Button("Start timed capture"u8);
+        if (startManual || startTimed)
+        {
+            this.controller.StartCapture(
+                TimeSpan.FromSeconds(this.captureLeadInSeconds),
+                startTimed ? timedDuration : null,
+                this.targetRate,
+                new(this.captureWorkload, this.captureMachine, false),
+                expectedCycles,
+                startTimed && this.automaticExport ? this.automaticExportPath : null);
+        }
+
+        ImGui.TextWrapped("Both modes use the lead-in. For a closed-window benchmark, use timed capture, close this window, and hide the Debug menu (/xldev) before the lead-in ends. Reopen with /xlframetimes after the deadline."u8);
+    }
+
+    private void DrawActiveCaptureControls(FrameTimingCaptureStatus status)
+    {
+        if (status.CutoffTick is not null)
+        {
+            ImGui.TextDisabled("Finalizing capture…"u8);
+            return;
+        }
+
+        var now = this.controller.CaptureNow;
+        if (now < status.StartTick)
+        {
+            ImGui.TextUnformatted($"Capture starts in {(status.StartTick - now) / (double)Stopwatch.Frequency:F1} s.");
+            if (ImGui.Button("Stop before recording"u8))
+                this.controller.StopCapture();
+
+            return;
+        }
+
+        if (status.DeadlineTick is { } deadline)
+            ImGui.TextUnformatted($"Timed capture · {Math.Max(0, deadline - now) / (double)Stopwatch.Frequency:F1} s remaining");
+        else
+            ImGui.TextUnformatted($"Manual capture · {(now - status.StartTick) / (double)Stopwatch.Frequency:F1} s elapsed");
+
+        if (ImGui.Button("Stop capture"u8))
+            this.controller.StopCapture();
+    }
+
+    private void PrepareFrozenCaptureControls(FrameTimingFrozenCapture capture)
+    {
+        var notes = capture.Options.Notes;
+        this.exportWorkload = notes.Workload;
+        this.exportMachine = notes.Machine;
+        this.confirmClosedControls = notes.ConfirmClosedControls;
+        var filename = $"dalamud-frame-timing-{capture.Summary.SessionId}-{capture.Summary.RetainedFromTick}.frametime";
+        this.captureExportPath = this.captureExportDirectory is { Length: > 0 } directory ? Path.Combine(directory, filename) : filename;
+    }
+
+    private FrameTimingCaptureNotes GetExportNotes()
+    {
+        if (this.exportNotes is { } notes && notes.Workload == this.exportWorkload &&
+            notes.Machine == this.exportMachine && notes.ConfirmClosedControls == this.confirmClosedControls)
+            return notes;
+
+        return this.exportNotes = new(this.exportWorkload, this.exportMachine, this.confirmClosedControls);
+    }
+
+    private void DrawFrozenCaptureControls(FrameTimingFrozenCapture capture)
+    {
+        ImGui.Separator();
+        var summary = capture.Summary;
+        var duration = (summary.CutoffTick - summary.RetainedFromTick) / (double)summary.ClockFrequency;
+        var requested = capture.Options.Duration is { } timed ? $"{timed.TotalSeconds:F1} s requested" : "Manual duration";
+        ImGui.TextUnformatted($"Frozen capture · {CaptureStopLabel(capture.StopReason)} · {duration:F2} s recorded · {requested}");
+        if (summary.CutoffTick == summary.RetainedFromTick)
+            ImGui.TextWrapped("The capture ended before there was a measured range."u8);
+        ImGui.TextWrapped($"Lead-in {capture.Options.LeadIn.TotalSeconds:F1} s · Captured target {capture.Options.Settings.TargetRate:G} fps · " +
+                          $"Dropped {summary.DroppedRecords:N0} · Unread {summary.UnreadRecords:N0} · " +
+                          (summary.CoverageComplete ? "Complete coverage" : "Incomplete coverage"));
+        var qualification = capture.Qualification;
+        ImGui.TextWrapped($"Closed-window qualification: {qualification.Status}. {qualification.Reason}");
+        if (qualification.VerifiedSnapshotId is { } snapshotId && qualification.PublicationTick is { } tick)
+        {
+            var relativePublication = (tick - summary.RetainedFromTick) / (double)summary.ClockFrequency;
+            ImGui.TextUnformatted($"Verified snapshot #{snapshotId} published at {relativePublication:F2} s relative to capture start.");
+        }
+
+        DrawRecovery("Frozen capture", capture.Recovery);
+        if (ImGui.Checkbox("Show frozen capture in charts"u8, ref this.showFrozenCapture))
+            this.ClearSelection();
+
+        using (ImRaii.Disabled(this.controller.IsExportingCapture))
+        {
+            ImGui.InputText("Export workload / warmup"u8, ref this.exportWorkload, MaximumNotesLength);
+            ImGui.InputText("Export machine / graphics"u8, ref this.exportMachine, MaximumNotesLength);
+            if (capture.Options.Duration is not null)
+            {
+                ImGui.Checkbox("Confirm closed-window run"u8, ref this.confirmClosedControls);
+                ImGui.TextWrapped("Confirm only if the monitor, its dialogs, and the Debug menu stayed hidden throughout the timed capture."u8);
+            }
+
+            ImGui.InputText("Export path"u8, ref this.captureExportPath, MaximumPathLength);
+            ImGui.TextDisabled("Choose a new .frametime file in an existing folder."u8);
+            using (ImRaii.Disabled(this.controller.IsStartingCapture || this.controller.IsComparingCaptures ||
+                                   this.controller.CaptureStatus is not null || string.IsNullOrWhiteSpace(this.captureExportPath)))
+            {
+                if (ImGui.Button("Export frozen capture"u8))
+                    this.controller.ExportCapture(capture, this.captureExportPath, this.GetExportNotes());
+            }
+        }
+
+        if (this.controller.IsExportingCapture)
+            ImGui.TextDisabled("Exporting…"u8);
+        if (this.controller.CaptureExportError is { } exportError)
+            ImGui.TextWrapped(exportError);
+        else if (this.controller.ExportedCapturePath is { } exportedPath)
+            ImGui.TextWrapped($"Saved capture to {exportedPath}");
     }
 
     private FrameTimingPhaseView? DrawPhaseSelector(FrameTimingRange range)
@@ -623,24 +1526,42 @@ internal sealed class FrameTimingMonitorWindow : Window
         var preview = selected is { } available
             ? $"{SpanLabel(available.Span)} / {SourceLabel(available.Source)}"
             : $"{SpanLabel(key.Span)} / {SourceLabel(key.Source)} (unavailable)";
-        ImGui.SetNextItemWidth(27 * ImGui.GetFontSize());
-        if (!ImGui.BeginCombo("Plotted phase", preview))
-            return selected;
-
-        try
+        var label = "Plotted phase"u8;
+        var width = ImGui.GetContentRegionAvail().X;
+        var labelWidth = ImGui.CalcTextSize(label).X + ImGui.GetStyle().ItemInnerSpacing.X;
+        var comboWidth = Math.Clamp(width - labelWidth, ImGui.GetFrameHeight(), 27 * ImGui.GetFontSize());
+        ImGui.SetNextItemWidth(comboWidth);
+        using (var combo = ImRaii.Combo(label, preview))
         {
-            foreach (var phase in range.Phases)
+            if (!combo)
             {
-                if (ImGui.Selectable($"{SpanLabel(phase.Span)} / {SourceLabel(phase.Source)}", phase == selected))
+                DrawPhaseTooltip(preview, selected?.Source ?? key.Source, selected?.Span ?? key.Span);
+            }
+            else
+            {
+                foreach (var phase in range.Phases)
                 {
-                    this.phaseSelection = (phase.Source, phase.Span);
-                    selected = phase;
+                    var option = $"{SpanLabel(phase.Span)} / {SourceLabel(phase.Source)}";
+                    if (ImGui.Selectable(option, phase == selected))
+                    {
+                        this.phaseSelection = (phase.Source, phase.Span);
+                        selected = phase;
+                    }
+
+                    DrawPhaseTooltip(option, phase.Source, phase.Span);
                 }
             }
         }
-        finally
+
+        // In very narrow windows keep the charts accessible and leave the explanation in the tooltip.
+        if (width >= 20 * ImGui.GetFontSize())
         {
-            ImGui.EndCombo();
+            var description = selected is null
+                                  ? "No complete sample in this range. Try a longer history or another phase."u8
+                                  : PhaseDescription(selected.Span);
+            if (comboWidth + labelWidth + ImGui.GetStyle().ItemSpacing.X + ImGui.CalcTextSize(description).X <= width)
+                ImGui.SameLine();
+            ImGui.TextWrapped(description);
         }
 
         return selected;
@@ -687,7 +1608,7 @@ internal sealed class FrameTimingMonitorWindow : Window
                 maxMilliseconds = Math.Max(maxMilliseconds, seriesMax);
         }
 
-        SetupPlot(readout.DurationSeconds, "Interval (ms)"u8, maxMilliseconds);
+        SetupPlot(readout.DurationSeconds, maxMilliseconds, compact: !useSeriesMenu && horizontalLegendWidth > plotWidth);
         if (!useSeriesMenu)
         {
             var legendFlags = ImPlotLegendFlags.Outside;
@@ -734,20 +1655,30 @@ internal sealed class FrameTimingMonitorWindow : Window
 
     private void DrawMetricPlot(
         ReadOnlySpan<byte> title,
-        ReadOnlySpan<byte> axis,
         FrameTimingPlotReadout readout,
         FrameTimingPlotSeries? samples,
         string seriesLabel,
         ReadOnlySpan<byte> emptyMessage,
         ref int bucketCount,
-        bool labelSelectionBySpan = false)
+        bool labelSelectionBySpan = false,
+        bool scaleToPlottedValues = false)
     {
         using var plot = ImRaii.Plot(title, new Vector2(-1, 8 * ImGui.GetFontSize()), PlotFlags | ImPlotFlags.NoLegend);
         if (!plot)
             return;
 
         var range = readout.Range;
-        SetupPlot(readout.DurationSeconds, axis, samples?.Statistics.Max ?? 0);
+        var display = samples is { Hitches.IsEmpty: false } ? readout.GetDisplay(samples) : default;
+        var maxMilliseconds = samples?.Statistics.Max ?? 0;
+        if (scaleToPlottedValues)
+        {
+            // An age can contribute to the distribution even when its sample lies outside the chart.
+            maxMilliseconds = 0;
+            foreach (var milliseconds in display.Milliseconds.Span)
+                maxMilliseconds = Math.Max(maxMilliseconds, milliseconds);
+        }
+
+        SetupPlot(readout.DurationSeconds, maxMilliseconds, compact: true);
         bucketCount = GetPlotBucketCount(ImPlot.GetPlotSize().X);
         if (samples is not { Hitches.IsEmpty: false } series)
         {
@@ -756,7 +1687,6 @@ internal sealed class FrameTimingMonitorWindow : Window
             return;
         }
 
-        var display = readout.GetDisplay(series);
         PlotPoints(seriesLabel, display);
         this.DrawSelectedMarker(range);
 
@@ -768,7 +1698,8 @@ internal sealed class FrameTimingMonitorWindow : Window
             {
                 var hitch = series.Hitches[index];
                 var selectionLabel = labelSelectionBySpan ? SpanLabel(hitch.Span) : seriesLabel;
-                this.Select(range, hitch, selectionLabel, series.Milliseconds[index], hitch.StartTick);
+                var plotTick = series.SampleTicks.IsEmpty ? hitch.StartTick : series.SampleTicks[index];
+                this.Select(range, hitch, selectionLabel, series.Milliseconds[index], plotTick);
             }
         }
     }
@@ -795,7 +1726,7 @@ internal sealed class FrameTimingMonitorWindow : Window
         this.controller.ClearHitch();
     }
 
-    private void DrawHitchDetails()
+    private void DrawHitchDetails(bool showingFrozenCapture)
     {
         if (this.selection is not { } selected)
         {
@@ -803,8 +1734,9 @@ internal sealed class FrameTimingMonitorWindow : Window
             return;
         }
 
-        var sessionTime = (selected.PlotTick - selected.SessionStartTick) / (double)selected.ClockFrequency;
-        ImU8String heading = $"{selected.Metric} {selected.Milliseconds:F3} ms · {SourceLabel(selected.Hitch.Source)} · {sessionTime:F3} s from session start";
+        var offsetSeconds = (selected.PlotTick - selected.SessionStartTick) / (double)selected.ClockFrequency;
+        var origin = showingFrozenCapture ? "capture start" : "session start";
+        ImU8String heading = $"{selected.Metric} {selected.Milliseconds:F3} ms · {SourceLabel(selected.Hitch.Source)} · {offsetSeconds:F3} s from {origin}";
         var clearLabel = "Clear selection"u8;
         var style = ImGui.GetStyle();
         var clearButtonWidth = ImGui.CalcTextSize(clearLabel).X + (2 * style.FramePadding.X);
@@ -911,4 +1843,11 @@ internal sealed class FrameTimingMonitorWindow : Window
         string Metric,
         double Milliseconds,
         long PlotTick);
+
+    private readonly record struct ComparisonRow(string Label, string Baseline = "", string Candidate = "", string Delta = "");
+
+    private sealed record FormattedPhases(
+        ImmutableArray<FrameTimingComparisonPhaseRow> Phases, NumberFormatInfo Format, List<ComparisonRow> Rows);
+
+    private sealed record FormattedInspection(FrameTimingCaptureProjection Capture, NumberFormatInfo Format, List<string?[]> Rows);
 }

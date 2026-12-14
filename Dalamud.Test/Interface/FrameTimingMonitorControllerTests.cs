@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
@@ -69,6 +70,196 @@ public class FrameTimingMonitorControllerTests
             controller.StopReadout();
             recorder.Shutdown();
         }
+    }
+
+    [Fact]
+    public async Task ManualCaptureStopsWithTheReadoutHiddenAndUsesTheRecordedBudget()
+    {
+        var recorder = new FrameTimingRecorder(capacity: 32);
+        var controller = new FrameTimingMonitorController(new DalamudConfiguration(), recorder, () => FrameTimingSource.ReShadeOverlay);
+        try
+        {
+            Assert.True(recorder.SetEnabled(true));
+            controller.StartCapture(TimeSpan.Zero, null, 90, new("Rotating camera", "Windows", false));
+            await UpdateCaptureUntilAsync(controller, () => !controller.IsStartingCapture);
+            Assert.Null(controller.CaptureError);
+            var active = Assert.IsType<FrameTimingCaptureStatus>(controller.CaptureStatus);
+            Assert.Null(active.DeadlineTick);
+            Assert.True(RecordUpdate(recorder) > 0);
+
+            controller.StopReadout();
+            controller.StopCapture();
+            await UpdateCaptureUntilAsync(controller, () => controller.FrozenCapture is not null);
+            Assert.True(controller.IsEnabled);
+            var frozen = Assert.IsType<FrameTimingFrozenCapture>(controller.FrozenCapture);
+            Assert.Equal(FrameTimingCaptureStopReason.Manual, frozen.StopReason);
+            Assert.Equal(FrameTimingSource.ReShadeOverlay, frozen.Options.Settings.EffectivePresentationSource);
+
+            controller.RequestReadout(1, 240, capture: frozen);
+            await Assert.IsAssignableFrom<Task>(ReadoutJob.GetValue(controller)).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            controller.RequestReadout(1, 240, capture: frozen);
+            var range = Assert.IsType<FrameTimingRange>(controller.Readout);
+            Assert.Same(frozen.Summary, range.Summary);
+            Assert.Equal(1000.0 / 90, range.BudgetMilliseconds);
+            Assert.Equal(1, Entries(controller));
+
+            controller.SetEnabled(false);
+            Assert.Same(frozen, controller.FrozenCapture);
+        }
+        finally
+        {
+            controller.StopReadout();
+            recorder.Shutdown();
+        }
+    }
+
+    [Fact]
+    public async Task FailedExportPreservesTheFrozenCaptureAndASecondExportCanAddOperatorNotes()
+    {
+        var directory = Directory.CreateTempSubdirectory("dalamud-frame-timing-");
+        var recorder = new FrameTimingRecorder(capacity: 32);
+        var controller = new FrameTimingMonitorController(new DalamudConfiguration(), recorder, () => FrameTimingSource.DxgiPresent);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        try
+        {
+            Assert.True(recorder.SetEnabled(true));
+            var startNotes = new FrameTimingCaptureNotes("Fixture workload", "", false);
+            controller.StartCapture(TimeSpan.Zero, null, 60, startNotes);
+            await UpdateCaptureUntilAsync(controller, () => !controller.IsStartingCapture);
+            Assert.Null(controller.CaptureError);
+            Assert.True(RecordUpdate(recorder) > 0);
+            controller.StopCapture();
+            await UpdateCaptureUntilAsync(controller, () => controller.FrozenCapture is not null);
+            var frozen = Assert.IsType<FrameTimingFrozenCapture>(controller.FrozenCapture);
+            controller.SetEnabled(false);
+
+            var existingPath = Path.Combine(directory.FullName, "existing.frametime");
+            await File.WriteAllTextAsync(existingPath, "Keep this file", cancellationToken);
+            controller.ExportCapture(frozen, existingPath, startNotes);
+            await UpdateCaptureUntilAsync(controller, () => !controller.IsExportingCapture);
+            Assert.NotNull(controller.CaptureExportError);
+            Assert.Null(controller.ExportedCapturePath);
+            Assert.Same(frozen, controller.FrozenCapture);
+            Assert.Equal("Keep this file", await File.ReadAllTextAsync(existingPath, cancellationToken));
+
+            var path = Path.Combine(directory.FullName, "capture.frametime");
+            var revisedNotes = startNotes with { Machine = "Windows, D3D11" };
+            controller.ExportCapture(frozen, path, revisedNotes);
+            await UpdateCaptureUntilAsync(controller, () => !controller.IsExportingCapture);
+            Assert.Null(controller.CaptureExportError);
+            Assert.Equal(path, controller.ExportedCapturePath);
+            Assert.Same(frozen, controller.FrozenCapture);
+            Assert.Equal(revisedNotes, FrameTimingCaptureFile.Read(path).Capture.Options.Notes);
+            Assert.Equal(startNotes, frozen.Options.Notes);
+        }
+        finally
+        {
+            recorder.Shutdown();
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task FrozenReadoutRetainsOnlyPlotExtremaAndRebuildsOnResize(int bucketCount)
+    {
+        const int sampleCount = 36;
+        const long startTick = 1000;
+        const long cutoffTick = startTick + (20 * sampleCount);
+        var records = new FrameTimingRecord[3 * sampleCount];
+        for (var i = 0; i < sampleCount; i++)
+        {
+            var tick = startTick + (20 * i) + (i % 5);
+            var update = new FrameTimingRecord((2 * i) + 1, tick, tick, 1, FrameTimingSource.FrameworkUpdate,
+                                               FrameTimingSpan.FrameworkUpdate, FrameTimingRecordKind.Cadence);
+            records[3 * i] = update;
+            records[(3 * i) + 1] = update with { EndTick = tick + 1, Kind = FrameTimingRecordKind.Elapsed, Outcome = FrameTimingOutcome.Completed };
+            records[(3 * i) + 2] = new((2 * i) + 2, tick + 2, tick + (i == 5 ? 15 : 3 + (i % 3)), 1, FrameTimingSource.None,
+                                       FrameTimingSpan.MainReplay, FrameTimingRecordKind.Elapsed, FrameTimingOutcome.Completed,
+                                       SnapshotId: i + 1, SnapshotAgeTicks: 2 + (i % 7));
+        }
+
+        var summary = FrameTimingCaptureSummary.Create(1, startTick, cutoffTick, 1000, records.Length, 0, 0, true, records);
+        var options = new FrameTimingCaptureOptions(TimeSpan.Zero, null, new(60, FrameTimingSource.DxgiPresent, false, false, "test", null, null),
+                                                    new("", "", false));
+        var frozen = new FrameTimingFrozenCapture(options, FrameTimingCaptureStopReason.Manual, summary, startTick, [], true);
+        var exact = FrameTimingRange.Create(summary, startTick, cutoffTick, 60);
+        var recorder = new FrameTimingRecorder(capacity: 32);
+        var clock = new ManualClock();
+        var scheduler = new ThreadBoundTaskScheduler();
+        var controller = new FrameTimingMonitorController(new DalamudConfiguration(), recorder, () => FrameTimingSource.None, clock, scheduler);
+        var narrowBuckets = new FrameTimingPlotBuckets(bucketCount, bucketCount, bucketCount);
+        var wideBuckets = new FrameTimingPlotBuckets(sampleCount, sampleCount, sampleCount);
+        var timeout = TimeSpan.FromSeconds(10);
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        try
+        {
+            controller.RequestReadout(5, 60, plotBuckets: narrowBuckets, capture: frozen);
+            await Assert.IsAssignableFrom<Task>(ReadoutJob.GetValue(controller)).WaitAsync(timeout, cancellationToken);
+            controller.RequestReadout(5, 60, plotBuckets: narrowBuckets, capture: frozen);
+            var narrow = Assert.IsType<FrameTimingPlotReadout>(controller.PlotReadout);
+            Assert.Equal(narrowBuckets, narrow.Buckets);
+            Assert.Same(summary, narrow.Range.Summary);
+            AssertPlot(Cadence(narrow.Range), Cadence(exact));
+            AssertPlot(Replay(narrow.Range), Replay(exact));
+            AssertPlot(narrow.Range.MainUiAge, exact.MainUiAge);
+
+            var spikeIndex = Replay(exact).Milliseconds.IndexOf(13);
+            Assert.InRange(spikeIndex, 0, sampleCount - 1);
+            var spike = Replay(exact).Hitches[spikeIndex];
+            Assert.Contains(spike, Replay(narrow.Range).Hitches);
+            controller.RequestHitch(narrow.Range, spike);
+            scheduler.Run();
+            controller.RequestReadout(5, 60, plotBuckets: narrowBuckets, capture: frozen);
+            var detail = Assert.IsType<FrameTimingHitchDetail>(controller.HitchDetail);
+            Assert.Contains(detail.Records, record => record.OperationId == spike.OperationId && record.Span == spike.Span);
+            Assert.Same(narrow, controller.PlotReadout);
+            Assert.Null(ReadoutJob.GetValue(controller));
+
+            clock.AdvanceRefreshInterval();
+            controller.RequestReadout(5, 60, plotBuckets: wideBuckets, deferPublication: true, capture: frozen);
+            await Assert.IsAssignableFrom<Task>(ReadoutJob.GetValue(controller)).WaitAsync(timeout, cancellationToken);
+            controller.RequestReadout(5, 60, plotBuckets: wideBuckets, deferPublication: true, capture: frozen);
+            Assert.Same(narrow, controller.PlotReadout);
+            controller.RequestReadout(5, 60, plotBuckets: wideBuckets, capture: frozen);
+            var wide = Assert.IsType<FrameTimingPlotReadout>(controller.PlotReadout);
+            Assert.Equal(wideBuckets, wide.Buckets);
+            Assert.NotSame(narrow.Range, wide.Range);
+            Assert.Same(summary, wide.Range.Summary);
+            Assert.Equal(records.Length, wide.Range.Summary.Records.Count);
+            AssertFullPlot(Cadence(wide.Range), Cadence(exact));
+            AssertFullPlot(Replay(wide.Range), Replay(exact));
+            AssertFullPlot(wide.Range.MainUiAge, exact.MainUiAge);
+            Assert.Same(detail, controller.HitchDetail);
+        }
+        finally
+        {
+            controller.StopReadout();
+            recorder.Shutdown();
+        }
+
+        void AssertPlot(FrameTimingPlotSeries retained, FrameTimingPlotSeries full)
+        {
+            Assert.Equal(full.Statistics, retained.Statistics);
+            Assert.InRange(retained.Hitches.Length, 1, 2 * Math.Max(1, bucketCount));
+            Assert.Equal(retained.Hitches.Length, retained.Seconds.Length);
+            Assert.Equal(retained.Hitches.Length, retained.Milliseconds.Length);
+            Assert.All(retained.Hitches, hitch => Assert.Contains(hitch, full.Hitches));
+        }
+
+        static void AssertFullPlot(FrameTimingPlotSeries resized, FrameTimingPlotSeries full)
+        {
+            Assert.Equal(full.Statistics, resized.Statistics);
+            Assert.Equal<FrameTimingHitch>(full.Hitches, resized.Hitches);
+        }
+
+        static FrameTimingPlotSeries Cadence(FrameTimingRange range) =>
+            range.Cadence.Single(series => series.Source == FrameTimingSource.FrameworkUpdate).Samples;
+
+        static FrameTimingPlotSeries Replay(FrameTimingRange range) =>
+            range.Phases.Single(phase => phase.Span == FrameTimingSpan.MainReplay).Samples;
     }
 
     [Fact]
@@ -264,6 +455,7 @@ public class FrameTimingMonitorControllerTests
         var started = Stopwatch.GetTimestamp();
         do
         {
+            controller.UpdateCollectionControls();
             controller.RequestReadout(5, 60);
             if (condition())
                 return;
@@ -273,6 +465,22 @@ public class FrameTimingMonitorControllerTests
         while (Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(10));
 
         Assert.Fail(controller.ReadoutError ?? controller.CollectionError ?? "The requested frame timing readout did not arrive.");
+    }
+
+    private static async Task UpdateCaptureUntilAsync(FrameTimingMonitorController controller, Func<bool> condition)
+    {
+        var started = Stopwatch.GetTimestamp();
+        do
+        {
+            controller.UpdateCaptureControls();
+            if (condition())
+                return;
+
+            await Task.Delay(10, TestContext.Current.CancellationToken);
+        }
+        while (Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(10));
+
+        Assert.Fail(controller.CaptureError ?? controller.CaptureExportError ?? "The capture job did not finish.");
     }
 
     private sealed class ManualClock : TimeProvider

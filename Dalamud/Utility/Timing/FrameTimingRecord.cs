@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Dalamud.Utility.Timing;
 
 /// <summary>The source of a callback timing measurement.</summary>
@@ -129,6 +131,27 @@ internal enum FrameTimingSpan : byte
 
     /// <summary>The renderer call for the published main viewport snapshot.</summary>
     MainReplay,
+
+    /// <summary>Observed opening of the timing monitor or Debug menu.</summary>
+    CaptureControlsVisible,
+
+    /// <summary>Observed closure of both the timing monitor and Debug menu.</summary>
+    CaptureControlsHidden,
+
+    /// <summary>Observed timing monitor draw or live analysis work.</summary>
+    CaptureMonitorActivity,
+
+    /// <summary>Successful publication of a snapshot built with both timing controls hidden.</summary>
+    CaptureHiddenPublication,
+
+    /// <summary>Entry to the main renderer, separately observable even if the renderer does not return.</summary>
+    CaptureReplayEntry,
+
+    /// <summary>The monitor has at least one live analysis job, which can continue after its window closes.</summary>
+    CaptureLiveAnalysisActive,
+
+    /// <summary>All live analysis jobs have finished.</summary>
+    CaptureLiveAnalysisIdle,
 }
 
 /// <summary>The result observed at a measured boundary.</summary>
@@ -198,15 +221,23 @@ internal enum FrameTimingRecordKind : byte
 }
 
 /// <summary>Session and UI finalization metadata stored with a published snapshot.</summary>
-internal readonly record struct FrameTimingSnapshot(long SessionId, long Id, long RenderedTick);
+internal readonly record struct FrameTimingSnapshot(long SessionId, long Id, long RenderedTick, bool HasCaptureControls = false);
 
 /// <summary>A callback entry, completed span, or point-in-time event in a recorder session.</summary>
 /// <remarks>
 /// Ticks use a common monotonic clock. Cadence samples record CPU callback entry times independently of completion.
 /// Elapsed spans include nested work and can overlap across threads. The operation ID ties related records together
 /// within a session. Native status is the measured call's return status, when available.
+/// A callback completion can include its cadence tick when the capture began observing it only at
+/// elapsed start, so the cadence row is absent even with complete coverage.
 /// Replay age runs from UI finalization to replay entry for snapshots from the same session. An unknown native status,
-/// snapshot ID, or snapshot age is represented by null.
+/// snapshot ID, or snapshot age is represented by null. A hidden publication may include the tick when closed
+/// controls were observed before its build. A replay-entry point may positively identify a snapshot built with
+/// visible controls, without relying on the elapsed renderer span. Control transitions and build observations
+/// carry the sampled state generation so delayed writes cannot reorder visibility evidence. A hidden transition
+/// can also identify controls that were visible before it instead of only establishing their initial state.
+/// A frozen renderer entry has its own invocation ID, the enclosing callback ID when known, and the
+/// outcome observed before cutoff. It remains a point even when the renderer returned.
 /// </remarks>
 internal readonly record struct FrameTimingRecord(
     long OperationId,
@@ -220,4 +251,15 @@ internal readonly record struct FrameTimingRecord(
     FrameTimingTarget Target = FrameTimingTarget.Unknown,
     int? NativeStatus = null,
     long? SnapshotId = null,
-    long? SnapshotAgeTicks = null);
+    long? SnapshotAgeTicks = null,
+    long? ControlsClosedTick = null,
+    bool HasCaptureControls = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ControlsWereVisible = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long ControlsGeneration = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long SnapshotAgeSampleTick = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? CadenceBeforeCaptureTick = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long ReplayParentId = 0)
+{
+    /// <summary>Gets the snapshot age sample tick, using the start tick for older records and point events.</summary>
+    internal long EffectiveSnapshotAgeSampleTick => this.SnapshotAgeSampleTick == 0 ? this.StartTick : this.SnapshotAgeSampleTick;
+}

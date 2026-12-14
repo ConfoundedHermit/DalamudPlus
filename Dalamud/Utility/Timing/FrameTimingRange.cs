@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
+using System.Threading;
 
 namespace Dalamud.Utility.Timing;
 
@@ -27,9 +28,13 @@ internal sealed class FrameTimingRange
     /// <summary>The maximum number of measured records in the hitch breakdown.</summary>
     internal const int MaxHitchRecords = 128;
 
+    private const int CancellationCheckMask = 1023;
+
     private FrameTimingRange(
-        FrameTimingSummary summary, long startTick, long endTick, double targetRate, (int Cadence, int Phase, int Age)? plotBuckets)
+        FrameTimingSummary summary, long startTick, long endTick, double targetRate, (int Cadence, int Phase, int Age)? plotBuckets,
+        CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (!double.IsFinite(targetRate) || targetRate <= 0)
             throw new ArgumentOutOfRangeException(nameof(targetRate));
 
@@ -45,12 +50,16 @@ internal sealed class FrameTimingRange
         var overlayOutcomes = new Dictionary<(FrameTimingSource Source, FrameTimingOutcome Outcome), int>();
         var reuse = new Dictionary<long, int>();
         var knownReplayAges = 0;
+        var plottedReplayAges = 0;
+        var previousAgeTick = long.MinValue;
+        var ageSamplesOutOfOrder = false;
         var recordBlocks = summary.Records.Blocks;
 
         // Count samples first so each series can allocate buffers sized for its plot.
         foreach (var block in recordBlocks)
         {
-            foreach (ref readonly var record in block.AsSpan())
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (ref readonly var record in block.Span)
             {
                 if (!this.Includes(record.StartTick, record.EndTick))
                     continue;
@@ -72,9 +81,20 @@ internal sealed class FrameTimingRange
                         if (record.Span == FrameTimingSpan.MainReplay)
                         {
                             if (HasReplayAge(record))
+                            {
                                 knownReplayAges++;
+                                var ageTick = record.EffectiveSnapshotAgeSampleTick;
+                                if (this.Includes(ageTick, ageTick))
+                                {
+                                    plottedReplayAges++;
+                                    ageSamplesOutOfOrder |= ageTick < previousAgeTick;
+                                    previousAgeTick = ageTick;
+                                }
+                            }
                             else
+                            {
                                 this.UnknownReplayAges++;
+                            }
 
                             if (record.Outcome == FrameTimingOutcome.Completed)
                             {
@@ -101,7 +121,9 @@ internal sealed class FrameTimingRange
         }
 
         var phasePlots = new Dictionary<(FrameTimingSpan Span, FrameTimingSource Source), PlotBuilder>(phaseCounts.Count);
-        using var agePlot = new PlotBuilder(knownReplayAges, this.DurationSeconds, plotBuckets?.Age);
+        using var agePlot = new PlotBuilder(knownReplayAges, this.DurationSeconds, plotBuckets?.Age, plottedReplayAges, recordSampleTicks: true);
+        // Elapsed start ties can be ordered by callback ID rather than renderer entry. Sort only when needed.
+        List<(FrameTimingHitch Hitch, long Tick, double Milliseconds)>? unsortedAges = ageSamplesOutOfOrder ? new(plottedReplayAges) : null;
 
         try
         {
@@ -110,7 +132,8 @@ internal sealed class FrameTimingRange
 
             foreach (var block in recordBlocks)
             {
-                foreach (ref readonly var record in block.AsSpan())
+                cancellationToken.ThrowIfCancellationRequested();
+                foreach (ref readonly var record in block.Span)
                 {
                     if (record.Kind != FrameTimingRecordKind.Elapsed || !this.Includes(record.StartTick, record.EndTick))
                         continue;
@@ -119,13 +142,37 @@ internal sealed class FrameTimingRange
                     var seconds = this.SecondsFromStart(record.StartTick);
                     phasePlots[(record.Span, record.Source)].Add(hitch, seconds, this.ToMilliseconds(record.EndTick - record.StartTick));
                     if (record.Span == FrameTimingSpan.MainReplay && HasReplayAge(record))
-                        agePlot.Add(hitch, seconds, this.ToMilliseconds(record.SnapshotAgeTicks.GetValueOrDefault()));
+                    {
+                        var ageTick = record.EffectiveSnapshotAgeSampleTick;
+                        var milliseconds = this.ToMilliseconds(record.SnapshotAgeTicks.GetValueOrDefault());
+                        if (!this.Includes(ageTick, ageTick))
+                            agePlot.AddUnplotted(milliseconds);
+                        else if (unsortedAges is null)
+                            agePlot.Add(hitch, this.SecondsFromStart(ageTick), milliseconds, ageTick);
+                        else
+                            unsortedAges.Add((hitch, ageTick, milliseconds));
+                    }
                 }
             }
 
-            this.MainUiAge = agePlot.Build();
+            if (unsortedAges is not null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                unsortedAges.Sort(static (left, right) => left.Tick.CompareTo(right.Tick));
+                for (var i = 0; i < unsortedAges.Count; i++)
+                {
+                    if ((i & CancellationCheckMask) == 0)
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                    var (hitch, tick, milliseconds) = unsortedAges[i];
+                    agePlot.Add(hitch, this.SecondsFromStart(tick), milliseconds, tick);
+                }
+            }
+
+            this.MainUiAge = agePlot.Build(cancellationToken: cancellationToken);
             this.Phases = phasePlots.OrderBy(static item => item.Key)
-                                    .Select(static item => new FrameTimingPhaseView(item.Key.Source, item.Key.Span, item.Value.Build()))
+                                    .Select(item => new FrameTimingPhaseView(
+                                        item.Key.Source, item.Key.Span, item.Value.Build(cancellationToken: cancellationToken)))
                                     .ToImmutableArray();
         }
         finally
@@ -134,14 +181,17 @@ internal sealed class FrameTimingRange
                 plot.Dispose();
         }
 
-        this.Cadence = summary.Cadence.Select(series => this.AnalyzeCadence(series, completedOperations, targetRate, plotBuckets?.Cadence))
+        this.Cadence = summary.Cadence.Select(series =>
+                                  this.AnalyzeCadence(series, completedOperations, targetRate, plotBuckets?.Cadence, cancellationToken))
                               .ToImmutableArray();
         this.OverlayOutcomes = overlayOutcomes.OrderBy(static item => item.Key)
                                               .Select(static item => new FrameTimingOverlayOutcomeCount(item.Key.Source, item.Key.Outcome, item.Value))
                                               .ToImmutableArray();
+        cancellationToken.ThrowIfCancellationRequested();
         this.SnapshotReuse = reuse.OrderBy(static item => item.Key)
                                   .Select(static item => new FrameTimingSnapshotReuse(item.Key, item.Value))
                                   .ToImmutableArray();
+        cancellationToken.ThrowIfCancellationRequested();
     }
 
     /// <summary>Gets the immutable session read used to create this range.</summary>
@@ -169,6 +219,7 @@ internal sealed class FrameTimingRange
     internal ImmutableArray<FrameTimingPhaseView> Phases { get; }
 
     /// <summary>Gets main UI age at replay entry for measured renderer calls with same-session snapshot metadata.</summary>
+    /// <remarks>Statistics include all retained replays in the range. Only age samples taken in the range are plotted.</remarks>
     internal FrameTimingPlotSeries MainUiAge { get; }
 
     /// <summary>Gets the number of renderer calls with unknown UI age.</summary>
@@ -198,10 +249,24 @@ internal sealed class FrameTimingRange
     /// <param name="startTick">The requested inclusive range start.</param>
     /// <param name="endTick">The requested exclusive range end.</param>
     /// <param name="targetRate">The target cadence in entries per second.</param>
+    /// <param name="plotBuckets">Optional chart resolutions for retaining only the extrema of dense plots.</param>
     /// <returns>The range limited to retained history.</returns>
     internal static FrameTimingRange Create(
-        FrameTimingSummary summary, long startTick, long endTick, double targetRate) =>
-        new(summary, startTick, endTick, targetRate, null);
+        FrameTimingSummary summary, long startTick, long endTick, double targetRate, (int Cadence, int Phase, int Age)? plotBuckets = null) =>
+        new(summary, startTick, endTick, targetRate, plotBuckets, CancellationToken.None);
+
+    /// <summary>Builds the analysis of the available part of a requested range.</summary>
+    /// <param name="summary">The immutable session read.</param>
+    /// <param name="startTick">The requested inclusive range start.</param>
+    /// <param name="endTick">The requested exclusive range end.</param>
+    /// <param name="targetRate">The target cadence in entries per second.</param>
+    /// <param name="plotBuckets">Optional chart resolutions for retaining only the extrema of dense plots.</param>
+    /// <param name="cancellationToken">Cancels analysis between bounded operations.</param>
+    /// <returns>The range limited to retained history.</returns>
+    internal static FrameTimingRange Create(
+        FrameTimingSummary summary, long startTick, long endTick, double targetRate, (int Cadence, int Phase, int Age)? plotBuckets,
+        CancellationToken cancellationToken) =>
+        new(summary, startTick, endTick, targetRate, plotBuckets, cancellationToken);
 
     /// <summary>Builds the analysis of trailing history, ending at confirmed admission when possible after a stop.</summary>
     /// <param name="summary">The immutable session read.</param>
@@ -228,7 +293,7 @@ internal sealed class FrameTimingRange
         var startTick = requestedTicks >= retainedTicks
                             ? summary.RetainedFromTick
                             : endTick - (long)Math.Ceiling(requestedTicks);
-        return new(summary, startTick, endTick, targetRate, plotBuckets);
+        return new(summary, startTick, endTick, targetRate, plotBuckets, default);
     }
 
     /// <summary>Finds spans and events associated with the hitch's operations or overlapping its time window.</summary>
@@ -246,8 +311,7 @@ internal sealed class FrameTimingRange
                                      .ToHashSet()
                                : [hitch.OperationId];
 
-        var candidates = this.Summary.Records.Where(record => record.Kind != FrameTimingRecordKind.Cadence &&
-                                                               (operationIds.Contains(record.OperationId) || Overlaps(record, hitch)));
+        var candidates = this.GetHitchCandidates(hitch, operationIds);
         var selected = isCadence
                            ? SelectCadenceRecords(candidates, hitch, operationIds)
                            : SelectPhaseRecords(candidates, hitch);
@@ -356,7 +420,7 @@ internal sealed class FrameTimingRange
     private static long OverlapTicks(FrameTimingRecord record, FrameTimingHitch hitch) =>
         Math.Min(record.EndTick, hitch.EndTick) - Math.Max(record.StartTick, hitch.StartTick);
 
-    private static bool Overlaps(FrameTimingRecord record, FrameTimingHitch hitch)
+    private static bool Overlaps(in FrameTimingRecord record, FrameTimingHitch hitch)
     {
         if (record.StartTick == record.EndTick)
             return record.StartTick >= hitch.StartTick && record.StartTick <= hitch.EndTick;
@@ -364,9 +428,10 @@ internal sealed class FrameTimingRange
         return record.StartTick <= hitch.EndTick && record.EndTick > hitch.StartTick;
     }
 
-    private static bool HasCadenceCoverage(FrameTimingCadence cadence, long start, long end, long admissionConfirmedThrough)
+    private static bool HasCadenceCoverage(
+        FrameTimingCadence cadence, long start, long end, long admissionConfirmedThrough)
     {
-        if (start >= end || end > admissionConfirmedThrough)
+        if (start >= end || end > admissionConfirmedThrough || end > cadence.UncertainFromTick)
             return false;
 
         if (cadence.CoverageComplete)
@@ -375,16 +440,46 @@ internal sealed class FrameTimingRange
         return cadence.ReadValidated && !cadence.LossRanges.Any(loss => loss.StartTick < end && loss.EndTick >= start);
     }
 
+    private IEnumerable<FrameTimingRecord> GetHitchCandidates(FrameTimingHitch hitch, HashSet<long> operationIds)
+    {
+        // Priority selection can enumerate its input several times. Scan history once and
+        // retain only the coordinates of matching rows, even for a long, densely populated hitch.
+        var blocks = this.Summary.Records.Blocks;
+        var matches = new List<(int Block, int Offset)>();
+        for (var i = 0; i < blocks.Length; i++)
+        {
+            var block = blocks[i].Span;
+            for (var j = 0; j < block.Length; j++)
+            {
+                ref readonly var row = ref block[j];
+                if (row.Kind == FrameTimingRecordKind.Cadence)
+                    continue;
+
+                var related = hitch.OperationId == 0 ? operationIds.Contains(row.OperationId) : row.OperationId == hitch.OperationId;
+                if (related || Overlaps(row, hitch))
+                    matches.Add((i, j));
+            }
+        }
+
+        return matches.Select(index => blocks[index.Block].Span[index.Offset]);
+    }
+
     private bool Includes(long start, long end) => start >= this.StartTick && end < this.EndTick;
 
     private FrameTimingCadenceView AnalyzeCadence(
-        FrameTimingCadence series, HashSet<long>? completedOperations, double targetRate, int? plotBuckets)
+        FrameTimingCadence series, HashSet<long>? completedOperations, double targetRate, int? plotBuckets, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         FrameTimingRecord? lastEntry = null;
         FrameTimingRecord? unfinished = null;
         var entryCount = 0;
-        foreach (var entry in series.Entries)
+        var entries = series.Entries.AsSpan();
+        for (var i = 0; i < entries.Length; i++)
         {
+            if ((i & CancellationCheckMask) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
+
+            ref readonly var entry = ref entries[i];
             if (entry.StartTick < this.StartTick || entry.StartTick >= this.EndTick)
                 continue;
 
@@ -395,8 +490,13 @@ internal sealed class FrameTimingRange
         }
 
         var intervalCount = 0;
-        foreach (var interval in series.Intervals)
+        var intervals = series.Intervals.AsSpan();
+        for (var i = 0; i < intervals.Length; i++)
         {
+            if ((i & CancellationCheckMask) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
+
+            ref readonly var interval = ref intervals[i];
             if (this.Includes(interval.StartTick, interval.EndTick))
                 intervalCount++;
         }
@@ -404,8 +504,12 @@ internal sealed class FrameTimingRange
         using var plot = new PlotBuilder(intervalCount, this.DurationSeconds, plotBuckets);
         var budgetTicks = this.Summary.ClockFrequency / targetRate;
         var overBudget = 0;
-        foreach (var interval in series.Intervals)
+        for (var i = 0; i < intervals.Length; i++)
         {
+            if ((i & CancellationCheckMask) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
+
+            ref readonly var interval = ref intervals[i];
             if (!this.Includes(interval.StartTick, interval.EndTick))
                 continue;
 
@@ -416,7 +520,7 @@ internal sealed class FrameTimingRange
                 overBudget++;
         }
 
-        var samples = plot.Build(overBudget);
+        var samples = plot.Build(overBudget, cancellationToken);
         var confirmedThrough = this.Summary.AdmissionConfirmedThroughTick;
         var coverageComplete = HasCadenceCoverage(series, this.StartTick, this.EndTick, confirmedThrough);
         var trailingGap = lastEntry is { } last ? this.ToMilliseconds(this.EndTick - last.StartTick) : (double?)null;
@@ -436,6 +540,7 @@ internal sealed class FrameTimingRange
         private readonly int capacity;
         private readonly int bucketCount;
         private readonly double bucketsPerSecond;
+        private readonly bool recordSampleTicks;
         private double[]? denseValues;
         private PlotSample[]? reducedSamples;
         private int reducedCount;
@@ -444,27 +549,38 @@ internal sealed class FrameTimingRange
         private PlotSample minimum;
         private PlotSample maximum;
 
-        public PlotBuilder(int capacity, double durationSeconds, int? plotBuckets)
+        public PlotBuilder(
+            int capacity, double durationSeconds, int? plotBuckets, int? plotCapacity = null, bool recordSampleTicks = false)
         {
             this.capacity = capacity;
+            this.recordSampleTicks = recordSampleTicks;
+            var pointCapacity = plotCapacity ?? capacity;
             var requestedBuckets = Math.Max(1, plotBuckets.GetValueOrDefault());
-            this.bucketCount = plotBuckets.HasValue && capacity > 2L * requestedBuckets ? requestedBuckets : 0;
+            this.bucketCount = plotBuckets.HasValue && pointCapacity > 2L * requestedBuckets ? requestedBuckets : 0;
             this.bucketsPerSecond = this.bucketCount / Math.Max(0.001, durationSeconds);
             if (this.bucketCount == 0)
-                this.coordinates = new(capacity);
+            {
+                this.coordinates = new(pointCapacity, recordSampleTicks);
+                // Statistics can include observations not plotted in the selected time range.
+                if (pointCapacity != capacity)
+                    this.denseValues = ArrayPool<double>.Shared.Rent(capacity);
+            }
         }
 
-        public void Add(FrameTimingHitch hitch, double seconds, double milliseconds)
+        public void AddUnplotted(double milliseconds) => this.StoreValue(this.sampleCount++, milliseconds);
+
+        public void Add(FrameTimingHitch hitch, double seconds, double milliseconds, long sampleTick = 0)
         {
-            var sample = new PlotSample(hitch, seconds, milliseconds, this.sampleCount++);
+            var sample = new PlotSample(hitch, seconds, milliseconds, this.sampleCount++, sampleTick);
             if (this.coordinates is { } coordinates)
             {
                 coordinates.Add(sample);
+                if (this.denseValues is { } values)
+                    values[sample.Index] = milliseconds;
                 return;
             }
 
-            this.denseValues ??= ArrayPool<double>.Shared.Rent(this.capacity);
-            this.denseValues[sample.Index] = milliseconds;
+            this.StoreValue(sample.Index, milliseconds);
             // Samples arrive in time order, so only the current bucket needs to hold extrema.
             var bucket = Math.Min(this.bucketCount - 1, (int)(seconds * this.bucketsPerSecond));
             if (bucket != this.currentBucket)
@@ -481,8 +597,9 @@ internal sealed class FrameTimingRange
                 this.maximum = sample;
         }
 
-        public FrameTimingPlotSeries Build(int overBudget = 0)
+        public FrameTimingPlotSeries Build(int overBudget = 0, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var count = this.sampleCount;
             if (count == 0)
                 return new([], [], [], default);
@@ -491,22 +608,25 @@ internal sealed class FrameTimingRange
 
             // Dense plots retain bucket extrema. Compute nearest ranks from all original values.
             var coordinates = this.coordinates;
-            var sorted = this.denseValues ?? ArrayPool<double>.Shared.Rent(count);
+            var exactValues = this.denseValues;
+            var sorted = exactValues ?? ArrayPool<double>.Shared.Rent(count);
             this.denseValues = null;
             try
             {
                 if (coordinates is null)
                 {
-                    coordinates = new(this.reducedCount);
+                    coordinates = new(this.reducedCount, this.recordSampleTicks);
                     foreach (ref readonly var sample in this.reducedSamples.AsSpan(0, this.reducedCount))
                         coordinates.Add(sample);
                 }
-                else
+                else if (exactValues is null)
                 {
                     coordinates.CopyMillisecondsTo(sorted);
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 sorted.AsSpan(0, count).Sort();
+                cancellationToken.ThrowIfCancellationRequested();
                 var statistics = new FrameTimingStatistics(
                     count, sorted[NearestRank(50)], sorted[NearestRank(95)], sorted[NearestRank(99)], sorted[count - 1], overBudget);
                 return coordinates.Build(statistics);
@@ -534,6 +654,12 @@ internal sealed class FrameTimingRange
             }
         }
 
+        private void StoreValue(int index, double milliseconds)
+        {
+            this.denseValues ??= ArrayPool<double>.Shared.Rent(this.capacity);
+            this.denseValues[index] = milliseconds;
+        }
+
         private void AppendExtremum(in PlotSample sample)
         {
             this.reducedSamples ??= ArrayPool<PlotSample>.Shared.Rent(2 * this.bucketCount);
@@ -559,25 +685,30 @@ internal sealed class FrameTimingRange
             }
         }
 
-        private readonly record struct PlotSample(FrameTimingHitch Hitch, double Seconds, double Milliseconds, int Index);
+        private readonly record struct PlotSample(FrameTimingHitch Hitch, double Seconds, double Milliseconds, int Index, long Tick);
 
-        private sealed class PlotCoordinates(int count)
+        private sealed class PlotCoordinates(int count, bool recordSampleTicks)
         {
             private readonly ImmutableArray<double>.Builder seconds = ImmutableArray.CreateBuilder<double>(count);
             private readonly ImmutableArray<double>.Builder milliseconds = ImmutableArray.CreateBuilder<double>(count);
             private readonly ImmutableArray<FrameTimingHitch>.Builder hitches = ImmutableArray.CreateBuilder<FrameTimingHitch>(count);
+            private readonly ImmutableArray<long>.Builder? sampleTicks = recordSampleTicks ? ImmutableArray.CreateBuilder<long>(count) : null;
 
             public void Add(in PlotSample sample)
             {
                 this.seconds.Add(sample.Seconds);
                 this.milliseconds.Add(sample.Milliseconds);
                 this.hitches.Add(sample.Hitch);
+                this.sampleTicks?.Add(sample.Tick);
             }
 
             public void CopyMillisecondsTo(double[] values) => this.milliseconds.CopyTo(values, 0);
 
             public FrameTimingPlotSeries Build(FrameTimingStatistics statistics) =>
-                new(this.seconds.MoveToImmutable(), this.milliseconds.MoveToImmutable(), this.hitches.MoveToImmutable(), statistics);
+                new(this.seconds.MoveToImmutable(), this.milliseconds.MoveToImmutable(), this.hitches.MoveToImmutable(), statistics)
+                {
+                    SampleTicks = this.sampleTicks?.MoveToImmutable() ?? [],
+                };
         }
     }
 }
@@ -587,7 +718,11 @@ internal sealed record FrameTimingPlotSeries(
     ImmutableArray<double> Seconds,
     ImmutableArray<double> Milliseconds,
     ImmutableArray<FrameTimingHitch> Hitches,
-    FrameTimingStatistics Statistics);
+    FrameTimingStatistics Statistics)
+{
+    /// <summary>Gets the exact age sample ticks, or an empty array for plots anchored by their hitch boundaries.</summary>
+    internal ImmutableArray<long> SampleTicks { get; init; } = [];
+}
 
 /// <summary>Confirmed cadence intervals, trailing gap, and coverage for one callback source in the selected range.</summary>
 /// <remarks>

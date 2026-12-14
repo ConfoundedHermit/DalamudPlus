@@ -86,6 +86,78 @@ public class FrameTimingRangeTests
     }
 
     [Theory]
+    [InlineData(null)]
+    [InlineData(2)]
+    public void AgePlotUsesEntryTicksAndClipsCoordinatesWithoutChangingStatistics(int? ageBuckets)
+    {
+        // The first draw is in range, but its age was sampled before it. The next sample
+        // starts exactly at the inclusive boundary, and the last uses the legacy draw tick.
+        var records = new[]
+        {
+            Replay(12, 18, 5, 70),
+            Replay(30, 35, 10, 20),
+            Replay(45, 50, 40, 40),
+            Replay(60, 65, 55, 30),
+            Replay(70, 75, 67, 35),
+            Replay(90, 95, 0, 90),
+        };
+        var summary = FrameTimingCaptureSummary.Create(1, At(0), At(110), Stopwatch.Frequency, 16, 0, 0, true, records);
+        var range = FrameTimingRange.Create(summary, At(10), At(100), 60, plotBuckets: ageBuckets is { } buckets ? (2, 2, buckets) : null);
+        var age = range.MainUiAge;
+        Assert.Equal(new FrameTimingStatistics(6, 35, 90, 90, 90, 0), age.Statistics);
+        Assert.Equal(6, range.CompletedReplays);
+        Assert.Equal(0, range.UnknownReplayAges);
+        Assert.Equal(6, Assert.Single(range.Phases).Samples.Statistics.Count);
+        Assert.Equal(0.0, age.Seconds[0]);
+        Assert.Equal(0.080, age.Seconds[^1]);
+        Assert.DoesNotContain(At(5), age.SampleTicks);
+        Assert.Equal(At(10), age.SampleTicks[0]);
+        Assert.Equal(At(90), age.SampleTicks[^1]);
+        var first = age.Hitches[0];
+        Assert.Equal((At(30), At(35)), (first.StartTick, first.EndTick));
+        Assert.Contains(records[1], range.GetHitch(first));
+
+        var onlyClipped = FrameTimingRange.Create(summary, At(11), At(19), 60, plotBuckets: (1, 1, 1));
+        Assert.Empty(onlyClipped.MainUiAge.Seconds);
+        Assert.Empty(onlyClipped.MainUiAge.SampleTicks);
+        Assert.Empty(onlyClipped.MainUiAge.Hitches);
+        Assert.Equal(new FrameTimingStatistics(1, 70, 70, 70, 70, 0), onlyClipped.MainUiAge.Statistics);
+        Assert.Equal(1, onlyClipped.CompletedReplays);
+
+        static FrameTimingRecord Replay(int start, int end, int sample, int age) =>
+            Elapsed(start, start, end, 1, FrameTimingSource.DxgiPresent, FrameTimingSpan.MainReplay) with
+            {
+                SnapshotId = start,
+                SnapshotAgeTicks = Ticks(age),
+                SnapshotAgeSampleTick = sample == 0 ? 0 : At(sample),
+            };
+    }
+
+    [Fact]
+    public void AgeSampleOrderCanDifferFromOperationOrderWhenElapsedStartsTie()
+    {
+        var replay = Elapsed(1, 50, 50, 1, FrameTimingSource.DxgiPresent, FrameTimingSpan.MainReplay) with
+        {
+            SnapshotId = 1,
+            SnapshotAgeTicks = Ticks(50),
+        };
+        FrameTimingRecord[] records =
+        [
+            replay with { OperationId = 2, StartTick = At(30), EndTick = At(30), SnapshotAgeSampleTick = At(15) },
+            replay with { OperationId = 4, SnapshotAgeSampleTick = At(35), SnapshotAgeTicks = Ticks(20) },
+            replay,
+            replay with { OperationId = 3, StartTick = At(60), EndTick = At(60) },
+            replay with { OperationId = 5, StartTick = At(80), EndTick = At(80), SnapshotAgeTicks = Ticks(60) },
+        ];
+        var summary = FrameTimingCaptureSummary.Create(1, At(0), At(100), Stopwatch.Frequency, 16, 0, 0, true, records);
+        var full = FrameTimingRange.Create(summary, At(0), At(100), 60).MainUiAge;
+        var bounded = FrameTimingRange.Create(summary, At(0), At(100), 60, plotBuckets: (2, 2, 2)).MainUiAge;
+        Assert.Equal<long>([At(15), At(35), At(50), At(60), At(80)], full.SampleTicks);
+        Assert.Equal<long>([At(15), At(35), At(50), At(80)], bounded.SampleTicks);
+        Assert.Equal(full.Statistics, bounded.Statistics);
+    }
+
+    [Theory]
     [InlineData(75, 3, 1, true)]
     [InlineData(110, 4, 2, false)]
     public void LocalizedCadenceLossBreaksOnlyAffectedIntervals(

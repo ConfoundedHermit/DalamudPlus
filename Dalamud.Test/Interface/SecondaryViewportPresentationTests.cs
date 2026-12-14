@@ -40,6 +40,190 @@ public class SecondaryViewportPresentationTests
     private static string stage = string.Empty;
 
     [Fact]
+    public void RendererEntryRetainsStaleSnapshotWithAnInactiveProbeBeforeReplayReturns()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var recorder = FrameTimingRecorder.Instance;
+            var controls = FrameTimingCaptureControls.Instance;
+            var previousControls = controls.State;
+            using var rendererEntered = new ManualResetEventSlim();
+            using var releaseRenderer = new ManualResetEventSlim();
+            var rendererEntryTick = 0L;
+            var rendererTimedOut = false;
+            DrawCallback gate = (_, _) =>
+            {
+                rendererEntryTick = recorder.CaptureNow;
+                rendererEntered.Set();
+                rendererTimedOut = !releaseRenderer.Wait(Limit);
+            };
+
+            Assert.True(recorder.SetEnabled(true));
+            try
+            {
+                controls.Initialize(debugMenuOpen: false);
+                controls.SetMonitorOpen(true);
+                fixture.Backend.BuildUi += () => AddCallback(
+                    NativeAddress(ImGui.GetBackgroundDrawList(ImGui.GetMainViewport())), Marshal.GetFunctionPointerForDelegate(gate), nint.Zero);
+
+                // Publish real draw data before arming, while it still contains the capture controls.
+                var step = recorder.Begin(FrameTimingSource.KernelPresent, FrameTimingSpan.KernelPresent, out _);
+                using (var scope = new FrameTimingSpanScope(step))
+                {
+                    Assert.Equal(FrameTimingOutcome.Completed, fixture.Backend.Step(step));
+                    scope.End();
+                }
+
+                controls.SetMonitorOpen(false);
+                var options = new FrameTimingCaptureOptions(
+                    TimeSpan.Zero, null, new(60, FrameTimingSource.DxgiPresent, false, false, "test", null, null), new("", "", false));
+                Assert.True(recorder.TryStartCapture(options, out var error), error);
+
+                ExceptionDispatchInfo? workerFailure = null;
+                var worker = new Thread(() =>
+                {
+                    try
+                    {
+                        Assert.Equal(FrameTimingOutcome.Completed, fixture.Backend.Render(default));
+                    }
+                    catch (Exception exception)
+                    {
+                        workerFailure = ExceptionDispatchInfo.Capture(exception);
+                    }
+                }) { IsBackground = true };
+                worker.Start();
+                try
+                {
+                    Assert.True(rendererEntered.Wait(Limit), "The main draw callback never entered the renderer.");
+                    Assert.True(SpinWait.SpinUntil(() => recorder.CaptureNow > rendererEntryTick, Limit));
+                    Assert.True(recorder.StopCapture());
+                    Assert.True(SpinWait.SpinUntil(() => recorder.CaptureStatus is null, Limit));
+                    Assert.True(worker.IsAlive);
+
+                    var frozen = Assert.IsType<FrameTimingFrozenCapture>(recorder.FrozenCapture);
+                    var replay = Assert.Single(frozen.Summary.Records, record => record.Span == FrameTimingSpan.CaptureReplayEntry);
+                    Assert.True(replay.HasCaptureControls);
+                    Assert.True(replay.SnapshotId is > 0);
+                    Assert.True(replay.SnapshotAgeTicks is { } age && replay.StartTick - age < frozen.Summary.RetainedFromTick);
+                    Assert.DoesNotContain(frozen.Summary.Records, record => record.Span == FrameTimingSpan.MainReplay);
+                    var open = Assert.Single(frozen.Recovery.Operations, operation => operation.Span == FrameTimingSpan.CaptureReplayEntry);
+                    Assert.Equal(replay.OperationId, open.OperationId);
+                    Assert.Equal(replay.SnapshotId, open.SnapshotId);
+                    Assert.False(open.CompletionUnknown);
+                    Assert.Equal(FrameTimingCaptureQualificationStatus.Affected, frozen.Qualification.Status);
+                    Assert.Equal(1, frozen.Qualification.ReplayEntries);
+                }
+                finally
+                {
+                    releaseRenderer.Set();
+                    Assert.True(worker.Join(Limit));
+                }
+
+                workerFailure?.Throw();
+                Assert.False(rendererTimedOut);
+            }
+            finally
+            {
+                recorder.SetEnabled(false);
+                SetField(controls, "state", previousControls);
+                GC.KeepAlive(gate);
+                Assert.True(SpinWait.SpinUntil(() => recorder.CaptureStatus is null, Limit));
+            }
+        });
+    }
+
+    [Fact]
+    public void ReplayEntryFillsCaptureOnlyAfterEnteringTheRenderer()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            Assert.Equal(FrameTimingOutcome.Completed, fixture.Backend.Step(default));
+
+            var recorder = new FrameTimingRecorder(captureCapacity: 1, captureClock: new ReplayEntryClock());
+            Assert.True(recorder.SetEnabled(true));
+            try
+            {
+                var render = recorder.Begin(FrameTimingSpan.MainRender, out _);
+                using var scope = new FrameTimingSpanScope(render);
+                var snapshot = render.CreateSnapshot(recorder.CaptureNow) with { HasCaptureControls = true };
+                var options = new FrameTimingCaptureOptions(
+                    TimeSpan.Zero, null, new(60, FrameTimingSource.DxgiPresent, false, false, "test", null, null), new("", "", false));
+                Assert.True(recorder.TryStartCapture(options, out var error), error);
+
+                var beforeCall = recorder.CaptureNow;
+                var renderer = Assert.IsType<Dx11Renderer>(fixture.Backend.Renderer);
+                renderer.RenderDrawData(ImGui.GetDrawData(), render, snapshot, recorder);
+                scope.End();
+
+                Assert.True(SpinWait.SpinUntil(() => recorder.CaptureStatus is null, Limit));
+                Assert.Null(recorder.CaptureError);
+                var frozen = Assert.IsType<FrameTimingFrozenCapture>(recorder.FrozenCapture);
+                Assert.Equal(FrameTimingCaptureStopReason.Capacity, frozen.StopReason);
+                var entry = Assert.Single(frozen.Summary.Records);
+                Assert.Equal(FrameTimingSpan.CaptureReplayEntry, entry.Span);
+                Assert.Equal(1, frozen.Qualification.ReplayEntries);
+                Assert.Equal(FrameTimingCaptureQualificationStatus.Affected, frozen.Qualification.Status);
+                Assert.True(beforeCall < entry.StartTick);
+                Assert.True(entry.StartTick < frozen.Summary.CutoffTick);
+
+                var summary = Assert.IsType<FrameTimingSummary>(recorder.ReadSummary());
+                var elapsed = Assert.Single(summary.Records, record => record.Span == FrameTimingSpan.MainReplay);
+                Assert.True(frozen.Summary.CutoffTick <= elapsed.StartTick);
+                Assert.Equal(snapshot.Id, entry.SnapshotId);
+                Assert.Equal(snapshot.Id, elapsed.SnapshotId);
+                Assert.Equal(snapshot.RenderedTick, entry.StartTick - entry.SnapshotAgeTicks);
+                Assert.Equal(entry.StartTick, elapsed.SnapshotAgeSampleTick);
+                Assert.Equal(entry.SnapshotAgeTicks, elapsed.SnapshotAgeTicks);
+                Assert.Equal(snapshot.RenderedTick, elapsed.EffectiveSnapshotAgeSampleTick - elapsed.SnapshotAgeTicks);
+            }
+            finally
+            {
+                recorder.Shutdown();
+            }
+        });
+    }
+
+    [Fact]
+    public void LiveOnlyUiAgeSamplesRendererEntrySeparatelyFromDrawElapsed()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            Assert.Equal(FrameTimingOutcome.Completed, fixture.Backend.Step(default));
+
+            var recorder = new FrameTimingRecorder(captureClock: new ReplayEntryClock());
+            Assert.True(recorder.SetEnabled(true));
+            try
+            {
+                var render = recorder.Begin(FrameTimingSpan.MainRender, out _);
+                using var scope = new FrameTimingSpanScope(render);
+                var snapshot = render.CreateSnapshot(recorder.CaptureNow);
+                var renderer = Assert.IsType<Dx11Renderer>(fixture.Backend.Renderer);
+                var beforeCall = recorder.CaptureNow;
+                renderer.RenderDrawData(ImGui.GetDrawData(), render, snapshot, recorder);
+                scope.End();
+
+                var summary = Assert.IsType<FrameTimingSummary>(recorder.ReadSummary());
+                var replay = Assert.Single(summary.Records, row => row.Span == FrameTimingSpan.MainReplay);
+                var age = beforeCall + 1 - snapshot.RenderedTick;
+                Assert.Equal(beforeCall + 1, replay.SnapshotAgeSampleTick);
+                Assert.Equal(age, replay.SnapshotAgeTicks);
+                Assert.True(replay.SnapshotAgeSampleTick < replay.StartTick);
+                var range = FrameTimingRange.Create(summary, summary.RetainedFromTick, summary.CutoffTick, 60);
+                Assert.Equal(1, range.CompletedReplays);
+                Assert.Equal(1, range.MainUiAge.Statistics.Count);
+                Assert.Equal(1000.0 * age / summary.ClockFrequency, range.MainUiAge.Statistics.Max);
+            }
+            finally
+            {
+                recorder.Shutdown();
+            }
+        });
+    }
+
+    [Fact]
     public void SecondaryPresentProcessesSynchronousWindowMessageBeforeWorkerReplay()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
@@ -150,7 +334,7 @@ public class SecondaryViewportPresentationTests
                     Assert.Equal(FrameTimingOutcome.Completed, replay.Outcome);
                     Assert.Equal(worker.ManagedThreadId, replay.ThreadId);
                     Assert.Equal(publication.SnapshotId, replay.SnapshotId);
-                    Assert.Equal(replay.StartTick - finalized.EndTick, replay.SnapshotAgeTicks);
+                    Assert.Equal(replay.EffectiveSnapshotAgeSampleTick - finalized.EndTick, replay.SnapshotAgeTicks);
                 });
 
                 // Replay the same snapshot to check that metadata is scoped to its publication session.
@@ -164,6 +348,123 @@ public class SecondaryViewportPresentationTests
                 Assert.Equal(FrameTimingOutcome.Completed, stale.Outcome);
                 Assert.Null(stale.SnapshotId);
                 Assert.Null(stale.SnapshotAgeTicks);
+            }
+        });
+    }
+
+    [Fact]
+    public void CaptureArmedDuringUiBuildFlagsReplayOfTheSnapshotThatClosedItsControls()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var recorder = new FrameTimingRecorder(captureCapacity: 64);
+            Assert.True(recorder.SetEnabled(true));
+            var controls = FrameTimingCaptureControls.Instance;
+            var previousControls = controls.State;
+            try
+            {
+                controls.Initialize(debugMenuOpen: false);
+                controls.SetMonitorOpen(true);
+                fixture.Backend.BuildUi += () =>
+                {
+                    ImGui.SetNextWindowViewport(ImGui.GetMainViewport().ID);
+                    ImGui.Begin("Frame timing controls fixture", ImGuiWindowFlags.NoSavedSettings);
+                    ImGui.TextUnformatted("Capture controls");
+                    ImGui.End();
+
+                    var options = new FrameTimingCaptureOptions(
+                        TimeSpan.Zero, null, new(60, FrameTimingSource.DxgiPresent, false, false, "test", null, null), new("", "", false));
+                    Assert.True(recorder.TryStartCapture(options, out var error), error);
+                    controls.SetMonitorOpen(false);
+                    recorder.RecordCapturePoint(FrameTimingSpan.CaptureControlsHidden);
+                };
+
+                var step = recorder.Begin(FrameTimingSource.KernelPresent, FrameTimingSpan.KernelPresent, out _);
+                using (var scope = new FrameTimingSpanScope(step))
+                {
+                    Assert.Equal(0, step.CaptureObservationId);
+                    Assert.Equal(FrameTimingOutcome.Completed, fixture.Backend.Step(step));
+                    scope.End();
+                }
+
+                var snapshot = (FrameTimingSnapshot)typeof(Dx11Win32Backend).GetField("snapshotTiming", PrivateInstance)!.GetValue(fixture.Backend)!;
+                using (var entry = recorder.BeginCapturePoint())
+                    Assert.True(entry.Record(FrameTimingSpan.CaptureReplayEntry, snapshot));
+
+                Assert.True(recorder.StopCapture());
+                Assert.True(SpinWait.SpinUntil(() => recorder.FrozenCapture is not null, Limit));
+                var frozen = Assert.IsType<FrameTimingFrozenCapture>(recorder.FrozenCapture);
+                var closed = Assert.Single(frozen.Summary.Records, record => record.Span == FrameTimingSpan.CaptureControlsHidden);
+                Assert.True(snapshot.RenderedTick > closed.StartTick);
+                Assert.Equal(FrameTimingCaptureQualificationStatus.Affected, frozen.Qualification.Status);
+            }
+            finally
+            {
+                recorder.Shutdown();
+                SetField(controls, "state", previousControls);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WorkerOpenedDevMenuPreventsHiddenPublicationWhenMonitorCloses(bool menuOpensFirst)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var ui = (DalamudInterface)RuntimeHelpers.GetUninitializedObject(typeof(DalamudInterface));
+            var controls = FrameTimingCaptureControls.Instance;
+            var previousControls = controls.State;
+            var recorder = new FrameTimingRecorder(captureCapacity: 64);
+            try
+            {
+                controls.Initialize(debugMenuOpen: false);
+                controls.SetMonitorOpen(true);
+                Assert.False(ui.IsDevMenuOpen);
+
+                // Exercise each order, including opening the menu while aggregate visibility is already true.
+                if (menuOpensFirst)
+                    OpenMenuOnWorker();
+
+                controls.SetMonitorOpen(false);
+                if (!menuOpensFirst)
+                    OpenMenuOnWorker();
+
+                Assert.True(ui.IsDevMenuOpen);
+                Assert.False(FrameTimingCaptureControls.IsHidden(controls.State));
+
+                Assert.True(recorder.SetEnabled(true));
+                var options = new FrameTimingCaptureOptions(
+                    TimeSpan.Zero, null, new(60, FrameTimingSource.DxgiPresent, false, false, "test", null, null), new("", "", false));
+                Assert.True(recorder.TryStartCapture(options, out var error), error);
+                var step = recorder.Begin(FrameTimingSource.KernelPresent, FrameTimingSpan.KernelPresent, out _);
+                using (var scope = new FrameTimingSpanScope(step))
+                {
+                    Assert.Equal(FrameTimingOutcome.Completed, fixture.Backend.Step(step));
+                    scope.End();
+                }
+
+                Assert.True(recorder.StopCapture());
+                Assert.True(SpinWait.SpinUntil(() => recorder.FrozenCapture is not null, Limit));
+                var frozen = Assert.IsType<FrameTimingFrozenCapture>(recorder.FrozenCapture);
+                Assert.Contains(frozen.Summary.Records, record => record.Kind == FrameTimingRecordKind.Publication);
+                Assert.DoesNotContain(frozen.Summary.Records, record => record.Span == FrameTimingSpan.CaptureHiddenPublication);
+                Assert.Equal(FrameTimingCaptureQualificationStatus.Affected, frozen.Qualification.Status);
+            }
+            finally
+            {
+                recorder.Shutdown();
+                SetField(controls, "state", previousControls);
+            }
+
+            void OpenMenuOnWorker()
+            {
+                var worker = new Thread(ui.OpenDevMenu) { IsBackground = true };
+                worker.Start();
+                Assert.True(worker.Join(Limit));
             }
         });
     }
@@ -438,6 +739,15 @@ public class SecondaryViewportPresentationTests
         il.Emit(OpCodes.Ldind_I);
         il.Emit(OpCodes.Ret);
         return adapter.CreateDelegate<Func<object, nint>>()(target);
+    }
+
+    private sealed class ReplayEntryClock : TimeProvider
+    {
+        private long tick = 1000;
+
+        public override long TimestampFrequency => 1000;
+
+        public override long GetTimestamp() => Interlocked.Increment(ref this.tick);
     }
 
     /// <summary>

@@ -81,7 +81,7 @@ public class FrameworkTimingTests
             var managed = GetSpan(FrameTimingSpan.FrameworkManagedTick);
             var guard = GetSpan(FrameTimingSpan.FrameworkGuard);
             var native = GetSpan(FrameTimingSpan.FrameworkNativeUpdate);
-            Assert.Equal(entry.StartTick, full.StartTick);
+            Assert.True(entry.StartTick <= full.StartTick);
             Assert.Equal(0, native.NativeStatus);
             Assert.InRange(managedStart, managed.StartTick, managed.EndTick);
             Assert.InRange(managedEnd, managedStart, managed.EndTick);

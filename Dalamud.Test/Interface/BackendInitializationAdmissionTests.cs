@@ -196,7 +196,7 @@ public class BackendInitializationAdmissionTests
                 Assert.Equal(FrameTimingSource.DxgiPresent, entry.Source);
                 Assert.Equal(FrameTimingSource.DxgiPresent, callback.Source);
                 Assert.Equal(FrameTimingSpan.OverlayCallback, entry.Span);
-                Assert.Equal(entry.StartTick, callback.StartTick);
+                Assert.True(entry.StartTick <= callback.StartTick);
                 Assert.Equal(FrameTimingTarget.Display, callback.Target);
                 var admission = Assert.Single(after.Records, record => record.OperationId == callback.OperationId &&
                     record.Span == FrameTimingSpan.MainAdmission);

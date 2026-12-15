@@ -10,10 +10,10 @@ The project repository is [ConfoundedHermit/DalamudPlus](https://github.com/Conf
 
 ## Features, Improvements, and Fixes
 
-Dalamud Plus includes many stability and security improvements on the backend
-to improve the user and dev experience, and some key added features are...
+Dalamud Plus adds rendering and diagnostic features alongside stability and security fixes.
 
-> - **Smooth Motion compatibility.** Play FFXIV with NVIDIA Smooth Motion and your Dalamud plugin overlays enabled together. Dalamud Plus builds the overlay once per actual game frame and reuses it when the driver presents more than once. It also coordinates rendering across threads to help prevent freezes and crashes.
+> - **Smooth Motion compatibility.** Play FFXIV with NVIDIA Smooth Motion and your Dalamud plugin overlays enabled together. Dalamud Plus builds the UI once per game frame and reuses it to keep overlays from flickering or disappearing on generated frames. It also coordinates rendering across threads to help prevent freezes and crashes.
+> - **[Frame Timing Monitor](docs/FORK_CHANGES.md#frame-timing-monitor).** Run `/xlframetimes` and select **Enable monitoring** to investigate stutters and UI freezes. Click a spike in **Callback cadence** to inspect nearby work, or save and compare captures before and after a settings change.
 
 You can check the [full list of fork changes](docs/FORK_CHANGES.md) for details on what this fork adds.
 
@@ -83,6 +83,8 @@ The [upstream Developer FAQ](https://goatcorp.github.io/faq/development) and [AP
 ## Reporting issues
 
 Report problems using the [Dalamud Plus bug report form](https://github.com/ConfoundedHermit/DalamudPlus/issues/new?template=bug_report.yml), suggest improvements with the [feature request form](https://github.com/ConfoundedHermit/DalamudPlus/issues/new?template=feature_request.yml), or discuss changes in [Dalamud Plus issues](https://github.com/ConfoundedHermit/DalamudPlus/issues). For bug reports, include the fork release tag or commit, launcher, host OS, graphics setup, and reproduction steps. Fork support is maintained in this repository.
+
+If a maintainer requests a timing capture, select **Captures > Sanitize captures** before recording. Before sharing the saved `.frametime` file, open it in **Inspect**, check for the **Sanitized v1** label, and review the plugin names and build identifiers that remain visible.
 
 <br>
 

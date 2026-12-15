@@ -1,23 +1,36 @@
 # Dalamud Plus fork changes
 
-Changes to Dalamud Plus relative to the imported upstream Dalamud 15.0.4.1 baseline at `d0e93484f`.
+Changes to Dalamud Plus relative to the imported upstream Dalamud 15.0.4.3 baseline at `ccac3bfac`.
 
-Last reviewed against `main` at **`1c04769ccbf48c66950f96d9907975c110d10ffd`** (`1c04769cc`) on 2026-11-29.
+Last reviewed against `main` at **`db256cf5c368f0181f38417c9329c68a67cafafe`** (`db256cf5c`) on 2026-12-15.
 
 ## Rendering and presentation
 
 [Dx11Win32Backend](../Dalamud/Interface/ImGuiBackend/Dx11Win32Backend.cs) and [InterfaceManager](../Dalamud/Interface/Internal/InterfaceManager.cs) separate UI construction from presentation in every presentation mode:
 
-- Game-thread `Step()` processes input, builds plugin/Dalamud UI, completes ImGui platform-window updates, captures the main viewport, and renders/presents secondary viewports.
-- Presentation callbacks call `Render()` to replay the main viewport snapshot, including repeated calls and calls from worker threads.
+- Game-thread `Step` processes input, builds plugin/Dalamud UI, completes ImGui platform-window updates, captures the main viewport, and renders/presents secondary viewports.
+- Presentation callbacks call `Render` to replay the main viewport snapshot, including repeated calls and calls from worker threads.
 - The game kernel `SwapChain::Present` hook is required for scene setup in default DXGI, legacy ReShade, addon Present, and addon overlay modes. Missing the signature faults setup and cleans up partial hooks.
 - Successful, skipped, and failed Steps converge on one original kernel Present call.
 
-New [DrawDataSnapshot](../Dalamud/Interface/ImGuiBackend/DrawDataSnapshot.cs) copies main-viewport draw commands, vertices, indices, and supporting headers into owned unmanaged buffers. Texture IDs and callback payloads are borrowed. Buffer/header growth preserves allocation ownership on failure. Replay is disabled before capture and published only after copying, secondary submission, and `PostCopy` succeed.
+New [DrawDataSnapshot](../Dalamud/Interface/ImGuiBackend/DrawDataSnapshot.cs) copies main-viewport draw commands, vertices, indices, and supporting headers into owned unmanaged buffers. Copied draw-list headers expose only the three copied vectors. Texture IDs and callback payloads are borrowed. Buffer/header growth preserves allocation ownership on failure. Replay is disabled before capture and published only after copying, callback processing, secondary submission, and `PostCopy` succeed.
 
-Secondary viewports draw and present once per Step on their game/window-owning thread. Worker replay only submits the main snapshot, avoiding secondary Present calls that can block on window messages while the game thread waits in native Present.
+When the backend recognizes NvPresent, [Dx11Renderer](../Dalamud/Interface/ImGuiBackend/Renderers/Dx11Renderer.Callbacks.cs) captures custom draw callbacks from the main snapshot once per game frame during Step. Repeated presentations blend the captured pixels over each new scene. This keeps overlays visible when a plugin consumes its drawing data on the first call.
 
-`RunBeforeImGuiRender` and `RunAfterImGuiRender` now bracket main snapshot replay on the presentation thread, after secondary presentation. `CumulativePresentCalls` counts admitted attempts after readiness checks and before queued work. Recorded draw callbacks can execute repeatedly and on presentation workers; copied draw-list headers expose copied vectors rather than a complete live ImGui object.
+Blur commands split the draw stream so each blur samples the current scene in order. The renderer captures up to four full-resolution layers containing custom callbacks. It uses direct replay if NvPresent is absent, the frame needs more than four layers, or the renderer cannot prepare the layers or allocate geometry buffers. Direct replay can invoke callbacks repeatedly on presentation workers.
+
+Eligible secondary viewports draw and present once per Step on their game/window-owning thread. Worker replay only submits the main snapshot, avoiding secondary Present calls that can block on window messages while the game thread waits in native Present.
+
+`RunBeforeImGuiRender` and `RunAfterImGuiRender` now bracket main snapshot replay on the presentation thread, after secondary presentation. `CumulativePresentCalls` counts admitted attempts after readiness checks and before queued work.
+
+## Frame Timing Monitor
+
+Open the [Frame Timing Monitor](../Dalamud/Interface/Internal/Windows/FrameTimingMonitorWindow.cs) with `/xlframetimes` or **Dalamud > Frame Timing Monitor** in the Debug menu. Collection defaults to off. **Enable monitoring** controls the current session, and **Enable on startup** applies on the next launch. Closing the window stops live analysis while recording continues.
+
+- [Live history](../Dalamud/Utility/Timing/FrameTimingRecorder.cs) tracks intervals between framework updates, kernel Present calls, and DXGI or ReShade callbacks. Select a spike to inspect nearby work, time spent in each phase, and the age of the main UI snapshot at replay. Callback intervals cannot tell you how many frames reached the display.
+- Manual and timed captures keep a separate, bounded history. Timed captures can automatically export a local `.frametime` file even if a callback stops returning. **Inspect** shows work still open at the cutoff separately from completed timings. **Compare** accepts a saved baseline and a saved or frozen run, even with monitoring off.
+- Select **Contributor probes > Plugin Draw and Update** before recording to see time spent in individual plugin handlers. Other probes trace lock waits, queued work, renderer callbacks, and snapshot reuse by thread. **GPU timing** samples selected D3D11 commands and enables the CPU probes needed to interpret them. Both options add overhead.
+- **Sanitize captures** applies to exports of the next capture, including automatic saves and retries. **Export sanitized copy** also works on a frozen run or a supported saved file. [Sanitized exports](../Dalamud/Utility/Timing/FrameTimingCaptureFile.Sanitization.cs) omit user notes and remap identifiers within each file. Review recorded plugin names, build identifiers, and timings in **Inspect** before sharing.
 
 ## Synchronization and resize
 
@@ -63,6 +76,8 @@ Input initialization retains its viewport handler before failure can occur. Clea
 
 Renderer state backup moves before render-target mutation, restoring caller state on empty and exceptional paths. [D3D11DeviceContextStateBackup](../Dalamud/Interface/ImGuiBackend/Helpers/D3D11/D3D11DeviceContextStateBackup.cs) fixes trailing UAV-slot trimming to decrement the upper bound and offsets the restored UAV pointer to its first restored slot.
 
+Callback capture and overlay replay now restore the exact viewport and scissor rectangle bindings. The backup tracks the two counts independently, including empty bindings and all 16 slots.
+
 ## Swap-chain discovery and ownership
 
 The ReShade-only internal unwrapper is replaced by [separate COM, ReShade, and NvPresent helpers](../Dalamud/Interface/Internal/Unwrapper/). Selected paths repeatedly peel ReShade/NvPresent in either nesting order, sharing cycle detection and a limit of 64 recognized wrappers.
@@ -75,7 +90,7 @@ COM checks cover mapped ranges, vtables/function pointers, exact `S_OK` with non
 
 | Result | Behavior |
 | --- | --- |
-| `Detected` | NvPresent module ownership is identified; enables device protection in every mode. |
+| `Detected` | NvPresent module ownership enables device protection and main-viewport callback capture in every presentation mode. |
 | `NotDetected` | Discovery reaches a system-directory DXGI/D3D11 terminal without NvPresent. |
 | `Unknown` | Opaque, invalid, cyclic, or unresolved discovery logs a warning and retains the conditional fallback. |
 
@@ -186,7 +201,7 @@ Release-note publication replaces only a marked generated section and preserves 
 
 New [upstream-sync.yml](../.github/workflows/upstream-sync.yml) and [sync_upstream.py](../.github/sync_upstream.py) maintain the clean upstream mirror and open integration PRs into `main`. They fetch tips without tags, stop on mirror divergence or merge conflicts, prepare a merge on a detached checkout, and publish the mirror/candidate branch through a non-forcing atomic push. Candidate branches identify the source revision pair, and existing closed PRs for that pair are respected.
 
-The 2026-11-19 integration (`3bb250ae6`) imported upstream's **15.0.4.1** framework version without changing the plugin API level of 15. The [maintenance guide](FORK-MAINTENANCE.md#ingest-upstream-changes) now directs manual conflict resolution to a separate integration branch and draft PR. Landing it with a merge commit preserves the imported upstream history.
+The fork imported upstream **15.0.4.1** on 2026-11-19 (`3bb250ae6`), **15.0.4.2** on 2026-12-01 (`bc2ec5942`), and **15.0.4.3** on 2026-12-12 (`937dc9dba`). The plugin API level remains 15. The [maintenance guide](FORK-MAINTENANCE.md#ingest-upstream-changes) directs manual conflict resolution to a separate integration branch and draft PR. Landing it with a merge commit preserves the imported upstream history.
 
 ### Dependency updates and backups
 
@@ -199,6 +214,10 @@ Upstream sync, dependency updates, and backups run on six-hour schedules, with m
 ## Regression-test additions
 
 New fixtures cover snapshot allocation/resize, backend construction/admission, draw-list and texture dispatch synchronization, secondary-viewport presentation, native-presentation lock handoff, callback draining, asynchronous shutdown, ReShade registration lifetime, NvPresent forwarding decoding, duplicate hooks, and addon dispatch. A shared presentation fixture supplies controlled swap-chain/backend behavior.
+
+[Presentation tests](../Dalamud.Test/Interface/SecondaryViewportPresentationTests.cs) cover one-shot callbacks over changing back buffers, live blur between layers, direct replay fallback, and independent viewport and scissor restoration. [Renderer tests](../Dalamud.Test/Interface/SecondaryViewportPresentationTests.RendererDetails.cs) exercise the layer limit and delayed retry after allocation failure.
+
+Frame timing fixtures cover [session and history bounds](../Dalamud.Test/Utility/FrameTimingRecorderTests.cs), [capture deadlines](../Dalamud.Test/Utility/FrameTimingCaptureDeadlineTests.cs), [automatic export](../Dalamud.Test/Utility/FrameTimingAutomaticExportTests.cs), [plugin attribution](../Dalamud.Test/Game/FrameTimingPluginTests.cs), [GPU query lifetime](../Dalamud.Test/Utility/FrameTimingGpuPoolTests.cs), [saved comparisons](../Dalamud.Test/Interface/FrameTimingMonitorComparisonTests.cs), and [sanitized files](../Dalamud.Test/Utility/FrameTimingSanitizedFileTests.cs).
 
 The blocking simulated ReShade dispatcher uses a dedicated long-running task instead of `Task.Run`, preventing ThreadPool contention from delaying its paused callback.
 

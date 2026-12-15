@@ -140,9 +140,6 @@ internal static partial class FrameTimingCaptureFile
         }
 
         var groups = (DetailGroup)info.Groups;
-        if ((groups & (DetailGroup.Queue | DetailGroup.Retirement | DetailGroup.Secondary)) == 0)
-            index = null;
-
         return new(groups, records.MoveToImmutable(), owners.MoveToImmutable(),
                    info.Dropped, info.Evicted, info.Pending, info.RetainedFromTick, info.Unmapped);
     }
@@ -178,7 +175,8 @@ internal static partial class FrameTimingCaptureFile
 
         internal void Validate(CaptureHeader header)
         {
-            if (header.CollectorVersion != 5 || this.Groups == 0 || (this.Groups & ~(int)DetailGroup.All) != 0 ||
+            if (header.CollectorVersion is not (CollectorVersion or GpuCollectorVersion) ||
+                this.Groups == 0 || (this.Groups & ~(int)DetailGroup.All) != 0 ||
                 this.RecordCount is < 0 or > DetailBuffer.Capacity || this.OwnerCount is < 0 or > DetailBuffer.MaxOwners ||
                 this.Dropped < 0 || this.Evicted < 0 || this.Pending < 0 || this.Unmapped < 0 ||
                 this.RetainedFromTick < header.StartTick || this.RetainedFromTick > header.CutoffTick ||

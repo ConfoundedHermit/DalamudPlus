@@ -173,7 +173,8 @@ internal unsafe partial class Dx11Renderer
         ctx->VSSetShader(this.blurFullscreenVertexShader, null, 0);
         ctx->PSSetShader(this.makeStraightShader, null, 0);
         ctx->PSSetShaderResources(0, 1, &source);
-        ctx->Draw(3, 0);
+        using (this.BeginGpu(DetailPhase.CompositeLayer, pass, composite))
+            ctx->Draw(3, 0);
         composite.End(DetailResult.Completed, count: 1);
     }
 

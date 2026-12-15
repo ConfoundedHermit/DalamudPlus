@@ -10,7 +10,8 @@ namespace Dalamud.Utility.Timing;
 /// the lead-in. The producer only pins storage while publishing one marker. Cutoff never waits.
 /// </summary>
 internal sealed class DetailBuffer(
-    DetailGroup groups, long captureId, long sessionId, TimeProvider clock, int capacity, DetailBuffer.OwnerTable? owners = null)
+    DetailGroup groups, long captureId, long sessionId, TimeProvider clock, int capacity, DetailBuffer.OwnerTable? owners = null,
+    bool gpuTiming = false)
 {
     /// <summary>The maximum number of invocation slots per capture.</summary>
     internal const int Capacity = 640 * 1024;
@@ -39,8 +40,23 @@ internal sealed class DetailBuffer(
     /// <summary>Gets the recording session that owns the snapshot IDs.</summary>
     internal long SessionId { get; } = sessionId;
 
+    /// <summary>Gets the optional, independently bounded GPU observations for this capture.</summary>
+    internal FrameTimingGpuBuffer? Gpu { get; } = gpuTiming ? new(sessionId, clock) : null;
+
     /// <summary>Gets a value indicating whether any marker publications are in progress.</summary>
     internal bool HasWriters => (Volatile.Read(ref this.writers) & int.MaxValue) != 0;
+
+    /// <summary>Reads the snapshot inherited by an open invocation under its existing reader exclusion.</summary>
+    /// <param name="cursor">The currently issuing operation.</param>
+    /// <returns>The observed snapshot ID, or zero if unknown.</returns>
+    internal long Snapshot(DetailCursor cursor)
+    {
+        if (Volatile.Read(ref this.slots) is not { } storage)
+            return 0;
+
+        ref readonly var row = ref storage[cursor.Index].Entry;
+        return row.Id == cursor.Id ? row.SnapshotId : 0;
+    }
 
     /// <summary>Checks whether the capture still accepts the selected probes.</summary>
     /// <param name="group">The requested probe group.</param>
@@ -55,7 +71,10 @@ internal sealed class DetailBuffer(
         if (this.start != startTick)
             this.start = startTick;
         if (this.deadline != deadlineTick)
+        {
             this.deadline = deadlineTick;
+            this.Gpu?.SetDeadline(deadlineTick);
+        }
     }
 
     /// <summary>Publishes an invocation entry and releases the writer before the observed call.</summary>
@@ -103,7 +122,8 @@ internal sealed class DetailBuffer(
             slot.Publication = 0;
             slot.PublishedSnapshot = 0;
             Volatile.Write(ref slot.State, id);
-            return FrameTimingDetail.Push(new(this, id, index), detached);
+            var step = phase == DetailPhase.Step ? id : nested && phase != DetailPhase.MainReplay ? parent.StepId : 0;
+            return FrameTimingDetail.Push(new(this, id, index, step), detached);
         }
         catch (Exception)
         {
@@ -137,6 +157,10 @@ internal sealed class DetailBuffer(
 
             slot.PublishedSnapshot = snapshotId;
             Volatile.Write(ref slot.Publication, tick);
+            // An admitted publisher can resume after the CPU rows have been detached. Its
+            // sampled tick alone cannot establish that the frozen Step received this snapshot.
+            if (this.Gpu is { } gpu && Volatile.Read(ref this.slots) is not null)
+                gpu.Publish(step.Id, snapshotId, tick);
             if (!this.TryReserve(storage, out var index))
                 return;
 
@@ -158,12 +182,17 @@ internal sealed class DetailBuffer(
     }
 
     /// <summary>Closes admission without waiting for active writers.</summary>
-    internal void Seal() => Interlocked.Or(ref this.writers, int.MinValue);
+    internal void Seal()
+    {
+        Interlocked.Or(ref this.writers, int.MinValue);
+        this.Gpu?.Seal();
+    }
 
     /// <summary>Closes admission and releases the buffer's reference to its slots.</summary>
     internal void Discard()
     {
         this.Seal();
+        this.Gpu?.Discard();
         Interlocked.Exchange(ref this.slots, null);
     }
 

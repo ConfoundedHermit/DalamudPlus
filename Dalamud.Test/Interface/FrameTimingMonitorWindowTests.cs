@@ -220,11 +220,14 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             ImGui.GetIO().DisplaySize = new Vector2(1050, 1450);
             Assert.True(fixture.Recorder.SetEnabled(true));
             fixture.ClickControl("Captures###FrameTimingCaptures");
-            foreach (var mode in new[] { "Off", "Core", "All" })
+            foreach (var mode in new[] { "Off", "Core", "All", "AllGpu" })
             {
                 fixture.ClickControl("Contributor probes");
-                fixture.ClickControl(mode, inPopup: true);
+                fixture.ClickControl(mode == "AllGpu" ? "All" : mode, inPopup: true);
                 fixture.ClickControl("Done", inPopup: true);
+                if (mode == "AllGpu")
+                    fixture.ClickControl("GPU timing");
+
                 for (var i = 0; i < 100; i++)
                     fixture.Frame();
 
@@ -299,6 +302,66 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                 {
                     update.End();
                 }
+            },
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task NativeGpuTimingRequiresOptInAndRetainsOutstandingWorkAfterTurningItOff()
+    {
+        await Task.Factory.StartNew(
+            () =>
+            {
+                var clock = new ManualClock();
+                clock.AdvanceRefreshInterval();
+                using var fixture = new NativeFixture(captureClock: clock) { WindowHeight = 1550 };
+                ImGui.GetIO().DisplaySize = new Vector2(1050, 1650);
+                Assert.True(fixture.Recorder.SetEnabled(true));
+                fixture.ClickControl("Captures###FrameTimingCaptures");
+                Assert.Contains("Probes off", fixture.LoggedFrame());
+                fixture.ClickControl("GPU timing");
+                Assert.Contains("requires CPU probes", fixture.LoggedFrame());
+                fixture.ClickControl("Start manual capture");
+                fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
+                Assert.Null(fixture.Controller.CaptureError);
+                clock.Advance(TimeSpan.FromSeconds(11));
+                using var pool = new FrameTimingGpuPool(new PendingQueries(), sampleStride: 1);
+                var step = fixture.Recorder.Begin(FrameTimingSpan.Step, out _);
+                try
+                {
+                    pool.Poll();
+                    const DetailPhase phase = DetailPhase.CustomCallback;
+                    const DetailPass pass = DetailPass.CaptureWhole;
+                    using var callback = FrameTimingDetail.Begin(phase, DetailGroup.Renderer, pass);
+                    using (pool.Begin(phase, pass, callback))
+                        clock.Advance(TimeSpan.FromMilliseconds(1));
+                    callback.End();
+                    step.RecordPublication(step.CreateSnapshot(clock.GetTimestamp()));
+                }
+                finally
+                {
+                    step.End();
+                }
+
+                clock.AdvanceRefreshInterval();
+                fixture.Controller.StopCapture();
+                fixture.FrameUntil(() => fixture.Controller.FrozenCapture is not null);
+                var frozen = fixture.Controller.FrozenCapture!;
+                Assert.True(frozen.Options.GpuTiming);
+                Assert.Equal(FrameTimingGpu.RequiredGroups, frozen.Options.Details);
+                Assert.Equal(FrameTimingGpuStatus.Pending, Assert.Single(frozen.Gpu!.Records).Status);
+                fixture.ClickControl("GPU timing");
+                fixture.ClickControl("Frozen capture · GPU evidence");
+                var report = fixture.LoggedFrame();
+                Assert.Contains("Probes off", report);
+                Assert.Contains("1 pending", report);
+                Assert.Contains("Last poll —", report);
+                Assert.Contains("CustomCallback", report);
+                Assert.Contains("CaptureWhole", report);
+                Assert.Contains("Result / GPU ms", report);
+                Assert.Same(frozen, fixture.Controller.FrozenCapture);
             },
             TestContext.Current.CancellationToken,
             TaskCreationOptions.LongRunning,
@@ -2114,6 +2177,25 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
         }
 
         public void Dispose() => ContainerSource.SetValue(null, this.previousSource);
+    }
+
+    private sealed class PendingQueries : IFrameTimingGpuQueries
+    {
+        public FrameTimingGpuStatus Begin(int slot) => FrameTimingGpuStatus.Pending;
+
+        public void End(int slot)
+        {
+        }
+
+        public FrameTimingGpuStatus Poll(int slot, out ulong start, out ulong end, out ulong frequency)
+        {
+            start = end = frequency = 0;
+            return FrameTimingGpuStatus.Pending;
+        }
+
+        public void Release(int slot)
+        {
+        }
     }
 
     private sealed class ManualClock : TimeProvider

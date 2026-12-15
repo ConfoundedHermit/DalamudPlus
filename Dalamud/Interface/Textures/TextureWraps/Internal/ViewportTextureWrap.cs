@@ -3,6 +3,8 @@ using System.Threading.Tasks;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game;
+using Dalamud.Interface.ImGuiBackend;
+using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Plugin.Internal.Types;
@@ -115,7 +117,7 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
             var backend = Service<InterfaceManager>.Get().Backend
                           ?? throw new InvalidOperationException("The ImGui backend is not available.");
             var textureChanged = false;
-            if (!backend.TryReadViewportBackBuffer(this.args.ViewportId, handle => textureChanged = this.UpdateFromBackBuffer(handle)))
+            if (!backend.TryReadViewportBackBuffer(this.args.ViewportId, handle => textureChanged = this.UpdateFromBackBuffer(handle, backend)))
             {
                 // Retry suspended captures even when automatic updates are disabled.
                 this.QueueUpdate();
@@ -144,8 +146,9 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
 
     /// <summary>Copies a borrowed back buffer under the backend's graphics and snapshot locks.</summary>
     /// <param name="backBufferHandle">The texture pointer, valid only during this callback.</param>
+    /// <param name="backend">The backend holding the graphics guards for this copy.</param>
     /// <returns>Whether the destination texture was replaced.</returns>
-    private unsafe bool UpdateFromBackBuffer(nint backBufferHandle)
+    private unsafe bool UpdateFromBackBuffer(nint backBufferHandle, IImGuiBackend backend)
     {
         var backBuffer = (ID3D11Texture2D*)backBufferHandle;
         D3D11_TEXTURE2D_DESC newDesc;
@@ -238,15 +241,19 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         }
 
         using var copy = FrameTimingDetail.Begin(DetailPhase.ViewportCopy, DetailGroup.Readback, target: this.args.ViewportId);
-        context.Get()->CopySubresourceRegion(
-            (ID3D11Resource*)this.tex.Get(),
-            0,
-            0,
-            0,
-            0,
-            (ID3D11Resource*)backBuffer,
-            0,
-            &copyBox);
+        using (copy.Id != 0 && backend.Renderer is Dx11Renderer renderer ? renderer.BeginViewportCopy(context.Get(), copy) : default)
+        {
+            context.Get()->CopySubresourceRegion(
+                (ID3D11Resource*)this.tex.Get(),
+                0,
+                0,
+                0,
+                0,
+                (ID3D11Resource*)backBuffer,
+                0,
+                &copyBox);
+        }
+
         copy.End(value: textureChanged ? 1 : 0);
 
         if (!this.args.KeepTransparency)

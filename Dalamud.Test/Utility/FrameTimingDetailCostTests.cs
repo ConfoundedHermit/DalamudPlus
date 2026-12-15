@@ -61,14 +61,16 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
                             Assert.True(recorder.SetEnabled(true));
                         if (mode >= Mode.SummaryCapture)
                         {
-                            var groups = mode == Mode.All ? DetailGroup.All : mode == Mode.Core ? DetailGroup.Core : DetailGroup.None;
-                            Assert.True(recorder.TryStartCapture(Options with { Details = groups }, out var error), error);
+                            var groups = mode >= Mode.All ? DetailGroup.All : mode == Mode.Core ? DetailGroup.Core : DetailGroup.None;
+                            var options = Options with { Details = groups, GpuTiming = mode == Mode.AllGpu };
+                            Assert.True(recorder.TryStartCapture(options, out var error), error);
                         }
 
                         var result = await Task.Factory.StartNew(
-                            () => Measure(mode == Mode.Reference ? null : recorder, callbacks, presents), TestContext.Current.CancellationToken,
+                            () => Measure(mode == Mode.Reference ? null : recorder, callbacks, presents, mode == Mode.AllGpu),
+                            TestContext.Current.CancellationToken,
                             TaskCreationOptions.LongRunning, TaskScheduler.Default);
-                        output.WriteLine($"round={round + 1} mode={mode} callbacks={callbacks} presents={presents} {result}");
+                        output.WriteLine($"synthetic round={round + 1} mode={mode} callbacks={callbacks} presents={presents} {result}");
                         if (mode >= Mode.SummaryCapture)
                         {
                             Assert.True(recorder.StopCapture());
@@ -82,9 +84,9 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
                 }
             }
 
-            foreach (var groups in new[] { DetailGroup.None, DetailGroup.Core, DetailGroup.All })
+            foreach (var (groups, gpuTiming) in new[] { (DetailGroup.None, false), (DetailGroup.Core, false), (DetailGroup.All, false), (DetailGroup.All, true) })
             {
-                var frozen = await CaptureAsync(groups, Rate * Seconds, callbacks, presents);
+                var frozen = await CaptureAsync(groups, Rate * Seconds, callbacks, presents, gpuTiming);
                 var directory = Directory.CreateTempSubdirectory("frametime-cost-");
                 var path = Path.Combine(directory.FullName, "closed.frametime");
                 try
@@ -100,7 +102,20 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
                     var detail = saved.Details;
                     var retained = (summary.CutoffTick - (detail?.RetainedFromTick ?? summary.RetainedFromTick)) / (double)summary.ClockFrequency;
                     var bytes = (summary.Records.Count * Unsafe.SizeOf<FrameTimingRecord>()) + ((detail?.Records.Length ?? 0) * Unsafe.SizeOf<DetailRecord>());
-                    output.WriteLine($"groups={groups} callbacks={callbacks} presents={presents} summary={summary.Records.Count} " +
+                    var gpu = saved.Gpu;
+                    Assert.Equal(frozen.Gpu?.Records.Length, gpu?.Records.Length);
+                    if (gpuTiming)
+                    {
+                        Assert.NotNull(gpu);
+                        Assert.Equal(0, gpu.Dropped);
+                        Assert.Contains(gpu.Records, row => row.Status == FrameTimingGpuStatus.Completed);
+                        Assert.All(gpu.Records, row => Assert.True(row.Status is FrameTimingGpuStatus.Completed or FrameTimingGpuStatus.Pending));
+                        bytes += (gpu.Records.Length * Unsafe.SizeOf<FrameTimingGpuRecord>()) + (gpu.Records.Sum(row => row.Polls) * sizeof(long)) +
+                                 (gpu.Intervals.Length * Unsafe.SizeOf<FrameTimingGpuInterval>());
+                    }
+
+                    output.WriteLine($"synthetic groups={groups} callbacks={callbacks} presents={presents} summary={summary.Records.Count} " +
+                                     $"gpu_rows={gpu?.Records.Length ?? 0} gpu_pending={gpu?.Intervals[^1].Pending ?? 0} gpu_dropped={gpu?.Dropped ?? 0} " +
                                      $"details={detail?.Records.Length ?? 0} retained_s={retained:F3} evicted={detail?.Evicted ?? 0} " +
                                      $"dropped={detail?.Dropped ?? 0} pending={detail?.Pending ?? 0} frozen_row_bytes={bytes} " +
                                      $"file_bytes={new FileInfo(path).Length} export_ms={elapsed.TotalMilliseconds:F2}");
@@ -115,18 +130,19 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
         }
     }
 
-    private static string Measure(FrameTimingRecorder? recorder, int callbacks, int presents)
+    private static string Measure(FrameTimingRecorder? recorder, int callbacks, int presents, bool gpuTiming)
     {
         const int cycles = 2000;
+        using var pool = gpuTiming ? new FrameTimingGpuPool(new SyntheticQueries()) : null;
         var update = new long[cycles];
         var kernel = new long[cycles];
         var overlay = new long[cycles * presents];
         for (var i = 0; i < 256; i++)
-            Cycle(recorder, callbacks, overlay.AsSpan(0, presents));
+            Cycle(recorder, callbacks, overlay.AsSpan(0, presents), pool);
 
         var before = GC.GetAllocatedBytesForCurrentThread();
         for (var i = 0; i < cycles; i++)
-            (update[i], kernel[i]) = Cycle(recorder, callbacks, overlay.AsSpan(i * presents, presents));
+            (update[i], kernel[i]) = Cycle(recorder, callbacks, overlay.AsSpan(i * presents, presents), pool);
 
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         return $"cycles={cycles} allocated_bytes={allocated} update_us={Statistics(update)} kernel_us={Statistics(kernel)} present_us={Statistics(overlay)}";
@@ -139,18 +155,20 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
         }
     }
 
-    private static async Task<FrameTimingFrozenCapture> CaptureAsync(DetailGroup groups, int cycles, int callbacks, int presents)
+    private static async Task<FrameTimingFrozenCapture> CaptureAsync(DetailGroup groups, int cycles, int callbacks, int presents, bool gpuTiming = false)
     {
         var clock = new CycleClock();
         var recorder = new FrameTimingRecorder(captureClock: clock, captureCapacity: cycles == Rate * Seconds ? null : cycles * 64);
         try
         {
             Assert.True(recorder.SetEnabled(true));
-            Assert.True(recorder.TryStartCapture(Options with { Details = groups }, out var error, expectedCyclesPerSecond: Rate * presents), error);
+            var options = Options with { Details = groups, GpuTiming = gpuTiming };
+            Assert.True(recorder.TryStartCapture(options, out var error, expectedCyclesPerSecond: Rate * presents), error);
+            using var pool = gpuTiming ? new FrameTimingGpuPool(new SyntheticQueries()) : null;
             var overlay = new long[presents];
             for (var i = 0; i < cycles; i++)
             {
-                Cycle(recorder, callbacks, overlay);
+                Cycle(recorder, callbacks, overlay, pool);
                 clock.Advance();
             }
 
@@ -188,7 +206,7 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
 
     // Nest the kernel and presentation callbacks inside one update. Count a captured callback
     // exactly once even when the same snapshot is composited more than once.
-    private static (long Update, long Kernel) Cycle(FrameTimingRecorder? recorder, int callbacks, Span<long> presents)
+    private static (long Update, long Kernel) Cycle(FrameTimingRecorder? recorder, int callbacks, Span<long> presents, FrameTimingGpuPool? pool)
     {
         var start = Stopwatch.GetTimestamp();
         if (recorder is null)
@@ -239,6 +257,7 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
         var writer = FrameTimingDetail.Begin(DetailPhase.SnapshotWriteHold, DetailGroup.Synchronization);
         step.Begin(FrameTimingSpan.Platform).End();
         step.Begin(FrameTimingSpan.SnapshotCopy).End();
+        pool?.Poll();
         var capture = FrameTimingDetail.Begin(DetailPhase.CaptureCallbacks, DetailGroup.Renderer);
         FrameTimingDetail.Begin(DetailPhase.ScanCallbacks, DetailGroup.Renderer).End();
         FrameTimingDetail.Begin(DetailPhase.PrepareLayers, DetailGroup.Renderer).End();
@@ -246,11 +265,21 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
         FrameTimingDetail.Begin(DetailPhase.MapVertices, DetailGroup.Renderer).End();
         FrameTimingDetail.Begin(DetailPhase.MapIndices, DetailGroup.Renderer).End();
         FrameTimingDetail.Begin(DetailPhase.CopyGeometry, DetailGroup.Renderer).End();
-        FrameTimingDetail.Begin(DetailPhase.UnmapGeometry, DetailGroup.Renderer).End();
+        var unmap = FrameTimingDetail.Begin(DetailPhase.UnmapGeometry, DetailGroup.Renderer, DetailPass.CaptureSegmented);
+        pool?.Begin(DetailPhase.UnmapGeometry, DetailPass.CaptureSegmented, unmap).Dispose();
+        unmap.End();
         upload.End();
         var layer = FrameTimingDetail.Begin(DetailPhase.LayerDraw, DetailGroup.Renderer, DetailPass.CaptureSegmented, layer: 0);
-        for (var i = 0; i < callbacks; i++)
-            FrameTimingDetail.Begin(DetailPhase.CustomCallback, DetailGroup.Renderer, DetailPass.CaptureSegmented, i, 0).End();
+        using (pool?.Begin(DetailPhase.LayerDraw, DetailPass.CaptureSegmented, layer) ?? default)
+        {
+            for (var i = 0; i < callbacks; i++)
+            {
+                var callback = FrameTimingDetail.Begin(DetailPhase.CustomCallback, DetailGroup.Renderer, DetailPass.CaptureSegmented, i, 0);
+                pool?.Begin(DetailPhase.CustomCallback, DetailPass.CaptureSegmented, callback).Dispose();
+                callback.End();
+            }
+        }
+
         layer.End();
         capture.End();
         var secondary = step.Begin(FrameTimingSpan.SecondaryWork);
@@ -268,7 +297,7 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
         foreach (ref var elapsed in presents)
         {
             var before = Stopwatch.GetTimestamp();
-            Present(recorder, snapshot);
+            Present(recorder, snapshot, pool);
             elapsed = Stopwatch.GetTimestamp() - before;
         }
 
@@ -280,7 +309,7 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
         return (Stopwatch.GetTimestamp() - start, kernelTime);
     }
 
-    private static void Present(FrameTimingRecorder recorder, FrameTimingSnapshot snapshot)
+    private static void Present(FrameTimingRecorder recorder, FrameTimingSnapshot snapshot, FrameTimingGpuPool? pool)
     {
         var enqueue = FrameTimingDetail.Begin(DetailPhase.EnqueueBefore, DetailGroup.Queue);
         var request = enqueue.Id;
@@ -308,6 +337,7 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
         render.Begin(FrameTimingSpan.ReplayReaderGuard).End();
         FrameTimingDetail.Begin(DetailPhase.SnapshotReadWait, DetailGroup.Synchronization).End();
         var reader = FrameTimingDetail.Begin(DetailPhase.SnapshotReadHold, DetailGroup.Synchronization);
+        pool?.Poll();
         FrameTimingActiveCapture.Replay entry;
         long tick;
         using (var observation = recorder.BeginCapturePoint())
@@ -318,8 +348,16 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
 
         var detail = FrameTimingDetail.BeginReplay(entry, snapshot);
         var replay = render.Begin(FrameTimingSpan.MainReplay);
-        FrameTimingDetail.Begin(DetailPhase.CompositeLayer, DetailGroup.Renderer, DetailPass.CompositeSegmented, layer: 0).End();
-        FrameTimingDetail.Begin(DetailPhase.Blur, DetailGroup.Blur).End();
+        using (pool?.Begin(DetailPhase.MainReplay, DetailPass.CompositeSegmented, detail) ?? default)
+        {
+            var composite = FrameTimingDetail.Begin(DetailPhase.CompositeLayer, DetailGroup.Renderer, DetailPass.CompositeSegmented, layer: 0);
+            pool?.Begin(DetailPhase.CompositeLayer, DetailPass.CompositeSegmented, composite).Dispose();
+            composite.End();
+            var blur = FrameTimingDetail.Begin(DetailPhase.Blur, DetailGroup.Blur, DetailPass.CompositeSegmented);
+            pool?.Begin(DetailPhase.Blur, DetailPass.CompositeSegmented, blur).Dispose();
+            blur.End();
+        }
+
         replay.EndReplay(entry, snapshot, tick, FrameTimingOutcome.Completed, detail);
         reader.End();
         backend.End();
@@ -341,6 +379,30 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
         SummaryCapture,
         Core,
         All,
+        AllGpu,
+    }
+
+    // Exercise the real sampling and recording paths with a valid pair on the next poll.
+    // This isolates synthetic observer cost and performs no graphics or driver work.
+    private sealed class SyntheticQueries : IFrameTimingGpuQueries
+    {
+        public FrameTimingGpuStatus Begin(int slot) => FrameTimingGpuStatus.Pending;
+
+        public void End(int slot)
+        {
+        }
+
+        public FrameTimingGpuStatus Poll(int slot, out ulong start, out ulong end, out ulong frequency)
+        {
+            start = 1;
+            end = 2;
+            frequency = 1000;
+            return FrameTimingGpuStatus.Completed;
+        }
+
+        public void Release(int slot)
+        {
+        }
     }
 
     private sealed class CycleClock : TimeProvider

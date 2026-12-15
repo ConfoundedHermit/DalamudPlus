@@ -36,7 +36,7 @@ internal static class FrameTimingCaptureComparison
     internal static FrameTimingCaptureProjection Analyze(
         FrameTimingFrozenCapture capture, FrameTimingCaptureNotes? notes, CancellationToken cancellationToken) =>
         Analyze(
-            capture, FrameTimingCaptureFile.CollectorVersion, hasReducedCollectorValidation: false,
+            capture, FrameTimingCaptureFile.VersionFor(capture), hasReducedCollectorValidation: false,
             notes ?? capture.Options.Notes, cancellationToken);
 
     /// <summary>Compares two compact capture projections.</summary>
@@ -88,6 +88,7 @@ internal static class FrameTimingCaptureComparison
             summary.Records.Count, summary.Capacity, summary.DroppedRecords, summary.UnreadRecords)
         {
             Recovery = capture.Recovery,
+            Gpu = capture.Gpu,
             Details = capture.DetailView ?? (capture.Details is { } details ? FrameTimingDetailProjection.Create(details, summary, cancellationToken) : null),
         };
 
@@ -154,6 +155,12 @@ internal static class FrameTimingCaptureComparison
 
         if (a.Details is { Complete: false } || b.Details is { Complete: false })
             yield return FrameTimingComparisonLimit.IncompleteContributorCoverage;
+
+        if ((a.Gpu is null) != (b.Gpu is null))
+            yield return FrameTimingComparisonLimit.GpuTimingDiffers;
+
+        if (a.Gpu is { Dropped: > 0 } or { Skipped: > 0 } || b.Gpu is { Dropped: > 0 } or { Skipped: > 0 })
+            yield return FrameTimingComparisonLimit.IncompleteGpuCoverage;
 
         if (a.Qualification.Status != FrameTimingCaptureQualificationStatus.Qualified || b.Qualification.Status != FrameTimingCaptureQualificationStatus.Qualified)
             yield return FrameTimingComparisonLimit.ClosedWindowNotQualified;

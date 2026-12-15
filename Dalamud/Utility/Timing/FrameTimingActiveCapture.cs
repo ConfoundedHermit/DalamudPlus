@@ -27,7 +27,7 @@ internal sealed class FrameTimingActiveCapture(
     private readonly long? durationTicks = options.Duration is { } duration ? FrameTimingCaptureTicks.FromDuration(duration, clock.TimestampFrequency) : null;
     private readonly TimeProvider clock = clock;
     private readonly DetailBuffer? details = options.Details == DetailGroup.None ? null :
-        new(options.Details, id, sessionId, clock, Math.Min(DetailBuffer.Capacity, capacity * 3), owners);
+        new(options.Details, id, sessionId, clock, Math.Min(DetailBuffer.Capacity, capacity * 3), owners, options.GpuTiming);
 
     private Storage? storage = new(capacity);
     private StopRequest? stop;
@@ -374,6 +374,9 @@ internal sealed class FrameTimingActiveCapture(
         var target = Interlocked.Exchange(ref this.storage, null)!;
         var cutoff = request.Tick;
         var startTick = Math.Min(this.StartTick, cutoff);
+        // Publication writes the Step first, then the GPU link. Read in reverse order so a
+        // resolved link always has its matching publication if the Step is still retained.
+        var gpu = this.details?.Gpu?.Freeze(startTick, cutoff);
         var contributors = this.details?.Freeze(startTick, cutoff);
 
         // Read the stamps before copying slots. A stamp that disappeared since the seal has
@@ -458,6 +461,7 @@ internal sealed class FrameTimingActiveCapture(
         {
             Identity = id,
             Details = contributors,
+            Gpu = gpu,
             DetailView = contributors is null ? null : FrameTimingDetailProjection.Create(contributors, summary),
         };
     }

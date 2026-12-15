@@ -42,6 +42,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
     private int captureDurationSeconds = 60;
     private int captureExpectedCyclesPerSecond = FrameTimingCaptureLimits.DefaultPlanningCyclesPerSecond;
     private DetailGroup captureDetails;
+    private bool captureGpuTiming;
     private string captureWorkload = string.Empty;
     private string captureMachine = string.Empty;
     private string exportWorkload = string.Empty;
@@ -778,6 +779,8 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         FrameTimingComparisonLimit.OperatorNotesDiffer => "Operator workload or machine notes differ.",
         FrameTimingComparisonLimit.ContributorGroupsDiffer => "Contributor selections differ. Probe cost and observable work can differ between runs.",
         FrameTimingComparisonLimit.IncompleteContributorCoverage => "Contributor evidence is incomplete in at least one capture. Check retention, missing links and owner mappings.",
+        FrameTimingComparisonLimit.GpuTimingDiffers => "Only one capture sampled GPU commands. Query overhead can affect CPU measurements.",
+        FrameTimingComparisonLimit.IncompleteGpuCoverage => "At least one capture lost GPU observations. Check skipped and dropped counts before comparing progress.",
         _ => "Unrecognized comparison limit.",
     };
 
@@ -913,7 +916,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
             ImGui.TextWrapped("Unrecognized collector version. Collector-specific timing and replay checks were skipped."u8);
 
         DrawRecovery("Saved capture", capture.Metadata.Recovery);
-        DrawContributors("Saved capture", capture.Metadata.Details);
+        DrawContributors("Saved capture", capture.Metadata.Details, capture.Metadata.Gpu);
         ImGui.Separator();
         ImGui.TextWrapped("Callback cadence through cutoff measures delivered entries. Displayed pacing is unavailable."u8);
         foreach (var row in capture.Cadence)
@@ -989,8 +992,8 @@ internal sealed partial class FrameTimingMonitorWindow : Window
 
         DrawRecovery("Baseline", result.Baseline.Recovery);
         DrawRecovery("Candidate", result.Candidate.Recovery);
-        DrawContributors("Baseline", result.Baseline.Details);
-        DrawContributors("Candidate", result.Candidate.Details);
+        DrawContributors("Baseline", result.Baseline.Details, result.Baseline.Gpu);
+        DrawContributors("Candidate", result.Candidate.Details, result.Candidate.Gpu);
         if (!result.Limits.IsEmpty)
         {
             ImGui.TextUnformatted("Comparability limits"u8);
@@ -1410,7 +1413,8 @@ internal sealed partial class FrameTimingMonitorWindow : Window
                 new(this.captureWorkload, this.captureMachine, false),
                 expectedCycles,
                 startTimed && this.automaticExport ? this.automaticExportPath : null,
-                this.captureDetails);
+                this.captureDetails,
+                this.captureGpuTiming);
         }
 
         ImGui.TextWrapped("Both modes use the lead-in. For a closed-window benchmark, use timed capture, close this window, and hide the Debug menu (/xldev) before the lead-in ends. Reopen with /xlframetimes after the deadline."u8);
@@ -1483,7 +1487,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         }
 
         DrawRecovery("Frozen capture", capture.Recovery);
-        DrawContributors("Frozen capture", capture.DetailView);
+        DrawContributors("Frozen capture", capture.DetailView, capture.Gpu);
         if (ImGui.Checkbox("Show frozen capture in charts"u8, ref this.showFrozenCapture))
             this.ClearSelection();
 

@@ -33,6 +33,9 @@ internal sealed record FrameTimingCaptureOptions(
 {
     /// <summary>Gets the optional selection for this capture only. The file stores it with the detail bounds.</summary>
     internal DetailGroup Details { get; init; }
+
+    /// <summary>Gets a value indicating whether this capture samples GPU command ranges.</summary>
+    internal bool GpuTiming { get; init; }
 }
 
 /// <summary>Defines the tick arithmetic shared by capture timing and file validation.</summary>
@@ -120,6 +123,9 @@ internal sealed record FrameTimingFrozenCapture(
 
     /// <summary>Gets the independently bounded contributor evidence, if requested.</summary>
     internal FrameTimingDetails? Details { get; init; }
+
+    /// <summary>Gets the GPU submission evidence observed by the CPU before cutoff, when requested.</summary>
+    internal FrameTimingGpu? Gpu { get; init; }
 
     /// <summary>Gets the compact analysis prepared by the freeze worker.</summary>
     internal FrameTimingDetailProjection? DetailView { get; init; }

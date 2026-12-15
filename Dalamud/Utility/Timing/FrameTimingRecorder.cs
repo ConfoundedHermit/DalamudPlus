@@ -51,6 +51,9 @@ internal sealed class FrameTimingRecorder(
     /// <summary>Gets the capture accepting contributor entries, independent of the live Summary toggle.</summary>
     internal DetailBuffer? Details => (Volatile.Read(ref this.admission) as FrameTimingSession)?.Capture?.Details;
 
+    /// <summary>Gets a value indicating whether to initialize the optional renderer query pool.</summary>
+    internal bool GpuTiming => this.Details?.Gpu is { IsOpen: true };
+
     /// <summary>Gets the monotonic capture clock used by the probes and timer.</summary>
     internal long CaptureNow => captureClock?.GetTimestamp() ?? Stopwatch.GetTimestamp();
 
@@ -239,6 +242,9 @@ internal sealed class FrameTimingRecorder(
                 return false;
             }
         }
+
+        if (options.GpuTiming)
+            options = options with { Details = options.Details | FrameTimingGpu.RequiredGroups };
 
         prepared = new(options, automaticExportPath);
         error = null;

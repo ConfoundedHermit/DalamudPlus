@@ -4,13 +4,16 @@ using System.Runtime.CompilerServices;
 namespace Dalamud.Utility.Timing;
 
 /// <summary>Locates an invocation without keeping the backing array alive during the observed work.</summary>
-internal readonly record struct DetailCursor(DetailBuffer? Buffer, long Id, int Index);
+internal readonly record struct DetailCursor(DetailBuffer? Buffer, long Id, int Index, long StepId = 0);
 
 /// <summary>A synchronous contributor. Disposal without an explicit result records exceptional unwind.</summary>
 internal struct DetailScope(DetailCursor cursor, DetailCursor previous) : IDisposable
 {
     /// <summary>Gets the unique invocation ID, or zero for an inactive scope.</summary>
     internal readonly long Id => cursor.Id;
+
+    /// <summary>Gets the issuing invocation for an optional GPU measurement.</summary>
+    internal readonly DetailCursor Cursor => cursor;
 
     /// <summary>Gets the capture ID to retain alongside a queued submission.</summary>
     internal readonly long CaptureId => cursor.Buffer?.CaptureId ?? 0;

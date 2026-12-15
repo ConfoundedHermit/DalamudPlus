@@ -276,9 +276,17 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     public bool TryReadViewportBackBuffer(uint viewportId, Action<nint> reader)
     {
         using var readback = FrameTimingDetail.Begin(DetailPhase.ViewportReadback, DetailGroup.Readback, target: viewportId);
-        var read = this.TryReadViewportBackBufferCore(viewportId, reader);
-        readback.End(read ? DetailResult.Completed : DetailResult.Skipped);
-        return read;
+        try
+        {
+            var read = this.TryReadViewportBackBufferCore(viewportId, reader);
+            readback.End(read ? DetailResult.Completed : DetailResult.Skipped);
+            return read;
+        }
+        catch (Exception e) when (Dx11Renderer.GpuQueries.IsDeviceLost(e.HResult))
+        {
+            this.imguiRenderer?.NotifyDeviceLost();
+            throw;
+        }
     }
 
     /// <inheritdoc/>
@@ -289,6 +297,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         Interlocked.Increment(ref this.resizeRequests);
         try
         {
+            this.imguiRenderer?.InvalidateGpuTiming();
             using var writer = new SnapshotLock(this, write: true);
             // Deferred resources survive resize because an already-started Step can still use them.
             this.hasSnapshot = false;
@@ -420,9 +429,17 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private FrameTimingOutcome MeasureStep(FrameTimingProbe step)
     {
         using var span = new FrameTimingSpanScope(step);
-        var outcome = this.StepCore(step);
-        span.End(outcome);
-        return outcome;
+        try
+        {
+            var outcome = this.StepCore(step);
+            span.End(outcome);
+            return outcome;
+        }
+        catch (Exception e) when (Dx11Renderer.GpuQueries.IsDeviceLost(e.HResult))
+        {
+            this.imguiRenderer?.NotifyDeviceLost();
+            throw;
+        }
     }
 
     private FrameTimingOutcome StepCore(FrameTimingProbe step)
@@ -506,6 +523,8 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
                 copy.End();
             }
 
+            this.imguiRenderer.PollGpuTiming(this);
+
             // NvPresent may present a single game frame more than once, including on worker threads.
             if (this.enableMultithreadProtection)
             {
@@ -579,9 +598,17 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private FrameTimingOutcome MeasureRender(FrameTimingProbe render)
     {
         using var span = new FrameTimingSpanScope(render, FrameTimingTarget.Display);
-        var outcome = this.RenderCore(render);
-        span.End(outcome);
-        return outcome;
+        try
+        {
+            var outcome = this.RenderCore(render);
+            span.End(outcome);
+            return outcome;
+        }
+        catch (Exception e) when (Dx11Renderer.GpuQueries.IsDeviceLost(e.HResult))
+        {
+            this.imguiRenderer?.NotifyDeviceLost();
+            throw;
+        }
     }
 
     private FrameTimingOutcome RenderCore(FrameTimingProbe render)
@@ -610,6 +637,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             if (this.IsResizeInProgress)
                 return FrameTimingOutcome.Suspended;
 
+            this.imguiRenderer?.PollGpuTiming(this);
             if (!this.hasSnapshot)
                 return FrameTimingOutcome.MissingSnapshot;
 

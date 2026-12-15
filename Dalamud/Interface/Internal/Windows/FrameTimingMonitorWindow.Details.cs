@@ -11,16 +11,20 @@ namespace Dalamud.Interface.Internal.Windows;
 /// <summary>Capture-only probe selection and the compact per-thread evidence shown after cutoff.</summary>
 internal sealed partial class FrameTimingMonitorWindow
 {
-    private static void DrawContributors(string label, FrameTimingDetailProjection? data)
+    private static void DrawContributors(string label, FrameTimingDetailProjection? data, FrameTimingGpu? gpu)
     {
+        if (gpu is not null)
+            DrawGpu(label, gpu);
+
         if (data is null)
         {
-            ImGui.TextDisabled($"{label} · Contributor detail off or unavailable");
+            ImGui.TextDisabled($"{label} · Contributor detail and GPU timing off or unavailable");
             return;
         }
 
         var retained = (data.CutoffTick - data.RetainedFromTick) / (double)data.Frequency;
-        ImGui.TextWrapped($"{label} · {data.Groups} · {data.RecordCount:N0} operations · {retained:F2} s retained · " +
+        var gpuMode = gpu is null ? "GPU timing off" : "GPU timing on";
+        ImGui.TextWrapped($"{label} · {gpuMode} · {data.Groups} · {data.RecordCount:N0} operations · {retained:F2} s retained · " +
                           (data.Complete ? "Complete contributor coverage" : "Incomplete contributor coverage"));
         ImGui.TextWrapped($"Dropped {data.Dropped:N0} · Evicted {data.Evicted:N0} · Pending {data.Pending:N0} · " +
                           $"Unmapped {data.Unmapped:N0} · Missing or out-of-range links {data.MissingLinks:N0}");
@@ -220,15 +224,19 @@ internal sealed partial class FrameTimingMonitorWindow
         if (ImGui.Button("Contributor probes"u8))
             ImGui.OpenPopup(popupId);
         ImGui.SameLine();
-        if (this.captureDetails == DetailGroup.None)
+        ImGui.Checkbox("GPU timing"u8, ref this.captureGpuTiming);
+        ImGui.SameLine();
+        var required = this.captureGpuTiming ? FrameTimingGpu.RequiredGroups : DetailGroup.None;
+        var selected = this.captureDetails | required;
+        if (selected == DetailGroup.None)
         {
-            ImGui.TextDisabled("Off"u8);
+            ImGui.TextDisabled("Probes off"u8);
         }
         else
         {
             var perCycle = DetailBuffer.Capacity / ((double)this.captureExpectedCyclesPerSecond * this.captureDurationSeconds);
-            ImGui.TextWrapped($"{this.captureDetails} · {DetailBuffer.Capacity:N0} operations · ~{perCycle:F1} per cycle fit the timed window");
-            if (this.controller.FrozenCapture?.DetailView is { RecordCount: > 0, Dropped: 0, Pending: 0 } prior && prior.Groups == this.captureDetails)
+            ImGui.TextWrapped($"{selected} · {DetailBuffer.Capacity:N0} operations · ~{perCycle:F1} per cycle fit the timed window");
+            if (this.controller.FrozenCapture?.DetailView is { RecordCount: > 0, Dropped: 0, Pending: 0 } prior && prior.Groups == selected)
             {
                 var duration = (prior.CutoffTick - prior.StartTick) / (double)prior.Frequency;
                 var estimate = duration * DetailBuffer.Capacity / (prior.RecordCount + (double)prior.Evicted);
@@ -237,11 +245,14 @@ internal sealed partial class FrameTimingMonitorWindow
             }
         }
 
+        if (this.captureGpuTiming)
+            ImGui.TextWrapped("GPU timing adds sparse D3D11 queries and requires CPU probes for construction, rendering, readbacks and blur. Both can affect timing."u8);
+
         using var popup = ImRaii.Popup(popupId);
         if (!popup)
             return;
 
-        if (ImGui.Button("Off"u8))
+        if (ImGui.Button(this.captureGpuTiming ? "Required only"u8 : "Off"u8))
             this.captureDetails = DetailGroup.None;
         ImGui.SameLine();
         if (ImGui.Button("Core"u8))
@@ -267,7 +278,8 @@ internal sealed partial class FrameTimingMonitorWindow
 
         void Toggle(ReadOnlySpan<byte> label, DetailGroup group)
         {
-            var enabled = (this.captureDetails & group) != 0;
+            using var disabled = (required & group) != 0 ? ImRaii.Disabled() : null;
+            var enabled = ((this.captureDetails | required) & group) != 0;
             if (ImGui.Checkbox(label, ref enabled))
                 this.captureDetails = enabled ? this.captureDetails | group | DetailGroup.Construction : this.captureDetails & ~group;
         }

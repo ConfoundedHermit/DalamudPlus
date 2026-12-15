@@ -42,6 +42,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     private readonly DXGI_FORMAT rtvFormat;
     private readonly ViewportData mainViewport;
 
+    // The backend serializes graphics work. Only invalidation can race the owner.
+    private volatile FrameTimingGpuPool? gpuTiming;
     private bool releaseUnmanagedResourceCalled;
 
     private ComPtr<ID3D11Device> device;
@@ -161,6 +163,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     /// <inheritdoc/>
     public void OnPreResize()
     {
+        this.gpuTiming?.Dispose();
         this.ReleaseCallbackLayers();
         this.mainViewport.ResetBuffers();
     }
@@ -290,6 +293,46 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         return new UnknownTextureWrap((IUnknown*)srvTemp.Get(), specs.Width, specs.Height, true);
     }
 
+    /// <summary>Polls older work under the existing device and snapshot guards, before issuing new ranges.</summary>
+    /// <param name="backend">The owner whose resize announcement can race polling.</param>
+    internal void PollGpuTiming(Dx11Win32Backend backend)
+    {
+        var pool = this.gpuTiming;
+        var enabled = FrameTimingRecorder.Instance.GpuTiming;
+        if (pool is null)
+        {
+            if (!enabled)
+                return;
+
+            try
+            {
+                this.gpuTiming = pool = new FrameTimingGpuPool(new GpuQueries(this.device.Get(), this.context.Get()));
+            }
+            catch (Exception)
+            {
+                // Diagnostics allocation must not prevent the frame from rendering.
+                return;
+            }
+        }
+
+        pool.Poll(enabled);
+        if (backend.IsResizeInProgress)
+            pool.Invalidate();
+    }
+
+    /// <summary>Revokes pending associations before resize waits for graphics ownership.</summary>
+    internal void InvalidateGpuTiming() => this.gpuTiming?.Invalidate();
+
+    /// <summary>Reports a device failure without calling the immediate context.</summary>
+    internal void NotifyDeviceLost() => this.gpuTiming?.DeviceLost();
+
+    /// <summary>Samples only copies on this renderer's immediate context under the viewport read guards.</summary>
+    /// <param name="context">The context already acquired by the copy operation.</param>
+    /// <param name="copy">The CPU copy operation.</param>
+    /// <returns>A scope for a sampled copy or an inactive scope.</returns>
+    internal FrameTimingGpuScope BeginViewportCopy(ID3D11DeviceContext* context, in DetailScope copy) =>
+        context == this.context.Get() ? this.BeginGpu(DetailPhase.ViewportCopy, DetailPass.Unknown, copy) : default;
+
     /// <summary>Enters the renderer with the main snapshot under the backend's read lock.</summary>
     /// <param name="drawData">The stable main snapshot draw data.</param>
     /// <param name="render">The parent render probe, if one is active.</param>
@@ -319,7 +362,10 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         var outcome = FrameTimingOutcome.Failed;
         try
         {
-            this.RenderDrawData(drawData);
+            var pass = this.callbackLayerCount == 0 ? DetailPass.Direct :
+                this.wholeFrameLayer ? DetailPass.CompositeWhole : DetailPass.CompositeSegmented;
+            using (this.BeginGpu(DetailPhase.MainReplay, pass, detail))
+                this.RenderDrawData(drawData);
             outcome = FrameTimingOutcome.Completed;
         }
         finally
@@ -327,6 +373,9 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             replay.EndReplay(entry, snapshot, entryTick, outcome, detail);
         }
     }
+
+    private FrameTimingGpuScope BeginGpu(DetailPhase phase, DetailPass pass, in DetailScope operation) =>
+        operation.Id != 0 && this.gpuTiming is { } pool ? pool.Begin(phase, pass, operation) : default;
 
     private void RenderDrawDataInternal(
         ID3D11Texture2D* renderTargetTexture,
@@ -407,13 +456,16 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
         // One layer may span several lists. Close it at the next blur, end of stream or unwind.
         var layer = default(DetailScope);
+        var gpuLayer = default(FrameTimingGpuScope);
         try
         {
-            this.RenderCommands(renderTargetTexture, renderTargetView, drawData, cmdLists, pass, detailPass, viewportId, ref layer);
+            this.RenderCommands(renderTargetTexture, renderTargetView, drawData, cmdLists, pass, detailPass, viewportId, ref layer, ref gpuLayer);
+            gpuLayer.Dispose();
             layer.End();
         }
         finally
         {
+            gpuLayer.Dispose();
             layer.Dispose();
         }
     }
@@ -533,7 +585,9 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     private void UnmapGeometry(ID3D11Buffer* buffer, DetailPass pass, int ordinal)
     {
         using var unmap = FrameTimingDetail.Begin(DetailPhase.UnmapGeometry, DetailGroup.Renderer, pass, ordinal: ordinal);
-        this.context.Get()->Unmap((ID3D11Resource*)buffer, 0);
+        // Only the stream interval around Unmap is observable. CPU mapping and copying stay separate.
+        using (this.BeginGpu(DetailPhase.UnmapGeometry, pass, unmap))
+            this.context.Get()->Unmap((ID3D11Resource*)buffer, 0);
         unmap.End();
     }
 
@@ -545,7 +599,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         CallbackPass pass,
         DetailPass detailPass,
         uint viewportId,
-        ref DetailScope layerDraw)
+        ref DetailScope layerDraw,
+        ref FrameTimingGpuScope gpuLayer)
     {
         // Because we merged all buffers into a single one, we maintain our own offset into them.
         var range = 0;
@@ -566,6 +621,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                     // Capture and replay visit complementary ranges. Blurs always run on the live scene.
                     if ((nint)cmd.UserCallback == (nint)CustomImDrawCallbackEnum.Blur)
                     {
+                        gpuLayer.Dispose();
                         layerDraw.End();
                         range++;
                         inLayer = false;
@@ -579,6 +635,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                         {
                             layerDraw = FrameTimingDetail.Begin(
                                 DetailPhase.LayerDraw, DetailGroup.Renderer, detailPass, ordinal: commandOffset + i, layer: layerIndex - 1);
+                            gpuLayer = this.BeginGpu(DetailPhase.LayerDraw, detailPass, layerDraw);
                             var target = layer.Target.Get();
                             var transparent = default(Vector4);
                             this.context.Get()->OMSetRenderTargets(1, &target, null);
@@ -660,9 +717,12 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->OMSetRenderTargets(0, null, null);
 
                             // Snapshot the current RT into the capture texture
-                            this.context.Get()->CopyResource(
-                                (ID3D11Resource*)this.blurCaptureTexture.Get(),
-                                (ID3D11Resource*)renderTargetTexture);
+                            using (this.BeginGpu(DetailPhase.Blur, detailPass, blur))
+                            {
+                                this.context.Get()->CopyResource(
+                                    (ID3D11Resource*)this.blurCaptureTexture.Get(),
+                                    (ID3D11Resource*)renderTargetTexture);
+                            }
 
                             D3D11_MAPPED_SUBRESOURCE cbMap;
 
@@ -842,7 +902,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                         using var callback = FrameTimingDetail.Begin(
                             DetailPhase.CustomCallback, DetailGroup.Renderer, detailPass,
                             ordinal: commandOffset + i, layer: inLayer ? layerIndex - 1 : -1, target: viewportId);
-                        userCb(cmdList, (ImDrawCmdPtr)Unsafe.AsPointer(ref cmd));
+                        using (this.BeginGpu(DetailPhase.CustomCallback, detailPass, callback))
+                            userCb(cmdList, (ImDrawCmdPtr)Unsafe.AsPointer(ref cmd));
                         callback.End(DetailResult.Completed, count: 1);
                         break;
                     }
@@ -1389,6 +1450,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         if (this.releaseUnmanagedResourceCalled)
             return;
         this.releaseUnmanagedResourceCalled = true;
+        this.gpuTiming?.Dispose();
 
         if (this.mainViewport is not null)
         {

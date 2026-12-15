@@ -59,6 +59,12 @@ internal enum FrameTimingComparisonLimit
 
     /// <summary>Contributor observations or owner mappings are incomplete in at least one capture.</summary>
     IncompleteContributorCoverage,
+
+    /// <summary>Only one capture sampled GPU work.</summary>
+    GpuTimingDiffers,
+
+    /// <summary>GPU observations were lost independently of CPU recording.</summary>
+    IncompleteGpuCoverage,
 }
 
 /// <summary>The boundary and thread of an entry without a retained completion.</summary>
@@ -163,6 +169,9 @@ internal sealed record FrameTimingComparisonMetadata(
 
     /// <summary>Gets bounded contributor evidence when captured, independent of Summary coverage.</summary>
     internal FrameTimingDetailProjection? Details { get; init; }
+
+    /// <summary>Gets the bounded GPU submissions and status at cutoff, if requested.</summary>
+    internal FrameTimingGpu? Gpu { get; init; }
 }
 
 /// <summary>The immutable comparison input for one capture.</summary>

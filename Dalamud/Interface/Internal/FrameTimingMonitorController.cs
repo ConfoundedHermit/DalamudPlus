@@ -233,10 +233,11 @@ internal sealed class FrameTimingMonitorController
     /// <param name="expectedCyclesPerSecond">The callback rate used to plan timed storage, independent of the analysis target.</param>
     /// <param name="automaticExportPath">Optional destination to validate and bind to this timed run before arming.</param>
     /// <param name="details">Contributor groups to record during this capture only.</param>
+    /// <param name="gpuTiming">Whether to sample D3D11 command ranges in this capture.</param>
     internal void StartCapture(
         TimeSpan leadIn, TimeSpan? duration, double targetRate, FrameTimingCaptureNotes notes,
         int expectedCyclesPerSecond = FrameTimingCaptureLimits.DefaultPlanningCyclesPerSecond, string? automaticExportPath = null,
-        DetailGroup details = DetailGroup.None)
+        DetailGroup details = DetailGroup.None, bool gpuTiming = false)
     {
         if (this.HasCaptureWork || this.IsComparingCaptures)
             return;
@@ -247,7 +248,7 @@ internal sealed class FrameTimingMonitorController
             try
             {
                 var settings = FrameTimingCaptureSettings.FromRuntime(targetRate, this.getOverlaySource());
-                var options = new FrameTimingCaptureOptions(leadIn, duration, settings, notes) { Details = details };
+                var options = new FrameTimingCaptureOptions(leadIn, duration, settings, notes) { Details = details, GpuTiming = gpuTiming };
                 if (!this.recorder.TryPrepareCapture(options, automaticExportPath, out var prepared, out var error))
                     return error ?? "Capture could not start.";
 

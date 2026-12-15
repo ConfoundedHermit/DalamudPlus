@@ -5,9 +5,11 @@ using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.Internal;
@@ -150,7 +152,7 @@ public partial class SecondaryViewportPresentationTests
             using var presentation = new SynchronousPresent(viewport);
             var texture = new ViewportTextureWrap(new() { ViewportId = id, KeepTransparency = true }, null, null, default);
             var copy = typeof(ViewportTextureWrap).GetMethod("UpdateFromBackBuffer", PrivateInstance)!
-                .CreateDelegate<Func<nint, bool>>(texture);
+                .CreateDelegate<Func<nint, IImGuiBackend, bool>>(texture);
             try
             {
                 var records = CaptureOptionalWork(DetailGroup.Secondary | DetailGroup.Readback, () =>
@@ -158,8 +160,8 @@ public partial class SecondaryViewportPresentationTests
                     fixture.Backend.Step();
                     presentation.Failure?.Throw();
                     Assert.Equal(1, presentation.PresentCalls);
-                    Assert.True(fixture.Backend.TryReadViewportBackBuffer(id, buffer => Assert.True(copy(buffer))));
-                    Assert.True(fixture.Backend.TryReadViewportBackBuffer(id, buffer => Assert.False(copy(buffer))));
+                    Assert.True(fixture.Backend.TryReadViewportBackBuffer(id, buffer => Assert.True(copy(buffer, fixture.Backend))));
+                    Assert.True(fixture.Backend.TryReadViewportBackBuffer(id, buffer => Assert.False(copy(buffer, fixture.Backend))));
 
                     var manager = (InterfaceManager)RuntimeHelpers.GetUninitializedObject(typeof(InterfaceManager));
                     GC.SuppressFinalize(manager);
@@ -205,8 +207,77 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
+    [Fact]
+    public void GpuTimingIdentifiesDirectReplaysAndLiveViewportCopiesAcrossResize()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var backend = fixture.Backend;
+            backend.Step();
+            backend.Step();
+            using var pipeline = fixture.BindPipelineState();
+            var id = ImGui.GetPlatformIO().Viewports[1].ID;
+            var texture = new ViewportTextureWrap(new() { ViewportId = id, KeepTransparency = true }, null, null, default);
+            var copy = typeof(ViewportTextureWrap).GetMethod("UpdateFromBackBuffer", PrivateInstance)!
+                .CreateDelegate<Func<nint, IImGuiBackend, bool>>(texture);
+            var calls = 0;
+            DrawCallback draw = (_, _) => calls++;
+            var address = Marshal.GetFunctionPointerForDelegate(draw);
+            backend.BuildUi += () => AddCallback(NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport())), address, 1);
+
+            try
+            {
+                // Exercise a full sampling rotation on each side of a resize. The copy reads a live
+                // secondary target, even when it follows the second replay of one main snapshot.
+                const int steps = 112;
+                var details = CaptureOptionalWork(FrameTimingGpu.RequiredGroups, () =>
+                {
+                    for (var i = 0; i < steps; i++)
+                    {
+                        if (i == steps / 2)
+                        {
+                            using var resize = backend.BeginResize();
+                            backend.OnPreResize();
+                            backend.OnPostResize(160, 100);
+                        }
+
+                        backend.Step();
+                        backend.Render();
+                        backend.Render();
+                        Assert.True(backend.TryReadViewportBackBuffer(id, buffer => copy(buffer, backend)));
+                    }
+                }, gpuTiming: true);
+
+                Assert.Equal(steps * 2, calls);
+                pipeline.AssertRestored();
+                var gpu = Assert.IsType<FrameTimingGpu>(FrameTimingRecorder.Instance.FrozenCapture!.Gpu);
+                Assert.NotEmpty(gpu.Records);
+                Assert.Equal(steps, details.Count(row => row.Phase == DetailPhase.ViewportCopy && row.Target == id));
+                if (!gpu.Records.Any(row => row.Status == FrameTimingGpuStatus.Unsupported))
+                {
+                    Assert.Equal(2, gpu.Records.Select(row => row.Generation).Distinct().Count());
+                    Assert.Contains(gpu.Records, row => row is { Phase: DetailPhase.MainReplay, Pass: DetailPass.Direct, SnapshotId: > 0 });
+                    Assert.Contains(gpu.Records, row => row is { Phase: DetailPhase.CustomCallback, Pass: DetailPass.Direct, SnapshotId: > 0 });
+                    Assert.Contains(gpu.Records, row => row is { Phase: DetailPhase.ViewportCopy, SnapshotId: 0, StepId: 0 });
+                }
+
+                backend.Render();
+                Assert.Equal((steps * 2) + 1, calls);
+                pipeline.AssertRestored();
+                Assert.Same(gpu, FrameTimingRecorder.Instance.FrozenCapture!.Gpu);
+            }
+            finally
+            {
+                GC.KeepAlive(draw);
+                ((IDeferredDisposable)texture).RealDispose();
+                GC.SuppressFinalize(texture);
+            }
+        });
+    }
+
     private static ImmutableArray<DetailRecord> CaptureOptionalWork(
-        DetailGroup groups, Action work, string? automaticExportPath = null)
+        DetailGroup groups, Action work, string? automaticExportPath = null, bool gpuTiming = false)
     {
         var recorder = FrameTimingRecorder.Instance;
         var alreadyEnabled = recorder.IsEnabled;
@@ -218,6 +289,7 @@ public partial class SecondaryViewportPresentationTests
                 new(60, FrameTimingSource.DxgiPresent, false, false, "test", null, null), new("", "", false))
             {
                 Details = groups,
+                GpuTiming = gpuTiming,
             };
             Assert.True(recorder.TryStartCapture(options, out var error, automaticExportPath: automaticExportPath), error);
             work();

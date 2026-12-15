@@ -15,7 +15,7 @@ namespace Dalamud.Utility.Timing;
 /// <summary>A versioned, streaming capture file for recorder exports and saved comparisons.</summary>
 internal static partial class FrameTimingCaptureFile
 {
-    /// <summary>The collector provenance of captures exported by this build.</summary>
+    /// <summary>The CPU collector, unchanged for captures with GPU timing off.</summary>
     internal const int CollectorVersion = 5;
 
     /// <summary>The aggregate byte limit for an imported capture.</summary>
@@ -24,10 +24,12 @@ internal static partial class FrameTimingCaptureFile
     /// All 655,360 timing rows, 4,096 lead-in rows, the loss, the signature and a full 64 Ki-character
     /// UTF-8 header fit below 403 MiB. Collector 5 adds at most 655,360 detail records encoded in
     /// 1,280 base64 blocks, plus 512 bounded owner labels (under 78 MiB together).
+    /// Collector 6 adds up to 8,192 GPU rows including 128 poll ticks each (under 28 MiB).
     /// The import limit also applies to unknown collectors.
     /// </remarks>
     internal const long MaximumFileBytes = 512L * 1024 * 1024;
 
+    private const int GpuCollectorVersion = 6;
     private const string Signature = "Dalamud Frame Timing Capture 1";
     private const int MetricVersion = 1;
     private const int MaximumRecordCount = FrameTimingCaptureLimits.MaximumRecords;
@@ -46,6 +48,11 @@ internal static partial class FrameTimingCaptureFile
         MaxDepth = 16,
         Converters = { new DeclaredEnumNameConverterFactory() },
     };
+
+    /// <summary>Returns the version of the selected collector for both frozen and exported captures.</summary>
+    /// <param name="capture">The capture to inspect.</param>
+    /// <returns>The CPU collector version or the version that adds GPU observations.</returns>
+    internal static int VersionFor(FrameTimingFrozenCapture capture) => capture.Options.GpuTiming ? GpuCollectorVersion : CollectorVersion;
 
     /// <summary>Streams the capture to a sibling temporary file, then publishes it without replacing an existing file.</summary>
     /// <remarks>Call on a background worker while holding an export lease.</remarks>
@@ -71,7 +78,7 @@ internal static partial class FrameTimingCaptureFile
 
         var header = new CaptureHeader(
             MetricVersion,
-            CollectorVersion,
+            VersionFor(capture),
             options,
             capture.StopReason,
             capture.Qualification,
@@ -94,7 +101,8 @@ internal static partial class FrameTimingCaptureFile
             summary.CadenceUncertainFromTick,
             cadenceUncertainty,
             !summary.ReadValidated && summary.CompletionReadValidated ? true : null,
-            DetailHeader.FromCapture(capture));
+            DetailHeader.FromCapture(capture),
+            GpuHeader.FromCapture(capture));
         ValidateHeader(header);
 
         var temporaryCreated = false;
@@ -138,6 +146,12 @@ internal static partial class FrameTimingCaptureFile
                         WriteLine(owner);
 
                     WriteDetailBlocks(details.Records, WriteLine);
+                }
+
+                if (capture.Gpu is { } gpu)
+                {
+                    foreach (ref readonly var record in gpu.Records.AsSpan())
+                        WriteLine(record);
                 }
 
                 stream.Flush(flushToDisk: true);
@@ -266,6 +280,11 @@ internal static partial class FrameTimingCaptureFile
         }
 
         var details = ReadDetails(lines, header, out var detailIndex, cancellationToken);
+        var gpu = ReadGpu(lines, header, details, detailIndex);
+        // Only the linked contributor projections still need the validation index.
+        if (details is null || (details.Groups & (DetailGroup.Queue | DetailGroup.Retirement | DetailGroup.Secondary)) == 0)
+            detailIndex = null;
+
         if (lines.TryReadLine(out _))
         {
             throw new InvalidDataException("Unexpected data after the last frame timing record.");
@@ -305,11 +324,12 @@ internal static partial class FrameTimingCaptureFile
         cancellationToken.ThrowIfCancellationRequested();
         var entryOnlyQualification = FrameTimingCaptureQualification.Analyze(
             header.ArmedTick, summary, leadInEvidence, header.LeadInCoverageComplete, legacyAnalysisCarryover: false, cancellationToken);
-        var options = details is null ? header.Options : header.Options with { Details = details.Groups };
+        var options = header.Options with { Details = details?.Groups ?? default, GpuTiming = gpu is not null };
         var capture = new FrameTimingFrozenCapture(
             options, header.StopReason, summary, header.ArmedTick, leadInEvidence, header.LeadInCoverageComplete, entryOnlyQualification)
         {
             Details = details,
+            Gpu = gpu,
         };
         if (unverifiedReplayInRange && entryOnlyQualification.Status == FrameTimingCaptureQualificationStatus.Qualified)
         {
@@ -377,7 +397,7 @@ internal static partial class FrameTimingCaptureFile
     }
 
     // Metric compatibility does not imply that this reader knows a collector's evidence rules.
-    private static bool SupportsCollectorValidation(int collectorVersion) => collectorVersion is >= 1 and <= CollectorVersion;
+    private static bool SupportsCollectorValidation(int collectorVersion) => collectorVersion is >= 1 and <= GpuCollectorVersion;
 
     private static void ValidateHeader(CaptureHeader header)
     {
@@ -408,6 +428,10 @@ internal static partial class FrameTimingCaptureFile
         }
 
         header.Details?.Validate(header);
+        if ((header.CollectorVersion == GpuCollectorVersion) != (header.Gpu is not null))
+            throw new InvalidDataException("GPU metadata does not match the capture collector.");
+
+        header.Gpu?.Validate(header);
         if (header.CadenceUncertainty is { } bounds)
         {
             if (bounds.Length == 0 || header.CadenceUncertainFromTick is not null || header.CadenceReadValidated != true)
@@ -1114,7 +1138,8 @@ internal static partial class FrameTimingCaptureFile
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? CadenceUncertainFromTick = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FrameTimingCadenceBound[]? CadenceUncertainty = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? CompletionReadValidated = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DetailHeader? Details = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DetailHeader? Details = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GpuHeader? Gpu = null);
 
     private sealed class DeclaredEnumNameConverterFactory : JsonConverterFactory
     {

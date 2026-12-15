@@ -43,18 +43,28 @@ public partial class FrameTimingCaptureTests
     }
 
     [Theory]
-    [InlineData((int)FrameTimingCaptureStopReason.Deadline, true)]
-    [InlineData((int)FrameTimingCaptureStopReason.Deadline, false)]
-    [InlineData((int)FrameTimingCaptureStopReason.Disabled, false)]
-    [InlineData((int)FrameTimingCaptureStopReason.Shutdown, false)]
-    public async Task AutomaticExportPreservesGpuProgressWithoutWaitingForTheGraphicsOwner(int stopReason, bool missingEnd)
+    [InlineData((int)FrameTimingCaptureStopReason.Deadline, true, false)]
+    [InlineData((int)FrameTimingCaptureStopReason.Deadline, false, false)]
+    [InlineData((int)FrameTimingCaptureStopReason.Disabled, false, false)]
+    [InlineData((int)FrameTimingCaptureStopReason.Shutdown, false, false)]
+    [InlineData((int)FrameTimingCaptureStopReason.Deadline, true, true)]
+    [InlineData((int)FrameTimingCaptureStopReason.Deadline, false, true)]
+    [InlineData((int)FrameTimingCaptureStopReason.Disabled, false, true)]
+    [InlineData((int)FrameTimingCaptureStopReason.Shutdown, false, true)]
+    public async Task AutomaticExportPreservesGpuProgressWithoutWaitingForTheGraphicsOwner(int stopReason, bool missingEnd, bool sanitize)
     {
         var reason = (FrameTimingCaptureStopReason)stopReason;
         var directory = Directory.CreateTempSubdirectory("gpu-deadline-");
         var path = Path.Combine(directory.FullName, "blocked.frametime");
         var clock = new CaptureClock();
         var recorder = new FrameTimingRecorder(capacity: 16, captureCapacity: 32, captureClock: clock);
-        var options = ManualOptions with { Duration = TimeSpan.FromSeconds(60), Details = FrameTimingGpu.RequiredGroups, GpuTiming = true };
+        var options = ManualOptions with
+        {
+            Duration = TimeSpan.FromSeconds(60),
+            Details = FrameTimingGpu.RequiredGroups,
+            GpuTiming = true,
+            Sanitize = sanitize,
+        };
         Assert.True(recorder.SetEnabled(true));
         Assert.True(recorder.TryStartCapture(options, out var error, automaticExportPath: path), error);
         clock.AdvanceTo(59250);
@@ -110,8 +120,9 @@ public partial class FrameTimingCaptureTests
 
             Assert.Null(recorder.AutomaticExport?.Error);
             var before = File.ReadAllBytes(path);
-            var saved = FrameTimingCaptureFile.Read(path, timeout.Token).Capture;
-            CheckEvidence(saved);
+            var document = FrameTimingCaptureFile.Read(path, timeout.Token);
+            Assert.Equal(sanitize, document.IsSanitized);
+            CheckEvidence(document.Capture, sanitize);
             var frozen = recorder.FrozenCapture;
             if (reason == FrameTimingCaptureStopReason.Shutdown)
                 Assert.Null(frozen);
@@ -129,10 +140,11 @@ public partial class FrameTimingCaptureTests
             if (frozen is not null)
                 CheckEvidence(frozen);
 
-            void CheckEvidence(FrameTimingFrozenCapture capture)
+            void CheckEvidence(FrameTimingFrozenCapture capture, bool sanitized = false)
             {
+                var offset = sanitized ? 999 : 0;
                 Assert.Equal(reason, capture.StopReason);
-                Assert.Equal(cutoff, capture.Summary.CutoffTick);
+                Assert.Equal(cutoff - offset, capture.Summary.CutoffTick);
                 Assert.True(capture.Summary.CoverageComplete);
                 var replay = Assert.Single(capture.Details!.Records, row => row.Phase == DetailPhase.MainReplay);
                 Assert.Equal(missingEnd ? DetailResult.Unknown : DetailResult.Completed, replay.Result);
@@ -140,11 +152,12 @@ public partial class FrameTimingCaptureTests
                 var query = Assert.Single(gpu.Records);
                 Assert.Equal(replay.Id, query.OperationId);
                 Assert.Equal(1, query.SnapshotId);
-                Assert.Equal(owner, query.ThreadId);
-                Assert.Equal(59250, query.IssueTick);
-                Assert.Equal(missingEnd ? 0 : 59300, query.EndTick);
-                Assert.Equal(missingEnd ? 0 : 59400, query.LastPollTick);
-                Assert.Equal(!missingEnd && reason == FrameTimingCaptureStopReason.Deadline ? 59500 : 0, query.OpenPollTick);
+                Assert.Equal(sanitized ? 1 : owner, query.ThreadId);
+                Assert.Equal(replay.ThreadId, query.ThreadId);
+                Assert.Equal(59250 - offset, query.IssueTick);
+                Assert.Equal(missingEnd ? 0 : 59300 - offset, query.EndTick);
+                Assert.Equal(missingEnd ? 0 : 59400 - offset, query.LastPollTick);
+                Assert.Equal(!missingEnd && reason == FrameTimingCaptureStopReason.Deadline ? 59500 - offset : 0, query.OpenPollTick);
                 Assert.Equal(missingEnd ? FrameTimingGpuStatus.Partial : FrameTimingGpuStatus.Pending, query.Status);
                 Assert.Equal(0, query.ResultTick);
                 Assert.Null(query.Milliseconds);

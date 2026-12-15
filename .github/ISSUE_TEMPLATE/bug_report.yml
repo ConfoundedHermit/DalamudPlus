@@ -77,3 +77,10 @@ body:
     attributes:
       label: Logs, screenshots, or other evidence
       description: Attach relevant Dalamud/launcher logs, error details, screenshots, or a short recording. Note the time of the problem and remove personal information before uploading.
+
+  - type: markdown
+    attributes:
+      value: |
+        If a maintainer requests a frame timing capture, open `/xlframetimes` and select **Captures → Sanitize captures** before starting. For plugin diagnosis, enable **Plugin Draw and Update** under **Contributor probes**. For cadence alone, Summary with probes off is enough. To share an existing collector 5 or 6 file, use **Inspect → Export sanitized copy**.
+
+        Open the saved copy in **Inspect** and check the **Sanitized v1** label, build and plugin names before sharing. Recipients need an updated Phase 6 reader. The copy omits user notes, machine details, local build timestamps and custom build text. It keeps the qualification explanation, Dalamud version, recognized release tags, Git hashes and plugin names for recorded work. A unique revision can identify a private build. Clock frequencies, probes and timing patterns can link runs. Filenames, logs and screenshots can still contain identifying information.

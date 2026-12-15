@@ -21,39 +21,45 @@ internal static partial class FrameTimingCaptureFile
         while (records.Count < info.RecordCount)
         {
             var row = ReadLine<FrameTimingGpuRecord>(lines);
-            if (row.Id <= lastId || row.Generation <= 0 || row.OperationId <= 0 ||
-                row.StepId < 0 || row.SnapshotId < 0 || row.ThreadId <= 0 || row.Owner < -3 || row.Owner > details.Owners.Length ||
-                row.Phase is not (DetailPhase.MainReplay or DetailPhase.LayerDraw or DetailPhase.CustomCallback or
-                                  DetailPhase.CompositeLayer or DetailPhase.UnmapGeometry or DetailPhase.Blur or DetailPhase.ViewportCopy))
-                throw new InvalidDataException("Invalid GPU submission identity.");
-
-            ValidateGpuProgress(in row, header);
-
-            // Completed lead-in operations and evicted contributors can be absent. When retained,
-            // match the issuing invocation, never the callback that happened to poll the result.
-            if (index.TryGetValue(row.OperationId, out var position))
-            {
-                ref readonly var operation = ref details.Records.ItemRef(position);
-                if (operation.Phase != row.Phase || operation.ThreadId != row.ThreadId || operation.StartTick > row.IssueTick ||
-                    (operation.EndTick != 0 && operation.EndTick < row.IssueTick) ||
-                    (row.Owner > 0 && operation.Owner != row.Owner) ||
-                    (operation.Phase != DetailPhase.MainReplay && operation.Pass != DetailPass.Unknown && operation.Pass != row.Pass) ||
-                    (operation.SnapshotId != 0 && row.SnapshotId != 0 && operation.SnapshotId != row.SnapshotId))
-                    throw new InvalidDataException("GPU submission disagrees with its issuing operation.");
-            }
-
-            if (row.StepId != 0 && index.TryGetValue(row.StepId, out var stepPosition))
-            {
-                ref readonly var step = ref details.Records.ItemRef(stepPosition);
-                if (step.Phase != DetailPhase.Step || (row.SnapshotId != 0 && step.SnapshotId != row.SnapshotId))
-                    throw new InvalidDataException("GPU submission disagrees with its publishing Step.");
-            }
-
+            ValidateGpuRow(row, lastId, header, details, index, null);
             records.Add(row);
             lastId = row.Id;
         }
 
         return new(header.SessionId, header.StartTick, header.CutoffTick, header.ClockFrequency, info.Dropped, records.MoveToImmutable());
+    }
+
+    private static void ValidateGpuRow(
+        in FrameTimingGpuRecord row, long lastId, CaptureHeader header,
+        FrameTimingDetails details, Dictionary<long, int> index, Sanitization? mapping)
+    {
+        if (row.Id <= lastId || row.Generation <= 0 || row.OperationId <= 0 ||
+            row.StepId < 0 || row.SnapshotId < 0 || row.ThreadId <= 0 || row.Owner < -3 || row.Owner > header.Details!.OwnerCount ||
+            row.Phase is not (DetailPhase.MainReplay or DetailPhase.LayerDraw or DetailPhase.CustomCallback or
+                              DetailPhase.CompositeLayer or DetailPhase.UnmapGeometry or DetailPhase.Blur or DetailPhase.ViewportCopy))
+            throw new InvalidDataException("Invalid GPU submission identity.");
+
+        ValidateGpuProgress(in row, header);
+
+        // Completed lead-in operations and evicted contributors can be absent. When retained,
+        // match the issuing invocation, never the callback that happened to poll the result.
+        if (index.TryGetValue(row.OperationId, out var position))
+        {
+            var operation = DetailAt(details.Records, position, mapping);
+            if (operation.Phase != row.Phase || operation.ThreadId != row.ThreadId || operation.StartTick > row.IssueTick ||
+                (operation.EndTick != 0 && operation.EndTick < row.IssueTick) ||
+                (row.Owner > 0 && operation.Owner != row.Owner) ||
+                (operation.Phase != DetailPhase.MainReplay && operation.Pass != DetailPass.Unknown && operation.Pass != row.Pass) ||
+                (operation.SnapshotId != 0 && row.SnapshotId != 0 && operation.SnapshotId != row.SnapshotId))
+                throw new InvalidDataException("GPU submission disagrees with its issuing operation.");
+        }
+
+        if (row.StepId != 0 && index.TryGetValue(row.StepId, out var stepPosition))
+        {
+            var step = DetailAt(details.Records, stepPosition, mapping);
+            if (step.Phase != DetailPhase.Step || (row.SnapshotId != 0 && step.SnapshotId != row.SnapshotId))
+                throw new InvalidDataException("GPU submission disagrees with its publishing Step.");
+        }
     }
 
     private static void ValidateGpuProgress(in FrameTimingGpuRecord row, CaptureHeader header)

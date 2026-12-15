@@ -231,21 +231,29 @@ public partial class FrameTimingCaptureTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task TimedExportPublishesAndReopensWhileCallbackRemainsBlocked(bool rendering)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task TimedExportPublishesAndReopensWhileCallbackRemainsBlocked(bool rendering, bool sanitize)
     {
         var directory = Directory.CreateTempSubdirectory("dalamud-recovery-");
         var path = Path.Combine(directory.FullName, "blocked.frametime");
         var clock = new CaptureClock();
         var recorder = new FrameTimingRecorder(captureCapacity: 32, captureClock: clock);
         Assert.True(recorder.SetEnabled(true));
-        var timed = ManualOptions with { Duration = TimeSpan.FromSeconds(60) };
+        var timed = ManualOptions with
+        {
+            Duration = TimeSpan.FromSeconds(60),
+            Details = sanitize ? DetailGroup.Core : DetailGroup.None,
+            Sanitize = sanitize,
+        };
         Assert.True(recorder.TryStartCapture(timed, out var error, automaticExportPath: path), error);
         var start = recorder.CaptureStatus!.Value.StartTick;
         var source = rendering ? FrameTimingSource.DxgiPresent : FrameTimingSource.FrameworkUpdate;
         var span = rendering ? FrameTimingSpan.OverlayCallback : FrameTimingSpan.FrameworkUpdate;
         clock.AdvanceTo(start + 1000);
+        var firstThread = Environment.CurrentManagedThreadId;
         recorder.Begin(source, span, out _).End();
         clock.AdvanceTo(start + 58000);
         var entered = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -253,14 +261,27 @@ public partial class FrameTimingCaptureTests
         var held = Task.Factory.StartNew(() =>
         {
             var root = recorder.Begin(source, span, out _);
+            if (rendering && sanitize)
+                _ = root.CreateSnapshot(start + 10); // An earlier snapshot that never entered the capture.
             var snapshot = rendering ? root.CreateSnapshot(start + 500) : default;
             var entry = rendering ? RecordEntry(recorder, root, snapshot) : default;
+            var detail = rendering && sanitize ? FrameTimingDetail.BeginReplay(entry, snapshot) : default;
             var replay = rendering ? root.Begin(FrameTimingSpan.MainReplay) : default;
+            // Without a local detail scope these probes would fall back to another test's singleton recorder.
+            var child = default(DetailScope);
+            if (sanitize)
+            {
+                child = rendering
+                            ? FrameTimingDetail.Begin(DetailPhase.CustomCallback, DetailGroup.Renderer, DetailPass.Direct, target: 0x12345678)
+                            : FrameTimingDetail.BeginPlugin(DetailPhase.PluginUpdateHandler, new("Freeze probe Ω", 710));
+            }
+
             entered.SetResult(Environment.CurrentManagedThreadId);
             if (!release.Wait(Timeout + Timeout))
                 throw new TimeoutException("Test cleanup did not release the blocked callback.");
+            child.End();
             if (rendering)
-                replay.EndReplay(entry, snapshot, start + 58000, FrameTimingOutcome.Completed);
+                replay.EndReplay(entry, snapshot, start + 58000, FrameTimingOutcome.Completed, detail);
             root.End();
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
@@ -274,20 +295,52 @@ public partial class FrameTimingCaptureTests
 
             Assert.Null(recorder.AutomaticExport.Error);
             var frozen = await WaitForFrozenAsync(recorder);
-            var saved = FrameTimingCaptureFile.Read(path, timeout.Token).Capture;
+            var document = FrameTimingCaptureFile.Read(path, timeout.Token);
+            Assert.Equal(sanitize, document.IsSanitized);
+            var saved = document.Capture;
             Assert.Equal(FrameTimingCaptureStopReason.Deadline, saved.StopReason);
-            Assert.Equal(start + 60000, saved.Summary.CutoffTick);
-            Assert.Equal(frozen.Recovery, saved.Recovery);
+            Assert.Equal((sanitize ? 1 : start) + 60000, saved.Summary.CutoffTick);
+            var savedThread = sanitize ? (thread < firstThread ? 1 : 2) : thread;
+            if (sanitize)
+            {
+                var phase = rendering ? DetailPhase.CustomCallback : DetailPhase.PluginUpdateHandler;
+                var original = Assert.Single(frozen.Details!.Records, row => row.Phase == phase);
+                Assert.Equal(thread, original.ThreadId);
+                Assert.Equal(rendering ? 2 : 0, original.SnapshotId);
+                var child = Assert.Single(saved.Details!.Records, row => row.Phase == phase);
+                Assert.Equal(savedThread, child.ThreadId);
+                Assert.Equal(0, child.EndTick);
+                Assert.Equal(DetailResult.Unknown, child.Result);
+                Assert.Equal(2000, saved.Summary.CutoffTick - child.StartTick);
+                var parent = Assert.Single(saved.Details.Records, row => row.Id == child.ParentId);
+                Assert.Equal(rendering ? DetailPhase.MainReplay : DetailPhase.FrameworkUpdate, parent.Phase);
+                Assert.Equal(child.SnapshotId, parent.SnapshotId);
+                Assert.Equal(rendering ? 1 : 0, child.SnapshotId);
+                Assert.Contains(saved.Recovery.Operations, operation => operation.OperationId == parent.Link);
+                if (rendering)
+                    Assert.Equal(1u, child.Target);
+                else
+                {
+                    Assert.Equal(1, child.Owner);
+                    Assert.Equal(new DetailOwner("Freeze probe Ω", 710), Assert.Single(frozen.Details.Owners));
+                    Assert.Equal(new DetailOwner("Freeze probe Ω", 1), Assert.Single(saved.Details.Owners));
+                }
+            }
+            else
+            {
+                Assert.Equal(frozen.Recovery, saved.Recovery);
+            }
+
             var operations = saved.Recovery.Operations;
             Assert.Equal(rendering ? 2 : 1, operations.Length);
             var callback = Assert.Single(operations, operation => operation.Span == span);
-            Assert.Equal(thread, callback.ThreadId);
+            Assert.Equal(savedThread, callback.ThreadId);
             Assert.Equal(2000, callback.MillisecondsToCutoff);
             Assert.False(callback.CompletionUnknown);
             if (rendering)
             {
                 var renderer = Assert.Single(operations, operation => operation.Span == FrameTimingSpan.CaptureReplayEntry);
-                Assert.Equal(thread, renderer.ThreadId);
+                Assert.Equal(savedThread, renderer.ThreadId);
                 Assert.Equal(callback.OperationId, renderer.ParentOperationId);
                 Assert.Equal(1L, renderer.SnapshotId);
                 Assert.False(renderer.CompletionUnknown);

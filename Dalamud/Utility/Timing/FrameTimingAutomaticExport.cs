@@ -8,17 +8,17 @@ namespace Dalamud.Utility.Timing;
 /// <summary>One timed capture's local export request and eventual result. Never part of the file header.</summary>
 /// <param name="CaptureId">The recorder identity assigned when arming.</param>
 /// <param name="Path">The absolute destination resolved before arming.</param>
+/// <param name="Sanitize">Whether this run requires sanitized output.</param>
 /// <param name="Error">The failure message, if any.</param>
 /// <param name="IsCompleted">Whether the request has succeeded or failed.</param>
-internal sealed record FrameTimingAutomaticExport(long CaptureId, string Path, string? Error = null, bool IsCompleted = false)
+internal sealed record FrameTimingAutomaticExport(long CaptureId, string Path, bool Sanitize, string? Error = null, bool IsCompleted = false)
 {
     private const int MaximumPathLength = 4096;
-    private const int MaximumErrorLength = 1024;
 
-    /// <summary>Checks the destination on the start worker without creating or reserving the final file.</summary>
+    /// <summary>Rejects invalid names and existing paths before processing the capture on the worker.</summary>
     /// <param name="destination">The path supplied by the operator.</param>
-    /// <returns>The absolute path to bind to this run.</returns>
-    internal static string ResolveDestination(string destination)
+    /// <returns>The absolute path. The final move still checks for racing creators.</returns>
+    internal static string ResolveNewPath(string destination)
     {
         if (string.IsNullOrWhiteSpace(destination) || destination.Length > MaximumPathLength)
             throw new ArgumentException("Choose a file path of at most 4096 characters.");
@@ -30,8 +30,17 @@ internal sealed record FrameTimingAutomaticExport(long CaptureId, string Path, s
             throw new ArgumentException("Choose a valid capture file name.");
 
         if (FilePath.Exists(path))
-            throw new IOException("The destination already exists. Choose a new file name.");
+            throw new IOException("The destination already exists.", FrameTimingCaptureFailure.FileExists);
 
+        return path;
+    }
+
+    /// <summary>Checks the destination on the start worker without creating or reserving the final file.</summary>
+    /// <param name="destination">The path supplied by the operator.</param>
+    /// <returns>The absolute path to bind to this run.</returns>
+    internal static string ResolveDestination(string destination)
+    {
+        var path = ResolveNewPath(destination);
         var directory = FilePath.GetDirectoryName(path);
         if (!Directory.Exists(directory))
             throw new DirectoryNotFoundException("Choose an existing directory for the capture.");
@@ -40,15 +49,6 @@ internal sealed record FrameTimingAutomaticExport(long CaptureId, string Path, s
         var temporary = FilePath.Combine(directory, $".frametime-{Guid.NewGuid():N}.tmp");
         using var probe = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
         return path;
-    }
-
-    /// <summary>Bounds the diagnostic retained for the monitor.</summary>
-    /// <param name="exception">The setup or export failure.</param>
-    /// <returns>A single bounded error for this run.</returns>
-    internal static string DescribeFailure(Exception exception)
-    {
-        var message = $"Automatic capture export failed. {exception.Message}";
-        return message.Length <= MaximumErrorLength ? message : message[..(MaximumErrorLength - 1)] + "…";
     }
 
     private static bool IsDeviceName(string name)

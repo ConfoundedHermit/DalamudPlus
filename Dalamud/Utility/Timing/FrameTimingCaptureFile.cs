@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -59,9 +60,116 @@ internal static partial class FrameTimingCaptureFile
     /// <param name="destinationPath">The requested path to a new capture file.</param>
     /// <param name="capture">The frozen capture.</param>
     /// <param name="notes">Optional notes entered after the capture. They do not change its automated qualification.</param>
-    internal static void Write(string destinationPath, FrameTimingFrozenCapture capture, FrameTimingCaptureNotes? notes = null)
+    /// <param name="sanitize">Request a shareable copy. A capture armed with sanitization always uses it.</param>
+    internal static void Write(
+        string destinationPath, FrameTimingFrozenCapture capture, FrameTimingCaptureNotes? notes = null,
+        bool sanitize = false) =>
+        WriteCore(destinationPath, capture, notes, sanitize || capture.Options.Sanitize, default, default);
+
+    /// <summary>Reads a bounded file and reconstructs the same summary used by the live monitor.</summary>
+    /// <param name="path">The capture file.</param>
+    /// <returns>The frozen capture, its collector version, and whether collector-specific validation was skipped.</returns>
+    internal static FrameTimingCaptureDocument Read(string path) => Read(path, CancellationToken.None);
+
+    /// <summary>Reads a bounded file and reconstructs the same summary used by the live monitor.</summary>
+    /// <param name="path">The capture file.</param>
+    /// <param name="cancellationToken">A request to stop between file operations and validation steps.</param>
+    /// <returns>The frozen capture, its collector version, and whether collector-specific validation was skipped.</returns>
+    internal static FrameTimingCaptureDocument Read(string path, CancellationToken cancellationToken)
     {
-        var path = Path.GetFullPath(destinationPath);
+        using var stream = OpenCapture(path, cancellationToken);
+        return ReadFromStream(stream, cancellationToken);
+    }
+
+    /// <summary>Validates the complete input and fingerprints exactly the bytes consumed by the reader.</summary>
+    /// <param name="path">The inspected file.</param>
+    /// <param name="cancellationToken">The inspection request.</param>
+    /// <returns>The document and an in-memory fingerprint for a subsequent conversion.</returns>
+    internal static (FrameTimingCaptureDocument Document, byte[] Digest) ReadForInspection(string path, CancellationToken cancellationToken)
+    {
+        using var stream = OpenCapture(path, cancellationToken);
+        using var hash = SHA256.Create();
+        var document = ReadCore(stream, cancellationToken, projectDetails: true, hash);
+        return (document, hash.Hash!);
+    }
+
+    /// <summary>Reopens a fully inspected original and converts that same validated input to a new file.</summary>
+    /// <param name="sourcePath">The absolute path used during inspection.</param>
+    /// <param name="digest">The fingerprint returned by inspection.</param>
+    /// <param name="destinationPath">A new destination.</param>
+    /// <param name="cancellationToken">The conversion request.</param>
+    /// <param name="shutdown">Recorder shutdown, checked directly even if linked callbacks are delayed.</param>
+    internal static void ConvertToSanitized(
+        string sourcePath, byte[] digest, string destinationPath, CancellationToken cancellationToken, CancellationToken shutdown = default)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shutdown);
+        linked.Token.ThrowIfCancellationRequested();
+        var destination = FrameTimingAutomaticExport.ResolveDestination(destinationPath);
+        using var stream = OpenCapture(sourcePath, linked.Token);
+        using var hash = SHA256.Create();
+        FrameTimingCaptureDocument document;
+        try
+        {
+            document = ReadCore(stream, linked.Token, projectDetails: false, hash);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or DecoderFallbackException or OverflowException)
+        {
+            throw new FrameTimingSourceChangedException();
+        }
+
+        if (!document.CanSanitize || !CryptographicOperations.FixedTimeEquals(hash.Hash!, digest))
+            throw new FrameTimingSourceChangedException();
+
+        WriteCore(destination, document.Capture, null, true, cancellationToken, shutdown);
+    }
+
+    /// <summary>Loads a capture from a seekable stream without taking ownership of it.</summary>
+    /// <param name="stream">The stream, positioned at the start of the capture.</param>
+    /// <param name="cancellationToken">A request to stop between file operations and validation steps.</param>
+    /// <returns>The frozen capture, its collector version, and whether collector-specific validation was skipped.</returns>
+    internal static FrameTimingCaptureDocument ReadFromStream(Stream stream, CancellationToken cancellationToken = default) =>
+        ReadCore(stream, cancellationToken, projectDetails: true);
+
+    /// <summary>Retries an open or rename blocked by a Windows sharing violation, with a 150 ms retry-delay budget.</summary>
+    /// <typeparam name="T">The operation's result type.</typeparam>
+    /// <param name="operation">The file operation to attempt.</param>
+    /// <returns>The operation's result.</returns>
+    internal static T RetrySharingViolation<T>(Func<T> operation) => RetrySharingViolation(operation, CancellationToken.None);
+
+    /// <summary>Retries an open or rename blocked by a Windows sharing violation, with a 150 ms retry-delay budget.</summary>
+    /// <typeparam name="T">The operation's result type.</typeparam>
+    /// <param name="operation">The file operation to attempt.</param>
+    /// <param name="cancellationToken">A request to stop before the next attempt.</param>
+    /// <returns>The operation's result.</returns>
+    internal static T RetrySharingViolation<T>(Func<T> operation, CancellationToken cancellationToken)
+    {
+        for (var retry = 0; ; retry++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return operation();
+            }
+            catch (IOException ex) when (OperatingSystem.IsWindows() && ex.HResult == SharingViolationHResult && retry < SharingViolationRetries)
+            {
+                var delay = 10 << retry;
+                if (!cancellationToken.CanBeCanceled)
+                    Thread.Sleep(delay);
+                else if (cancellationToken.WaitHandle.WaitOne(delay))
+                    cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+    }
+
+    private static FileStream OpenCapture(string path, CancellationToken cancellationToken) =>
+        RetrySharingViolation(() => new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 32768, FileOptions.SequentialScan), cancellationToken);
+
+    private static void WriteCore(
+        string destinationPath, FrameTimingFrozenCapture capture, FrameTimingCaptureNotes? notes,
+        bool sanitize, CancellationToken cancellationToken, CancellationToken shutdown)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var path = sanitize ? FrameTimingAutomaticExport.ResolveNewPath(destinationPath) : Path.GetFullPath(destinationPath);
         var directory = Path.GetDirectoryName(path) ?? throw new ArgumentException("A capture path must name a file.", nameof(destinationPath));
         var temporaryPath = Path.Combine(directory, $".frametime-{Guid.NewGuid():N}.tmp");
         var summary = capture.Summary;
@@ -111,103 +219,106 @@ internal static partial class FrameTimingCaptureFile
             using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 32768, FileOptions.SequentialScan))
             {
                 temporaryCreated = true;
-                var newline = Utf8.GetBytes(Environment.NewLine);
-                var line = new ArrayBufferWriter<byte>(1024);
-                using var writer = new Utf8JsonWriter(line);
-                stream.Write(Utf8.GetBytes(Signature));
-                stream.Write(newline);
-                WriteLine(header);
-                foreach (var loss in summary.NonCadenceLosses)
-                {
-                    WriteLine(loss);
-                }
-
-                foreach (var loss in cadenceLosses)
-                {
-                    WriteLine(loss);
-                }
-
-                foreach (var record in capture.LeadInEvidence)
-                {
-                    WriteLine(record);
-                }
-
-                foreach (var block in summary.Records.Blocks)
-                {
-                    foreach (ref readonly var record in block.Span)
-                    {
-                        WriteLine(record);
-                    }
-                }
-
-                if (capture.Details is { } details)
-                {
-                    foreach (var owner in details.Owners)
-                        WriteLine(owner);
-
-                    WriteDetailBlocks(details.Records, WriteLine);
-                }
-
-                if (capture.Gpu is { } gpu)
-                {
-                    foreach (ref readonly var record in gpu.Records.AsSpan())
-                        WriteLine(record);
-                }
-
+                WriteRows(stream);
+                ThrowIfOversized(stream.Position);
                 stream.Flush(flushToDisk: true);
-
-                void WriteLine<T>(T data)
-                {
-                    line.ResetWrittenCount();
-                    writer.Reset();
-                    JsonSerializer.Serialize(writer, data, JsonOptions);
-                    if (line.WrittenCount > MaximumLineLength && Utf8.GetCharCount(line.WrittenSpan) > MaximumLineLength)
-                    {
-                        throw new InvalidDataException("A frame timing capture line exceeds the supported length.");
-                    }
-
-                    stream.Write(line.WrittenSpan);
-                    stream.Write(newline);
-                }
             }
 
             RetrySharingViolation(() =>
             {
+                shutdown.ThrowIfCancellationRequested();
                 File.Move(temporaryPath, path, overwrite: false);
                 return true;
-            });
+            }, cancellationToken);
             temporaryCreated = false;
         }
         finally
         {
             if (temporaryCreated)
-            {
                 TryDelete(temporaryPath);
+        }
+
+        void WriteRows(Stream stream)
+        {
+            var mapping = sanitize ? Sanitization.Create(header, capture, cancellationToken) : null;
+            var output = mapping is null ? header : mapping.ValidateOutput(capture, cadenceLosses, cancellationToken);
+
+            var newline = Utf8.GetBytes(Environment.NewLine);
+            var line = new ArrayBufferWriter<byte>(1024);
+            using var writer = new Utf8JsonWriter(line);
+            stream.Write(Utf8.GetBytes(Signature));
+            stream.Write(newline);
+            WriteLine(output);
+            foreach (var loss in summary.NonCadenceLosses)
+            {
+                WriteLine(mapping is null ? loss : mapping.Map(loss));
+            }
+
+            foreach (var loss in cadenceLosses)
+            {
+                WriteLine(mapping is null ? loss : mapping.Map(loss));
+            }
+
+            foreach (var record in capture.LeadInEvidence)
+            {
+                var row = mapping is null ? record : mapping.Map(record);
+                if (mapping is not null)
+                    ValidateRecord(row, output.ArmedTick, output.StartTick);
+                WriteLine(row);
+            }
+
+            foreach (var block in summary.Records.Blocks)
+            {
+                foreach (ref readonly var record in block.Span)
+                {
+                    var row = mapping is null ? record : mapping.Map(record);
+                    if (mapping is not null)
+                        ValidateRecord(row, output.StartTick, output.CutoffTick);
+                    WriteLine(row);
+                }
+            }
+
+            Dictionary<long, int>? index = null;
+            if (capture.Details is { } details)
+            {
+                foreach (var owner in mapping?.Owners ?? details.Owners)
+                    WriteLine(owner);
+
+                index = WriteDetailBlocks(output, details.Records, mapping, WriteLine, cancellationToken);
+            }
+
+            if (capture.Gpu is { } gpu)
+            {
+                var lastId = 0L;
+                foreach (ref readonly var record in gpu.Records.AsSpan())
+                {
+                    var row = mapping is null ? record : mapping.Map(record);
+                    if (mapping is not null)
+                        ValidateGpuRow(row, lastId, output, capture.Details!, index!, mapping);
+                    WriteLine(row);
+                    lastId = row.Id;
+                }
+            }
+
+            void WriteLine<T>(T data)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                line.ResetWrittenCount();
+                writer.Reset();
+                JsonSerializer.Serialize(writer, data, JsonOptions);
+                if (line.WrittenCount > MaximumLineLength && Utf8.GetCharCount(line.WrittenSpan) > MaximumLineLength)
+                {
+                    throw new InvalidDataException("A frame timing capture line exceeds the supported length.");
+                }
+
+                stream.Write(line.WrittenSpan);
+                stream.Write(newline);
             }
         }
     }
 
-    /// <summary>Reads a bounded file and reconstructs the same summary used by the live monitor.</summary>
-    /// <param name="path">The capture file.</param>
-    /// <returns>The frozen capture, its collector version, and whether collector-specific validation was skipped.</returns>
-    internal static FrameTimingCaptureDocument Read(string path) => Read(path, CancellationToken.None);
-
-    /// <summary>Reads a bounded file and reconstructs the same summary used by the live monitor.</summary>
-    /// <param name="path">The capture file.</param>
-    /// <param name="cancellationToken">A request to stop between file operations and validation steps.</param>
-    /// <returns>The frozen capture, its collector version, and whether collector-specific validation was skipped.</returns>
-    internal static FrameTimingCaptureDocument Read(string path, CancellationToken cancellationToken)
-    {
-        using var stream = RetrySharingViolation(
-            () => new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 32768, FileOptions.SequentialScan), cancellationToken);
-        return ReadFromStream(stream, cancellationToken);
-    }
-
-    /// <summary>Loads a capture from a seekable stream without taking ownership of it.</summary>
-    /// <param name="stream">The stream, positioned at the start of the capture.</param>
-    /// <param name="cancellationToken">A request to stop between file operations and validation steps.</param>
-    /// <returns>The frozen capture, its collector version, and whether collector-specific validation was skipped.</returns>
-    internal static FrameTimingCaptureDocument ReadFromStream(Stream stream, CancellationToken cancellationToken = default)
+    private static FrameTimingCaptureDocument ReadCore(
+        Stream stream, CancellationToken cancellationToken, bool projectDetails, SHA256? hash = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!stream.CanSeek)
@@ -217,8 +328,9 @@ internal static partial class FrameTimingCaptureFile
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfOversized(length);
 
-        using var reader = new StreamReader(stream, Utf8, detectEncodingFromByteOrderMarks: false, 32768, leaveOpen: true);
-        var lines = new CaptureLines(reader, cancellationToken);
+        using var hashing = hash is null ? null : new CryptoStream(stream, hash, CryptoStreamMode.Read, leaveOpen: true);
+        using var reader = new StreamReader(hashing ?? stream, Utf8, detectEncodingFromByteOrderMarks: false, 32768, leaveOpen: true);
+        var lines = new CaptureLines(reader, stream, cancellationToken);
         if (!lines.TryReadLine(out var signature) || !signature.SequenceEqual(Signature))
         {
             throw new InvalidDataException("Unrecognized or unsupported frame timing capture file version.");
@@ -240,12 +352,7 @@ internal static partial class FrameTimingCaptureFile
         for (var i = 0; i < header.NonCadenceLossCount; i++)
         {
             var loss = ReadLine<FrameTimingRecordLoss>(lines);
-            if (loss.LatestStartTick < header.StartTick || loss.LatestStartTick >= header.CutoffTick ||
-                loss.EarliestEndTick < header.StartTick || loss.EarliestEndTick >= header.CutoffTick)
-            {
-                throw new InvalidDataException("A lost span lies outside the capture range.");
-            }
-
+            ValidateLoss(loss, header);
             nonCadenceLosses.Add(loss);
         }
 
@@ -253,17 +360,7 @@ internal static partial class FrameTimingCaptureFile
         for (var i = 0; i < header.CadenceLossCount; i++)
         {
             var loss = ReadLine<FrameTimingCaptureCadenceLoss>(lines);
-            if (loss.Source == FrameTimingSource.None || loss.StartTick < header.StartTick ||
-                loss.EndTick < loss.StartTick || loss.EndTick >= header.CutoffTick)
-            {
-                throw new InvalidDataException("A lost cadence entry lies outside the capture range.");
-            }
-
-            if (hasCollectorValidation && loss.EndTick != loss.StartTick)
-            {
-                throw new InvalidDataException("A cadence loss must identify a single entry tick.");
-            }
-
+            ValidateLoss(loss, header);
             cadenceLosses.Add(loss);
         }
 
@@ -282,7 +379,7 @@ internal static partial class FrameTimingCaptureFile
         var details = ReadDetails(lines, header, out var detailIndex, cancellationToken);
         var gpu = ReadGpu(lines, header, details, detailIndex);
         // Only the linked contributor projections still need the validation index.
-        if (details is null || (details.Groups & (DetailGroup.Queue | DetailGroup.Retirement | DetailGroup.Secondary)) == 0)
+        if (!projectDetails || details is null || (details.Groups & (DetailGroup.Queue | DetailGroup.Retirement | DetailGroup.Secondary)) == 0)
             detailIndex = null;
 
         if (lines.TryReadLine(out _))
@@ -326,26 +423,17 @@ internal static partial class FrameTimingCaptureFile
             header.ArmedTick, summary, leadInEvidence, header.LeadInCoverageComplete, legacyAnalysisCarryover: false, cancellationToken);
         var options = header.Options with { Details = details?.Groups ?? default, GpuTiming = gpu is not null };
         var capture = new FrameTimingFrozenCapture(
-            options, header.StopReason, summary, header.ArmedTick, leadInEvidence, header.LeadInCoverageComplete, entryOnlyQualification)
+            options, header.StopReason, summary, header.ArmedTick, leadInEvidence, header.LeadInCoverageComplete,
+            EffectiveQualification(entryOnlyQualification, unverifiedReplayInRange))
         {
             Details = details,
             Gpu = gpu,
         };
-        if (unverifiedReplayInRange && entryOnlyQualification.Status == FrameTimingCaptureQualificationStatus.Qualified)
-        {
-            capture = capture with
-            {
-                Qualification = entryOnlyQualification with
-                {
-                    Status = FrameTimingCaptureQualificationStatus.Unknown,
-                    Reason = "A retained replay in the measured range lacks verified renderer-entry evidence.",
-                },
-            };
-        }
 
-        // Check all machine fields against the entry-only or corrected calculation, not the stored status alone.
+        // Standard files can predate the replay correction. Sanitized files must store the effective result.
+        var sanitized = header.SanitizationVersion is 1;
         if (capture.Qualification with { Reason = header.Qualification.Reason } != header.Qualification &&
-            entryOnlyQualification with { Reason = header.Qualification.Reason } != header.Qualification)
+            (sanitized || entryOnlyQualification with { Reason = header.Qualification.Reason } != header.Qualification))
         {
             // Older v1 exports retained valid evidence but could mark a start-tick idle as affected.
             // Require an exact match to that former calculation and return the corrected result.
@@ -357,50 +445,35 @@ internal static partial class FrameTimingCaptureFile
                 throw new InvalidDataException("Recorded closed-window qualification does not match the stored evidence.");
         }
 
+        if (sanitized)
+            Sanitization.ValidateEvidence(header, capture, cancellationToken);
+
         // Reuse validation's operation positions without retaining the index in the imported capture.
-        if (details is not null)
+        if (projectDetails && details is not null)
             capture = capture with { DetailView = FrameTimingDetailProjection.Create(details, summary, cancellationToken, detailIndex) };
 
         cancellationToken.ThrowIfCancellationRequested();
-        return new(capture, header.CollectorVersion, HasReducedCollectorValidation: !hasCollectorValidation);
+        return new(capture, header.CollectorVersion, HasReducedCollectorValidation: !hasCollectorValidation) { IsSanitized = sanitized };
     }
 
-    /// <summary>Retries an open or rename blocked by a Windows sharing violation, with a 150 ms retry-delay budget.</summary>
-    /// <typeparam name="T">The operation's result type.</typeparam>
-    /// <param name="operation">The file operation to attempt.</param>
-    /// <returns>The operation's result.</returns>
-    internal static T RetrySharingViolation<T>(Func<T> operation) => RetrySharingViolation(operation, CancellationToken.None);
-
-    /// <summary>Retries an open or rename blocked by a Windows sharing violation, with a 150 ms retry-delay budget.</summary>
-    /// <typeparam name="T">The operation's result type.</typeparam>
-    /// <param name="operation">The file operation to attempt.</param>
-    /// <param name="cancellationToken">A request to stop before the next attempt.</param>
-    /// <returns>The operation's result.</returns>
-    internal static T RetrySharingViolation<T>(Func<T> operation, CancellationToken cancellationToken)
-    {
-        for (var retry = 0; ; retry++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
+    // Both the reader and the sharing writer must explain the effective result, including missing entry evidence.
+    private static FrameTimingCaptureQualification EffectiveQualification(FrameTimingCaptureQualification qualification, bool unverifiedReplay) =>
+        unverifiedReplay && qualification.Status == FrameTimingCaptureQualificationStatus.Qualified
+            ? qualification with
             {
-                return operation();
+                Status = FrameTimingCaptureQualificationStatus.Unknown,
+                Reason = "A retained replay in the measured range lacks verified renderer-entry evidence.",
             }
-            catch (IOException ex) when (OperatingSystem.IsWindows() && ex.HResult == SharingViolationHResult && retry < SharingViolationRetries)
-            {
-                var delay = 10 << retry;
-                if (!cancellationToken.CanBeCanceled)
-                    Thread.Sleep(delay);
-                else if (cancellationToken.WaitHandle.WaitOne(delay))
-                    cancellationToken.ThrowIfCancellationRequested();
-            }
-        }
-    }
+            : qualification;
 
     // Metric compatibility does not imply that this reader knows a collector's evidence rules.
     private static bool SupportsCollectorValidation(int collectorVersion) => collectorVersion is >= 1 and <= GpuCollectorVersion;
 
     private static void ValidateHeader(CaptureHeader header)
     {
+        if (header.SanitizationVersion is not null)
+            Sanitization.ValidateMetadata(header);
+
         var hasCollectorValidation = SupportsCollectorValidation(header.CollectorVersion);
         var cadenceReadValidated = header.ReadValidated || header.CadenceReadValidated == true;
         if (header.ClockFrequency <= 0 || header.SessionId <= 0 || header.ArmedTick < 0 ||
@@ -479,16 +552,33 @@ internal static partial class FrameTimingCaptureFile
         }
     }
 
+    private static void ValidateLoss(FrameTimingRecordLoss loss, CaptureHeader header)
+    {
+        if (loss.LatestStartTick < header.StartTick || loss.LatestStartTick >= header.CutoffTick ||
+            loss.EarliestEndTick < header.StartTick || loss.EarliestEndTick >= header.CutoffTick)
+            throw new InvalidDataException("A lost span lies outside the capture range.");
+    }
+
+    private static void ValidateLoss(FrameTimingCaptureCadenceLoss loss, CaptureHeader header)
+    {
+        if (loss.Source == FrameTimingSource.None || loss.StartTick < header.StartTick ||
+            loss.EndTick < loss.StartTick || loss.EndTick >= header.CutoffTick)
+            throw new InvalidDataException("A lost cadence entry lies outside the capture range.");
+
+        if (SupportsCollectorValidation(header.CollectorVersion) && loss.EndTick != loss.StartTick)
+            throw new InvalidDataException("A cadence loss must identify a single entry tick.");
+    }
+
     private static bool ValidateCollectorRows(
         ReadOnlySpan<FrameTimingRecord> leadIn, ReadOnlySpan<FrameTimingRecord> records, bool cadenceReadValidated,
         FrameTimingCaptureCadenceLoss? localizedLoss, long? cadenceUncertainFromTick,
         ReadOnlySpan<FrameTimingCadenceBound> cadenceUncertainty, long armedTick, long measuredStartTick,
-        int collectorVersion, CancellationToken cancellationToken)
+        int collectorVersion, CancellationToken cancellationToken, Sanitization? mapping = null)
     {
         var separateCallbackBoundaries = collectorVersion >= 2;
         // A source is assigned to an operation before any child rows are issued, even when the root
         // isn't retained. Lead-in evidence can share an operation with rows in the measured range.
-        var operations = new Dictionary<long, OperationRows>();
+        var operations = new Dictionary<long, OperationRows>(mapping?.OperationCapacity ?? 0);
         var snapshots = new Dictionary<long, SnapshotRows>();
         List<(long EntryTick, long EndTick, long SnapshotId, int ThreadId, bool HasExplicitEntry)>? elapsedReplays = null;
         var hasUnidentifiedReplay = false;
@@ -499,15 +589,16 @@ internal static partial class FrameTimingCaptureFile
         Dictionary<long, long>? uiFinalizations = null;
         Dictionary<(long OperationId, FrameTimingSpan Span), FrameTimingInterval>? retainedParents = null;
         foreach (ref readonly var record in leadIn)
-            ValidateRow(record);
+            ValidateRow(mapping is null ? record : mapping.Map(record));
         foreach (ref readonly var record in records)
-            ValidateRow(record);
+            ValidateRow(mapping is null ? record : mapping.Map(record));
 
         if (linkedEntries is not null)
         {
-            foreach (ref readonly var record in records)
+            foreach (ref readonly var source in records)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                var record = mapping is null ? source : mapping.Map(source);
                 if (!linkedEntries.TryGetValue(record.OperationId, out var entry))
                     continue;
 
@@ -692,9 +783,9 @@ internal static partial class FrameTimingCaptureFile
         if (retainedParents is not null)
         {
             foreach (ref readonly var record in leadIn)
-                ValidateNestedBounds(record);
+                ValidateNestedBounds(mapping is null ? record : mapping.Map(record));
             foreach (ref readonly var record in records)
-                ValidateNestedBounds(record);
+                ValidateNestedBounds(mapping is null ? record : mapping.Map(record));
         }
 
         if (unidentifiedReplayFollowsElapsed || HasMissingReplayEntry())
@@ -703,16 +794,18 @@ internal static partial class FrameTimingCaptureFile
         if (hasUnidentifiedReplay)
         {
             var firstKnownEntry = long.MaxValue;
-            foreach (ref readonly var record in records)
+            foreach (ref readonly var source in records)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                var record = mapping is null ? source : mapping.Map(source);
                 if (record is { Span: FrameTimingSpan.CaptureReplayEntry, SnapshotId: > 0 })
                     firstKnownEntry = Math.Min(firstKnownEntry, record.StartTick);
             }
 
-            foreach (ref readonly var record in records)
+            foreach (ref readonly var source in records)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                var record = mapping is null ? source : mapping.Map(source);
                 if (record is not { Span: FrameTimingSpan.MainReplay, SnapshotId: null })
                     continue;
 
@@ -998,6 +1091,12 @@ internal static partial class FrameTimingCaptureFile
     private static FrameTimingRecord ReadRecord(CaptureLines lines, long startTick, long cutoffTick)
     {
         var record = ReadLine<FrameTimingRecord>(lines);
+        ValidateRecord(record, startTick, cutoffTick);
+        return record;
+    }
+
+    private static void ValidateRecord(in FrameTimingRecord record, long startTick, long cutoffTick)
+    {
         if (record.StartTick < startTick || record.EndTick < record.StartTick || record.EndTick >= cutoffTick ||
             (record.Kind != FrameTimingRecordKind.Elapsed && record.EndTick != record.StartTick))
         {
@@ -1023,8 +1122,6 @@ internal static partial class FrameTimingCaptureFile
         {
             throw new InvalidDataException("Invalid timing record outcome for its kind.");
         }
-
-        return record;
     }
 
     private static bool HasValidRecordBoundary(in FrameTimingRecord record)
@@ -1139,7 +1236,22 @@ internal static partial class FrameTimingCaptureFile
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FrameTimingCadenceBound[]? CadenceUncertainty = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? CompletionReadValidated = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DetailHeader? Details = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GpuHeader? Gpu = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GpuHeader? Gpu = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonConverter(typeof(SanitizationVersionConverter))]
+        int? SanitizationVersion = null);
+
+    // An absent marker is standard. A present marker, including an explicit null, must pass this converter.
+    private sealed class SanitizationVersionConverter : JsonConverter<int?>
+    {
+        public override bool HandleNull => true;
+
+        public override int? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+            reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var version) && version == 1
+                ? version : throw new JsonException("Unsupported sanitization version.");
+
+        public override void Write(Utf8JsonWriter writer, int? value, JsonSerializerOptions options) =>
+            writer.WriteNumberValue(value ?? throw new JsonException("Missing sanitization version."));
+    }
 
     private sealed class DeclaredEnumNameConverterFactory : JsonConverterFactory
     {
@@ -1176,7 +1288,7 @@ internal static partial class FrameTimingCaptureFile
     }
 
     // Unlike StreamReader.ReadLine, this reader cannot allocate an arbitrarily long input line.
-    private sealed class CaptureLines(StreamReader reader, CancellationToken cancellationToken)
+    private sealed class CaptureLines(StreamReader reader, Stream source, CancellationToken cancellationToken)
     {
         private readonly char[] buffer = new char[4096];
         private readonly ArrayBufferWriter<char> partial = new();
@@ -1195,7 +1307,7 @@ internal static partial class FrameTimingCaptureFile
                     this.length = reader.Read(this.buffer);
                     cancellationToken.ThrowIfCancellationRequested();
                     // Enforce the aggregate limit even if another process grows the file after open.
-                    ThrowIfOversized(reader.BaseStream.Position);
+                    ThrowIfOversized(source.Position);
                     this.position = 0;
                     if (this.length == 0)
                     {
@@ -1235,4 +1347,11 @@ internal static partial class FrameTimingCaptureFile
 }
 
 /// <summary>A frozen capture reconstructed from disk with its collector provenance and validation status.</summary>
-internal sealed record FrameTimingCaptureDocument(FrameTimingFrozenCapture Capture, int CollectorVersion, bool HasReducedCollectorValidation);
+internal sealed record FrameTimingCaptureDocument(FrameTimingFrozenCapture Capture, int CollectorVersion, bool HasReducedCollectorValidation)
+{
+    /// <summary>Gets a value indicating whether this file passed all sanitized v1 checks.</summary>
+    internal bool IsSanitized { get; init; }
+
+    /// <summary>Gets a value indicating whether the file has a fully supported, original collector format.</summary>
+    internal bool CanSanitize => !this.IsSanitized && !this.HasReducedCollectorValidation && this.CollectorVersion is 5 or 6;
+}

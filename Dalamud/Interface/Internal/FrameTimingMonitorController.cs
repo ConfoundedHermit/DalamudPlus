@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Immutable;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -27,12 +28,15 @@ internal sealed class FrameTimingMonitorController
     private readonly TimeProvider timeProvider;
     private readonly TaskScheduler hitchScheduler;
     private readonly Func<string, CancellationToken, FrameTimingCaptureProjection> readComparisonCapture;
+    private readonly Func<string, CancellationToken, FrameTimingCaptureProjection> readInspectionCapture;
+    private readonly Action<string, byte[], string, CancellationToken> convertCapture;
     // Worker-only. Arming and activity transitions share one order without taking this lock during drawing.
     private readonly Lock analysisTransitions = new();
 
     private Task<string?>? enableJob;
     private Task<string?>? captureStartJob;
     private Task<ExportResult>? captureExportJob;
+    private long? supersededAutomaticCapture;
     private Task<ComparisonCompletion>? comparisonJob;
     private CancellationTokenSource? comparisonCancellation;
     private ComparisonInputs comparisonInputs = new(string.Empty, string.Empty, null, null);
@@ -57,13 +61,15 @@ internal sealed class FrameTimingMonitorController
     /// <param name="timeProvider">The clock used to limit the readout refresh rate.</param>
     /// <param name="hitchScheduler">The scheduler used for hitch analysis.</param>
     /// <param name="readComparisonCapture">Reads and projects one saved capture on the comparison worker.</param>
+    /// <param name="convertCapture">Revalidates and exports the inspected file on the same worker slot.</param>
     internal FrameTimingMonitorController(
         DalamudConfiguration configuration,
         FrameTimingRecorder recorder,
         Func<FrameTimingSource> getOverlaySource,
         TimeProvider? timeProvider = null,
         TaskScheduler? hitchScheduler = null,
-        Func<string, CancellationToken, FrameTimingCaptureProjection>? readComparisonCapture = null)
+        Func<string, CancellationToken, FrameTimingCaptureProjection>? readComparisonCapture = null,
+        Action<string, byte[], string, CancellationToken>? convertCapture = null)
     {
         this.configuration = configuration;
         this.recorder = recorder;
@@ -71,6 +77,9 @@ internal sealed class FrameTimingMonitorController
         this.timeProvider = timeProvider ?? TimeProvider.System;
         this.hitchScheduler = hitchScheduler ?? TaskScheduler.Default;
         this.readComparisonCapture = readComparisonCapture ?? FrameTimingCaptureComparison.Read;
+        this.readInspectionCapture = readComparisonCapture ?? FrameTimingCaptureComparison.Inspect;
+        this.convertCapture = convertCapture ?? ((source, digest, destination, token) =>
+            FrameTimingCaptureFile.ConvertToSanitized(source, digest, destination, token, recorder.CaptureReviewShutdown));
 
         if (configuration.EnableFrameTimingOnStartup && !this.recorder.IsEnabled)
             this.CollectionError = "Frame timing collection could not start during launch.";
@@ -92,6 +101,20 @@ internal sealed class FrameTimingMonitorController
                 return;
 
             this.configuration.EnableFrameTimingOnStartup = value;
+            this.configuration.QueueSave();
+        }
+    }
+
+    /// <summary>Gets or sets a value indicating whether the next capture must be sanitized on export.</summary>
+    internal bool SanitizeCaptures
+    {
+        get => this.configuration.SanitizeFrameTimingCaptures;
+        set
+        {
+            if (this.configuration.SanitizeFrameTimingCaptures == value)
+                return;
+
+            this.configuration.SanitizeFrameTimingCaptures = value;
             this.configuration.QueueSave();
         }
     }
@@ -125,7 +148,8 @@ internal sealed class FrameTimingMonitorController
     internal bool IsExportingCapture => this.captureExportJob is not null || this.recorder.IsExportingCapture;
 
     /// <summary>Gets the destination and outcome bound to the accepted timed capture, even after collection stops.</summary>
-    internal FrameTimingAutomaticExport? AutomaticExport => this.recorder.AutomaticExport;
+    internal FrameTimingAutomaticExport? AutomaticExport =>
+        this.recorder.AutomaticExport is { } export && export.CaptureId != this.supersededAutomaticCapture ? export : null;
 
     /// <summary>Gets a value indicating whether capture arming, measurement, finalization, or export occupies the capture workflow.</summary>
     internal bool HasCaptureWork => this.IsStartingCapture || this.CaptureStatus is not null || this.IsExportingCapture;
@@ -139,6 +163,12 @@ internal sealed class FrameTimingMonitorController
     /// <summary>Gets the destination of the most recent successful manual export.</summary>
     internal string? ExportedCapturePath { get; private set; }
 
+    /// <summary>Gets the selected destination of the current manual export request.</summary>
+    internal string? ExportDestination { get; private set; }
+
+    /// <summary>Gets a value indicating whether the manual export request requires sanitization.</summary>
+    internal bool ExportSanitized { get; private set; }
+
     /// <summary>Gets a value indicating whether the comparison slot is occupied.</summary>
     internal bool IsComparingCaptures => this.comparisonJob is not null;
 
@@ -147,7 +177,7 @@ internal sealed class FrameTimingMonitorController
 
     /// <summary>Gets a value indicating whether the current inputs are ready and the comparison can start.</summary>
     internal bool CanStartComparison =>
-        !this.comparisonShutdown && !this.recorder.IsCaptureReviewClosed && !this.IsComparingCaptures && !this.HasCaptureWork &&
+        this.CanBeginCaptureWork &&
         (this.comparisonInputs.BaselinePath is null || !string.IsNullOrWhiteSpace(this.comparisonInputs.BaselinePath)) &&
         (this.comparisonInputs.FrozenCandidateIdentity is not null || !string.IsNullOrWhiteSpace(this.comparisonInputs.CandidatePath));
 
@@ -156,6 +186,24 @@ internal sealed class FrameTimingMonitorController
 
     /// <summary>Gets the compact result of inspecting a single saved capture, if available.</summary>
     internal FrameTimingCaptureProjection? Inspection { get; private set; }
+
+    /// <summary>Gets a value indicating whether a fully validated inspection can be converted now.</summary>
+    internal bool CanConvertInspection =>
+        this.CanStartComparison && this.comparisonInputs.BaselinePath is null &&
+        this.Inspection is { ConversionUnavailableReason: null, InspectedPath: not null, Digest: not null } &&
+        this.readoutJob is not { IsCompleted: false } && this.hitchJob is not { IsCompleted: false };
+
+    /// <summary>Gets a value indicating whether conversion still owns the comparison slot, including during cancellation.</summary>
+    internal bool IsConvertingInspection { get; private set; }
+
+    /// <summary>Gets the requested destination for the inspected capture's sanitized copy.</summary>
+    internal string? ConversionDestination { get; private set; }
+
+    /// <summary>Gets the destination of a successfully published conversion for the current inspection.</summary>
+    internal string? ConvertedCapturePath { get; private set; }
+
+    /// <summary>Gets the failure for the current conversion request.</summary>
+    internal string? ConversionError { get; private set; }
 
     /// <summary>Gets the load error for the current comparison request, if any.</summary>
     internal string? ComparisonError { get; private set; }
@@ -184,6 +232,9 @@ internal sealed class FrameTimingMonitorController
 
     /// <summary>Gets the span details published for the current selection.</summary>
     internal FrameTimingHitchDetail? HitchDetail { get; private set; }
+
+    private bool CanBeginCaptureWork =>
+        !this.comparisonShutdown && !this.recorder.IsCaptureReviewClosed && !this.IsComparingCaptures && !this.HasCaptureWork;
 
     private bool SettingsMatch => this.publishedSettings is not null && this.publishedSettings == this.requestedSettings;
 
@@ -219,8 +270,7 @@ internal sealed class FrameTimingMonitorController
             }
             catch (Exception ex)
             {
-                Log.Error(ex, "Could not start frame timing collection");
-                return "Could not start frame timing collection.";
+                return ReportFailure("Capture: collection setup failed.", ex);
             }
         });
     }
@@ -239,16 +289,23 @@ internal sealed class FrameTimingMonitorController
         int expectedCyclesPerSecond = FrameTimingCaptureLimits.DefaultPlanningCyclesPerSecond, string? automaticExportPath = null,
         DetailGroup details = DetailGroup.None, bool gpuTiming = false)
     {
-        if (this.HasCaptureWork || this.IsComparingCaptures)
+        if (!this.CanBeginCaptureWork)
             return;
 
+        this.BeginExportRequest();
         this.captureStartError = null;
+        var sanitize = this.SanitizeCaptures;
         this.captureStartJob = Task.Run(() =>
         {
             try
             {
                 var settings = FrameTimingCaptureSettings.FromRuntime(targetRate, this.getOverlaySource());
-                var options = new FrameTimingCaptureOptions(leadIn, duration, settings, notes) { Details = details, GpuTiming = gpuTiming };
+                var options = new FrameTimingCaptureOptions(leadIn, duration, settings, notes)
+                {
+                    Details = details,
+                    GpuTiming = gpuTiming,
+                    Sanitize = sanitize,
+                };
                 if (!this.recorder.TryPrepareCapture(options, automaticExportPath, out var prepared, out var error))
                     return error ?? "Capture could not start.";
 
@@ -260,8 +317,7 @@ internal sealed class FrameTimingMonitorController
             }
             catch (Exception ex)
             {
-                Log.Error(ex, "Could not start a frame timing capture");
-                return "Capture could not start.";
+                return ReportFailure("Capture: setup failed.", ex);
             }
         });
     }
@@ -273,29 +329,42 @@ internal sealed class FrameTimingMonitorController
     /// <param name="capture">The capture displayed when the operator requested export.</param>
     /// <param name="destinationPath">The destination for the new capture file.</param>
     /// <param name="notes">The operator's notes and post-run confirmation.</param>
-    internal void ExportCapture(FrameTimingFrozenCapture capture, string destinationPath, FrameTimingCaptureNotes notes)
+    /// <param name="sanitize">Whether to request a sanitized copy even for a standard capture.</param>
+    internal void ExportCapture(FrameTimingFrozenCapture capture, string destinationPath, FrameTimingCaptureNotes notes, bool sanitize = false)
     {
-        if (this.HasCaptureWork || this.IsComparingCaptures)
+        if (!this.CanBeginCaptureWork)
             return;
 
-        this.CaptureExportError = null;
+        this.BeginExportRequest();
+        sanitize |= capture.Options.Sanitize;
+        this.ExportSanitized = sanitize;
+        this.ExportDestination = destinationPath;
         this.captureExportJob = Task.Run(() =>
         {
             try
             {
                 using var lease = this.recorder.TryAcquireCaptureExport();
                 if (lease is null || !ReferenceEquals(lease.Capture, capture))
-                    return new ExportResult(null, "The selected capture is no longer available for export.");
+                    return new ExportResult(null, "Capture: export failed. Select an available capture and retry. No new copy was saved.");
 
-                FrameTimingCaptureFile.Write(destinationPath, capture, notes);
-                return new ExportResult(destinationPath, null);
+                var path = Path.GetFullPath(destinationPath);
+                FrameTimingCaptureFile.Write(path, capture, notes, sanitize);
+                return new ExportResult(path, null, capture.Identity);
             }
             catch (Exception ex)
             {
-                Log.Error(ex, "Could not export a frame timing capture");
-                return new ExportResult(null, $"Capture export failed. {ex.Message}");
+                return new ExportResult(null, ReportFailure("Capture: export failed.", ex, export: true), capture.Identity);
             }
         });
+    }
+
+    /// <summary>Discards the previous manual result or suppresses publication for a superseded request.</summary>
+    internal void ClearExportResult()
+    {
+        this.ExportDestination = null;
+        this.ExportSanitized = false;
+        this.ExportedCapturePath = null;
+        this.CaptureExportError = null;
     }
 
     /// <summary>Publishes completed capture control and export jobs on the window thread.</summary>
@@ -305,21 +374,23 @@ internal sealed class FrameTimingMonitorController
         {
             this.captureStartJob = null;
             this.captureStartError = start.Result;
-            if (this.captureStartError is null)
-            {
-                this.CaptureExportError = null;
-                this.ExportedCapturePath = null;
-                if (this.comparisonInputs.FrozenCandidateIdentity is not null)
-                    this.InvalidateComparison();
-            }
+            if (this.captureStartError is null && this.comparisonInputs.FrozenCandidateIdentity is not null)
+                this.InvalidateComparison();
         }
 
         if (this.captureExportJob is { IsCompletedSuccessfully: true } export)
         {
             this.captureExportJob = null;
+            if (this.ExportDestination is null || this.comparisonShutdown || this.recorder.IsCaptureReviewClosed ||
+                (export.Result.CaptureId is { } identity && this.FrozenCapture?.Identity != identity))
+            {
+                this.ClearExportResult();
+                return;
+            }
+
             this.CaptureExportError = export.Result.Error;
             if (export.Result.Path is { } path)
-                this.ExportedCapturePath = path;
+                this.ExportedCapturePath = this.ExportDestination = path;
         }
     }
 
@@ -356,6 +427,35 @@ internal sealed class FrameTimingMonitorController
         return true;
     }
 
+    /// <summary>Reopens and converts the inspected file while retaining the comparison worker slot.</summary>
+    /// <param name="destinationPath">A new destination for the sanitized copy.</param>
+    /// <returns>Whether the conversion request was admitted.</returns>
+    internal bool TryConvertInspection(string destinationPath)
+    {
+        if (!this.CanConvertInspection || this.Inspection is not { } inspection)
+            return false;
+
+        this.BeginExportRequest();
+        this.IsConvertingInspection = true;
+        this.ConversionDestination = destinationPath;
+        var cancellation = CancellationTokenSource.CreateLinkedTokenSource(this.recorder.CaptureReviewShutdown);
+        var token = cancellation.Token;
+        this.comparisonJob = Task.Run(() => this.RunConversion(inspection, destinationPath, token));
+        this.comparisonCancellation = cancellation;
+        return true;
+    }
+
+    /// <summary>Discards the previous conversion outcome and cancels a superseded request.</summary>
+    internal void ClearConversionResult()
+    {
+        if (this.IsConvertingInspection)
+            this.CancelPendingComparison();
+
+        this.ConversionDestination = null;
+        this.ConvertedCapturePath = null;
+        this.ConversionError = null;
+    }
+
     /// <summary>Publishes a matching finished result on the window thread without waiting for the worker.</summary>
     internal void UpdateComparison()
     {
@@ -375,6 +475,7 @@ internal sealed class FrameTimingMonitorController
         this.Comparison = null;
         this.Inspection = null;
         this.ComparisonError = null;
+        this.ClearConversionResult();
         this.CancelPendingComparison();
     }
 
@@ -383,6 +484,9 @@ internal sealed class FrameTimingMonitorController
     {
         if (this.comparisonCancellation is { } cancellation)
         {
+            if (this.IsConvertingInspection)
+                this.ConversionDestination = null;
+
             this.comparisonCancellation = null;
             _ = CancelComparisonAsync(this.comparisonJob!, cancellation);
         }
@@ -431,6 +535,9 @@ internal sealed class FrameTimingMonitorController
         bool deferPublication = false,
         FrameTimingFrozenCapture? capture = null)
     {
+        if (this.IsConvertingInspection)
+            return;
+
         var settings = capture is null
                            ? new ViewSettings(historySeconds, targetHz, includeUncertainStopBoundary, null)
                            : new ViewSettings(0, capture.Options.Settings.TargetRate, false, capture);
@@ -536,6 +643,9 @@ internal sealed class FrameTimingMonitorController
     /// <param name="hitch">The interval or span associated with the selected plot point.</param>
     internal void RequestHitch(FrameTimingRange range, FrameTimingHitch hitch)
     {
+        if (this.IsConvertingInspection)
+            return;
+
         this.ClearHitch();
         this.requestedHitch = new(range, hitch);
         this.UpdateHitchDetail();
@@ -562,6 +672,16 @@ internal sealed class FrameTimingMonitorController
         this.ClearHitch();
     }
 
+    private static string ReportFailure(string operation, Exception exception, bool export = false)
+    {
+        var message = $"{operation} {FrameTimingCaptureFailure.Describe(exception)}";
+        if (export)
+            message += " No new copy was saved.";
+
+        Log.Error("Frame timing monitor: {Failure}", message);
+        return message;
+    }
+
     private static async Task CancelComparisonAsync(Task worker, CancellationTokenSource cancellation)
     {
         try
@@ -569,14 +689,21 @@ internal sealed class FrameTimingMonitorController
             // CancelAsync signals the token now without running callbacks or waiting on the window thread.
             await Task.WhenAll(worker, cancellation.CancelAsync()).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            Log.Error(ex, "Could not cancel frame timing comparison");
+            Log.Error("Could not cancel frame timing analysis or conversion");
         }
         finally
         {
             cancellation.Dispose();
         }
+    }
+
+    private void BeginExportRequest()
+    {
+        this.supersededAutomaticCapture = this.recorder.AutomaticExport?.CaptureId;
+        this.ClearExportResult();
+        this.ClearConversionResult();
     }
 
     private void SetComparisonInputs(ComparisonInputs inputs)
@@ -599,7 +726,7 @@ internal sealed class FrameTimingMonitorController
 
             if (inputs.BaselinePath is null)
             {
-                var inspection = this.readComparisonCapture(inputs.CandidatePath, cancellationToken);
+                var inspection = this.readInspectionCapture(inputs.CandidatePath, cancellationToken);
                 return this.IsComparisonStopping(cancellationToken) ? default : new(null, null, inspection);
             }
 
@@ -621,12 +748,33 @@ internal sealed class FrameTimingMonitorController
             if (this.IsComparisonStopping(cancellationToken))
                 return default;
 
-            Log.Error(ex, "Could not analyze frame timing capture ({Input})", input);
-            return new(null, $"{input}: {ex.Message}");
+            var operation = inputs.BaselinePath is null ? "inspection" : "comparison";
+            return new(null, ReportFailure($"{input}: {operation} failed.", ex));
         }
         finally
         {
             this.ChangeMonitorAnalysisCount(-1);
+        }
+    }
+
+    private ComparisonCompletion RunConversion(FrameTimingCaptureProjection inspection, string destination, CancellationToken token)
+    {
+        try
+        {
+            if (this.IsComparisonStopping(token))
+                return default;
+
+            var path = Path.GetFullPath(destination);
+            this.convertCapture(inspection.InspectedPath!, inspection.Digest!, path, token);
+            return new(null, null, inspection, path);
+        }
+        catch (Exception ex)
+        {
+            if (this.IsComparisonStopping(token))
+                return default;
+
+            var error = ReportFailure("Capture: conversion failed.", ex, export: true);
+            return new(null, error, ex is FrameTimingSourceChangedException ? null : inspection);
         }
     }
 
@@ -639,6 +787,8 @@ internal sealed class FrameTimingMonitorController
             return;
 
         this.comparisonJob = null;
+        var converting = this.IsConvertingInspection;
+        this.IsConvertingInspection = false;
         // Invalidation gives cancellation cleanup ownership of the source and prevents publication.
         if (this.comparisonCancellation is not { } cancellation)
             return;
@@ -649,7 +799,16 @@ internal sealed class FrameTimingMonitorController
         {
             this.Comparison = completed.Result.Comparison;
             this.Inspection = completed.Result.Inspection;
-            this.ComparisonError = completed.Result.Error;
+            if (converting)
+            {
+                this.ConversionError = completed.Result.Error;
+                if (completed.Result.ConvertedPath is { } path)
+                    this.ConvertedCapturePath = this.ConversionDestination = path;
+            }
+            else
+            {
+                this.ComparisonError = completed.Result.Error;
+            }
         }
     }
 
@@ -733,13 +892,13 @@ internal sealed class FrameTimingMonitorController
 
     private readonly record struct HitchResult(int Generation, FrameTimingHitchDetail? Detail, string? Error);
 
-    private readonly record struct ExportResult(string? Path, string? Error);
+    private readonly record struct ExportResult(string? Path, string? Error, long? CaptureId = null);
 
     private readonly record struct ComparisonInputs(
         string? BaselinePath, string CandidatePath, long? FrozenCandidateIdentity, FrameTimingCaptureNotes? FrozenCandidateNotes);
 
     private readonly record struct ComparisonCompletion(
-        FrameTimingCaptureComparisonResult? Comparison, string? Error, FrameTimingCaptureProjection? Inspection = null);
+        FrameTimingCaptureComparisonResult? Comparison, string? Error, FrameTimingCaptureProjection? Inspection = null, string? ConvertedPath = null);
 
     private sealed record ReadoutResult(FrameTimingPlotReadout? Readout, string? Error);
 

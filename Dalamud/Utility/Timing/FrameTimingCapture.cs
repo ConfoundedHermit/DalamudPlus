@@ -25,7 +25,7 @@ internal enum FrameTimingCaptureStopReason
 
 /// <summary>Status for the staged, recording, or finalizing capture.</summary>
 internal readonly record struct FrameTimingCaptureStatus(
-    long StartTick, long? DeadlineTick, long? CutoffTick, FrameTimingCaptureStopReason? StopReason);
+    long StartTick, long? DeadlineTick, long? CutoffTick, FrameTimingCaptureStopReason? StopReason, long CaptureId, bool Sanitize);
 
 /// <summary>Settings fixed when a capture is armed. A null duration selects a manual capture.</summary>
 internal sealed record FrameTimingCaptureOptions(
@@ -36,6 +36,9 @@ internal sealed record FrameTimingCaptureOptions(
 
     /// <summary>Gets a value indicating whether this capture samples GPU command ranges.</summary>
     internal bool GpuTiming { get; init; }
+
+    /// <summary>Gets a value indicating whether every export of this local capture must be sanitized.</summary>
+    internal bool Sanitize { get; init; }
 }
 
 /// <summary>Defines the tick arithmetic shared by capture timing and file validation.</summary>

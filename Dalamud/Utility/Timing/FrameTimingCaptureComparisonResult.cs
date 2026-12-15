@@ -15,6 +15,12 @@ internal enum FrameTimingComparisonLimit
     /// <summary>The reader skipped collector-specific validation for the candidate's unrecognized collector.</summary>
     CandidateCollectorValidationReduced,
 
+    /// <summary>The baseline withholds operator notes.</summary>
+    BaselineSanitized,
+
+    /// <summary>The candidate withholds operator notes.</summary>
+    CandidateSanitized,
+
     /// <summary>At least one build lacks revision metadata.</summary>
     RevisionUnavailable,
 
@@ -164,6 +170,9 @@ internal sealed record FrameTimingComparisonMetadata(
     long DroppedRecords,
     int UnreadRecords)
 {
+    /// <summary>Gets a value indicating whether this file passed sanitized v1 validation.</summary>
+    internal bool IsSanitized { get; init; }
+
     /// <summary>Gets the compact cutoff evidence retained after releasing the raw records.</summary>
     internal FrameTimingRecovery Recovery { get; init; } = FrameTimingRecovery.Empty;
 
@@ -179,7 +188,27 @@ internal sealed record FrameTimingCaptureProjection(
     FrameTimingComparisonMetadata Metadata,
     ImmutableArray<FrameTimingComparisonCadence> Cadence,
     ImmutableArray<FrameTimingComparisonPhase> Phases,
-    FrameTimingComparisonReplay Replay);
+    FrameTimingComparisonReplay Replay)
+{
+    /// <summary>Gets a value indicating whether this is the original capture in the recorder's frozen slot.</summary>
+    internal bool IsLocalOriginal { get; init; }
+
+    /// <summary>Gets the resolved source path for conversion after Inspect.</summary>
+    internal string? InspectedPath { get; init; }
+
+    /// <summary>Gets the in-memory content digest for conversion after Inspect.</summary>
+    internal byte[]? Digest { get; init; }
+
+    /// <summary>Gets the reason this preview cannot be converted, or null if conversion is available.</summary>
+    internal string? ConversionUnavailableReason => this.Metadata switch
+    {
+        { IsSanitized: true } => "This file is already sanitized. Removed details cannot be recovered.",
+        { HasReducedCollectorValidation: true } => "The collector is unrecognized. Conversion requires full validation.",
+        { CollectorVersion: not (5 or 6) } => "Conversion requires a standard file from collector 5 or 6.",
+        _ when this.Digest is null || this.InspectedPath is null => "Inspect the saved capture before converting it.",
+        _ => null,
+    };
+}
 
 /// <summary>Observed cadence and endpoint evidence for one relevant source in a capture.</summary>
 /// <remarks>A trailing gap is a lower bound only when endpoint coverage is intact. Otherwise it is time since the last observed entry.</remarks>
@@ -200,7 +229,11 @@ internal sealed record FrameTimingCaptureComparisonResult(
     ImmutableArray<FrameTimingComparisonCadenceRow> Cadence,
     ImmutableArray<FrameTimingComparisonPhaseRow> Phases,
     FrameTimingComparisonReplayRow Replay,
-    ImmutableArray<FrameTimingComparisonLimit> Limits);
+    ImmutableArray<FrameTimingComparisonLimit> Limits)
+{
+    /// <summary>Gets a value indicating whether the candidate shows local details, regardless of export mode.</summary>
+    internal bool CandidateIsLocalOriginal { get; init; }
+}
 
 /// <summary>Cadence for the same source in two captures, with an unavailable side represented by null.</summary>
 internal sealed record FrameTimingComparisonCadenceRow(

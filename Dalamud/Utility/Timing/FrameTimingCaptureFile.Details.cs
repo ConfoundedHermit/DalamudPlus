@@ -15,16 +15,23 @@ internal static partial class FrameTimingCaptureFile
     private const int RowsPerBlock = 512;
     private const int DetailRowBytes = (7 * sizeof(long)) + (8 * sizeof(int)) + 4;
 
-    private static void WriteDetailBlocks(ImmutableArray<DetailRecord> records, Action<ReadOnlyMemory<byte>> writeLine)
+    private static Dictionary<long, int>? WriteDetailBlocks(
+        CaptureHeader header, ImmutableArray<DetailRecord> records, Sanitization? mapping,
+        Action<ReadOnlyMemory<byte>> writeLine, CancellationToken cancellationToken)
     {
+        var index = mapping is null ? null : new Dictionary<long, int>(records.Length, FrameTimingDetails.IdComparer);
         var buffer = new byte[RowsPerBlock * DetailRowBytes];
         using var stream = new MemoryStream(buffer);
         using var writer = new BinaryWriter(stream);
         for (var offset = 0; offset < records.Length; offset += RowsPerBlock)
         {
             stream.Position = 0;
-            foreach (ref readonly var row in records.AsSpan(offset, Math.Min(RowsPerBlock, records.Length - offset)))
+            foreach (ref readonly var original in records.AsSpan(offset, Math.Min(RowsPerBlock, records.Length - offset)))
             {
+                var row = mapping is null ? original : mapping.Map(original);
+                if (index is not null)
+                    ValidateDetailRow(header, row, index);
+
                 writer.Write(row.Id);
                 writer.Write(row.ParentId);
                 writer.Write(row.RootId);
@@ -48,6 +55,11 @@ internal static partial class FrameTimingCaptureFile
 
             writeLine(buffer.AsMemory(0, (int)stream.Position));
         }
+
+        if (index is not null)
+            ValidateDetailLinks(records, index, cancellationToken, mapping);
+
+        return index;
     }
 
     private static FrameTimingDetails? ReadDetails(
@@ -63,6 +75,9 @@ internal static partial class FrameTimingCaptureFile
             var owner = ReadLine<DetailOwner>(lines);
             if (owner.Generation <= 0 || owner.Label is not { Length: > 0 and <= DetailOwner.MaxLabelLength })
                 throw new InvalidDataException("Invalid contributor identity.");
+
+            if (header.SanitizationVersion is 1)
+                Sanitization.ValidateOwner(owner, owners.Count + 1);
 
             owners.Add(owner);
         }
@@ -90,32 +105,49 @@ internal static partial class FrameTimingCaptureFile
                     reader.ReadInt32(), reader.ReadInt32(), reader.ReadUInt32(), reader.ReadInt32(),
                     reader.ReadInt32(), reader.ReadInt32(), reader.ReadInt32(), reader.ReadInt32(),
                     (DetailPhase)reader.ReadByte(), (FrameTimingSource)reader.ReadByte(), (DetailPass)reader.ReadByte(), (DetailResult)reader.ReadByte());
-                if (row.Id <= 0 || !index.TryAdd(row.Id, records.Count) || row.ParentId < 0 || row.ParentId >= row.Id ||
-                    row.RootId <= 0 || (row.ParentId == 0 ? row.RootId != row.Id : row.RootId > row.ParentId) ||
-                    row.Link < 0 || row.SnapshotId < 0 || row.ThreadId <= 0 || row.Owner < -3 || row.Owner > owners.Count ||
-                    row.Ordinal < -1 || row.Layer < -1 || row.StartTick < header.ArmedTick || row.StartTick >= header.CutoffTick ||
-                    !IsSelected(row.Phase, (DetailGroup)info.Groups) || !Enum.IsDefined(row.Source) ||
-                    !Enum.IsDefined(row.Pass) || !Enum.IsDefined(row.Result))
-                    throw new InvalidDataException("Invalid contributor entry.");
-
-                if (row.EndTick == 0
-                        ? row.EndThreadId != 0 || row.Result != DetailResult.Unknown
-                        : row.EndThreadId <= 0 || row.Result == DetailResult.Unknown || row.EndTick < row.StartTick ||
-                          row.EndTick < header.StartTick || row.EndTick >= header.CutoffTick)
-                    throw new InvalidDataException("Invalid contributor completion.");
-
+                ValidateDetailRow(header, row, index);
                 records.Add(row);
             }
         }
 
+        var rows = records.MoveToImmutable();
+        ValidateDetailLinks(rows, index, cancellationToken, null);
+        return new((DetailGroup)info.Groups, rows, owners.MoveToImmutable(),
+                   info.Dropped, info.Evicted, info.Pending, info.RetainedFromTick, info.Unmapped);
+    }
+
+    private static DetailRecord DetailAt(ImmutableArray<DetailRecord> records, int position, Sanitization? mapping) =>
+        mapping is null ? records[position] : mapping.Map(records.ItemRef(position));
+
+    private static void ValidateDetailRow(CaptureHeader header, in DetailRecord row, Dictionary<long, int> index)
+    {
+        var info = header.Details!;
+        if (row.Id <= 0 || !index.TryAdd(row.Id, index.Count) || row.ParentId < 0 || row.ParentId >= row.Id ||
+            row.RootId <= 0 || (row.ParentId == 0 ? row.RootId != row.Id : row.RootId > row.ParentId) ||
+            row.Link < 0 || row.SnapshotId < 0 || row.ThreadId <= 0 || row.Owner < -3 || row.Owner > info.OwnerCount ||
+            row.Ordinal < -1 || row.Layer < -1 || row.StartTick < header.ArmedTick || row.StartTick >= header.CutoffTick ||
+            !IsSelected(row.Phase, (DetailGroup)info.Groups) || !Enum.IsDefined(row.Source) ||
+            !Enum.IsDefined(row.Pass) || !Enum.IsDefined(row.Result))
+            throw new InvalidDataException("Invalid contributor entry.");
+
+        if (row.EndTick == 0
+                ? row.EndThreadId != 0 || row.Result != DetailResult.Unknown
+                : row.EndThreadId <= 0 || row.Result == DetailResult.Unknown || row.EndTick < row.StartTick ||
+                  row.EndTick < header.StartTick || row.EndTick >= header.CutoffTick)
+            throw new InvalidDataException("Invalid contributor completion.");
+    }
+
+    private static void ValidateDetailLinks(
+        ImmutableArray<DetailRecord> records, Dictionary<long, int> index, CancellationToken cancellationToken, Sanitization? mapping)
+    {
         // A bounded history can lose a parent independently of a child. Check retained edges
         // in either row order. A detached lock hold can extend beyond the acquiring scope.
-        for (var i = 0; i < records.Count; i++)
+        for (var i = 0; i < records.Length; i++)
         {
             if ((i & 1023) == 0)
                 cancellationToken.ThrowIfCancellationRequested();
 
-            ref readonly var row = ref records.ItemRef(i);
+            var row = DetailAt(records, i, mapping);
             if (row.Link != 0)
             {
                 var origin = row.Phase switch
@@ -125,23 +157,27 @@ internal static partial class FrameTimingCaptureFile
                     DetailPhase.RetireAction or DetailPhase.RetirePromotion => DetailPhase.RetireRequest,
                     _ => DetailPhase.None,
                 };
-                if (origin != DetailPhase.None &&
-                    (row.Link >= row.Id || (index.TryGetValue(row.Link, out var request) &&
-                     (records.ItemRef(request).Phase != origin || records.ItemRef(request).StartTick > row.StartTick))))
-                    throw new InvalidDataException("A contributor disagrees with its linked submission.");
+                if (origin != DetailPhase.None)
+                {
+                    if (row.Link >= row.Id)
+                        throw new InvalidDataException("A contributor cannot precede its linked submission.");
+
+                    if (index.TryGetValue(row.Link, out var request))
+                    {
+                        var submission = DetailAt(records, request, mapping);
+                        if (submission.Phase != origin || submission.StartTick > row.StartTick)
+                            throw new InvalidDataException("A contributor disagrees with its linked submission.");
+                    }
+                }
             }
 
             if (row.ParentId == 0 || !index.TryGetValue(row.ParentId, out var position))
                 continue;
 
-            ref readonly var parent = ref records.ItemRef(position);
+            var parent = DetailAt(records, position, mapping);
             if (row.ThreadId != parent.ThreadId || row.RootId != parent.RootId || row.StartTick < parent.StartTick)
                 throw new InvalidDataException("A contributor disagrees with its retained parent.");
         }
-
-        var groups = (DetailGroup)info.Groups;
-        return new(groups, records.MoveToImmutable(), owners.MoveToImmutable(),
-                   info.Dropped, info.Evicted, info.Pending, info.RetainedFromTick, info.Unmapped);
     }
 
     // All selections include the common construction and presentation ancestry.

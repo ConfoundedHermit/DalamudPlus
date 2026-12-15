@@ -488,6 +488,9 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
     /// <remarks>Defaults to <see langword="false"/>.</remarks>
     public bool EnableFrameTimingOnStartup { get; set; }
 
+    /// <summary>Gets or sets a value indicating whether new frame timing captures require sanitized exports.</summary>
+    public bool SanitizeFrameTimingCaptures { get; set; }
+
     /// <summary>Gets or sets a value indicating whether to track texture allocation by plugins.</summary>
     public bool UseTexturePluginTracking { get; set; }
 

@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -13,7 +14,7 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
     private static readonly FrameTimingCaptureOptions Timed = new(
-        TimeSpan.Zero, TimeSpan.FromSeconds(60), new(90, FrameTimingSource.DxgiPresent, false, true, "test", "rev", null),
+        TimeSpan.Zero, TimeSpan.FromSeconds(60), new(90, FrameTimingSource.DxgiPresent, false, true, "15.0.0.1", "rev", null),
         new("arm workload", "arm machine", false));
 
     private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("dalamud-automatic-export-");
@@ -94,17 +95,28 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
     }
 
     [Theory]
-    [InlineData((int)FrameTimingCaptureStopReason.Manual, 1250)]
-    [InlineData((int)FrameTimingCaptureStopReason.Disabled, 1250)]
-    [InlineData((int)FrameTimingCaptureStopReason.Capacity, 1251)]
-    [InlineData((int)FrameTimingCaptureStopReason.Deadline, 61000)]
-    public async Task WinningCutoffIsExportedExactlyOnce(int stopReason, long expectedCutoff)
+    [InlineData((int)FrameTimingCaptureStopReason.Manual, 1250, false)]
+    [InlineData((int)FrameTimingCaptureStopReason.Disabled, 1250, false)]
+    [InlineData((int)FrameTimingCaptureStopReason.Capacity, 1251, false)]
+    [InlineData((int)FrameTimingCaptureStopReason.Deadline, 61000, false)]
+    [InlineData((int)FrameTimingCaptureStopReason.Manual, 1250, true)]
+    [InlineData((int)FrameTimingCaptureStopReason.Disabled, 1250, true)]
+    [InlineData((int)FrameTimingCaptureStopReason.Capacity, 1251, true)]
+    [InlineData((int)FrameTimingCaptureStopReason.Deadline, 61000, true)]
+    public async Task WinningCutoffIsExportedExactlyOnce(int stopReason, long expectedCutoff, bool sanitize)
     {
         var writes = 0;
         var recorder = this.CreateRecorder(() => Interlocked.Increment(ref writes), capacity: 1);
         var reason = (FrameTimingCaptureStopReason)stopReason;
-        var options = reason == FrameTimingCaptureStopReason.Manual ? Timed with { LeadIn = TimeSpan.FromSeconds(2) } : Timed;
+        var options = Timed with
+        {
+            LeadIn = reason == FrameTimingCaptureStopReason.Manual ? TimeSpan.FromSeconds(2) : TimeSpan.Zero,
+            Sanitize = sanitize,
+        };
         Assert.True(recorder.TryStartCapture(options, out var error, automaticExportPath: this.Destination), error);
+        var armed = Assert.IsType<FrameTimingCaptureStatus>(recorder.CaptureStatus);
+        Assert.Equal(sanitize, armed.Sanitize);
+        Assert.Equal(armed.CaptureId, recorder.AutomaticExport!.CaptureId);
         this.clock.SetTick(1250);
         switch (reason)
         {
@@ -132,22 +144,40 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
         var status = Assert.IsType<FrameTimingAutomaticExport>(recorder.AutomaticExport);
         Assert.True(status.IsCompleted);
         Assert.Null(status.Error);
+        Assert.Equal(sanitize, status.Sanitize);
         var frozen = Assert.IsType<FrameTimingFrozenCapture>(recorder.FrozenCapture);
         Assert.Equal(frozen.Identity, status.CaptureId);
+        Assert.Equal(options, frozen.Options);
+        Assert.Equal(expectedCutoff, frozen.Summary.CutoffTick);
         Assert.Single(this.directory.GetFileSystemInfos());
-        var saved = FrameTimingCaptureFile.Read(status.Path).Capture;
+        var document = FrameTimingCaptureFile.Read(status.Path, TestContext.Current.CancellationToken);
+        Assert.Equal(sanitize, document.IsSanitized);
+        var saved = document.Capture;
         Assert.Equal(reason, saved.StopReason);
-        Assert.Equal(expectedCutoff, saved.Summary.CutoffTick);
-        Assert.Equal(options, saved.Options);
         Assert.Equal(frozen.StopReason, saved.StopReason);
-        Assert.Equal(frozen.Summary.CutoffTick, saved.Summary.CutoffTick);
-        Assert.Equal<FrameTimingRecord>(frozen.Summary.Records, saved.Summary.Records);
+        Assert.Equal(expectedCutoff - (sanitize ? 999 : 0), saved.Summary.CutoffTick);
+        Assert.Equal(frozen.Summary.CoverageComplete, saved.Summary.CoverageComplete);
+        Assert.Equal(frozen.Summary.Records.Count, saved.Summary.Records.Count);
+        if (sanitize)
+        {
+            var header = JsonSerializer.Deserialize<JsonElement>(File.ReadAllLines(status.Path)[1]);
+            Assert.Equal(frozen.Qualification.Reason, header.GetProperty("qualification").GetProperty("reason").GetString());
+            Assert.Equal(new FrameTimingCaptureNotes("", "", false), saved.Options.Notes);
+            Assert.Equal(options.Settings with { Revision = null, ScmVersion = null }, saved.Options.Settings);
+        }
+        else
+        {
+            Assert.Equal(options, saved.Options);
+            Assert.Equal<FrameTimingRecord>(frozen.Summary.Records, saved.Summary.Records);
+        }
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ShutdownBeforeOrAfterLeaseNeverWaitsForTheWriterOrReopensReview(bool stopFirst)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ShutdownBeforeOrAfterLeaseNeverWaitsForTheWriterOrReopensReview(bool stopFirst, bool sanitize)
     {
         var leased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var resume = new ManualResetEventSlim(false);
@@ -159,7 +189,7 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
             if (!resume.Wait(Timeout))
                 throw new TimeoutException();
         });
-        Assert.True(recorder.TryStartCapture(Timed, out var error, automaticExportPath: this.Destination), error);
+        Assert.True(recorder.TryStartCapture(Timed with { Sanitize = sanitize }, out var error, automaticExportPath: this.Destination), error);
         this.clock.SetTick(1250);
         try
         {
@@ -183,6 +213,7 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
             await leased.Task.WaitAsync(Timeout);
             Assert.True(recorder.IsExportingCapture);
             Assert.True(recorder.IsCaptureReviewClosed);
+            Assert.True(recorder.CaptureReviewShutdown.IsCancellationRequested);
             Assert.Null(recorder.FrozenCapture);
             Assert.Null(recorder.AutomaticExport);
             Assert.False(File.Exists(this.Destination));
@@ -195,9 +226,11 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
 
         Assert.Equal(1, writes);
         Assert.Single(this.directory.GetFileSystemInfos());
-        var saved = FrameTimingCaptureFile.Read(this.Destination).Capture;
+        var document = FrameTimingCaptureFile.Read(this.Destination, TestContext.Current.CancellationToken);
+        Assert.Equal(sanitize, document.IsSanitized);
+        var saved = document.Capture;
         Assert.Equal(stopFirst ? FrameTimingCaptureStopReason.Manual : FrameTimingCaptureStopReason.Shutdown, saved.StopReason);
-        Assert.Equal(1250, saved.Summary.CutoffTick);
+        Assert.Equal(sanitize ? 251 : 1250, saved.Summary.CutoffTick);
         Assert.Null(recorder.FrozenCapture);
         Assert.Null(recorder.AutomaticExport);
         Assert.Null(recorder.TryAcquireCaptureExport());
@@ -205,21 +238,28 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
     }
 
     [Theory]
-    [InlineData("collision")]
-    [InlineData("missing directory")]
-    [InlineData("permission")]
-    [InlineData("write")]
-    public async Task FailedWriteReleasesLeaseAndPermitsManualRetry(string failure)
+    [InlineData("collision", false)]
+    [InlineData("missing directory", false)]
+    [InlineData("permission", false)]
+    [InlineData("write", false)]
+    [InlineData("collision", true)]
+    [InlineData("missing directory", true)]
+    [InlineData("permission", true)]
+    public async Task FailedWriteReleasesLeaseAndPermitsManualRetry(string failure, bool sanitize)
     {
         var recorder = this.CreateRecorder(() =>
         {
             if (failure == "permission")
-                throw new UnauthorizedAccessException("Access denied. " + new string('x', 2048));
+                throw new UnauthorizedAccessException("private ⚠ " + new string('x', 2048), new IOException("private nested"));
         });
         var folder = this.directory.CreateSubdirectory("original");
         var destination = Path.Combine(folder.FullName, "attempt.frametime");
         // Exceed the writer's line limit after the temporary file and signature have been written.
-        var options = failure == "write" ? Timed with { Notes = Timed.Notes with { Workload = new string('x', 65536) } } : Timed;
+        var options = Timed with
+        {
+            Notes = failure == "write" ? Timed.Notes with { Workload = new string('x', 65536) } : Timed.Notes,
+            Sanitize = sanitize,
+        };
         Assert.True(recorder.TryStartCapture(options, out var error, automaticExportPath: destination), error);
         if (failure == "collision")
             File.WriteAllText(destination, "keep this file");
@@ -234,10 +274,15 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
         Assert.True(result.IsCompleted);
         Assert.Equal(frozen.Identity, result.CaptureId);
         Assert.Equal(destination, result.Path);
+        Assert.Equal(sanitize, result.Sanitize);
         Assert.False(string.IsNullOrEmpty(result.Error));
         Assert.InRange(result.Error.Length, 1, 1024);
+        Assert.Contains("No new copy was saved", result.Error);
+        Assert.DoesNotContain("private", result.Error);
+        Assert.DoesNotContain(this.directory.Name, result.Error);
+        Assert.DoesNotContain("attempt.frametime", result.Error);
         if (failure == "write")
-            Assert.Contains("supported length", result.Error);
+            Assert.Contains("unsupported capture data", result.Error);
         if (failure == "permission")
             Assert.Contains("Access denied", result.Error);
 
@@ -262,9 +307,34 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
 
         Assert.False(recorder.IsExportingCapture);
         Assert.Same(frozen, recorder.FrozenCapture);
-        var saved = FrameTimingCaptureFile.Read(retry).Capture;
-        Assert.Equal(frozen.Summary.CutoffTick, saved.Summary.CutoffTick);
-        Assert.Equal(Timed.Notes, saved.Options.Notes);
+        var document = FrameTimingCaptureFile.Read(retry, TestContext.Current.CancellationToken);
+        Assert.Equal(sanitize, document.IsSanitized);
+        var saved = document.Capture;
+        Assert.Equal(300, saved.Summary.CutoffTick - saved.ArmedTick);
+        Assert.Equal(sanitize ? new FrameTimingCaptureNotes("", "", false) : Timed.Notes, saved.Options.Notes);
+    }
+
+    [Fact]
+    public async Task SaturatedDeadlineCannotBeChangedOrRetriedAsStandard()
+    {
+        var recorder = this.CreateRecorder();
+        this.clock.SetTick(long.MaxValue - 1000);
+        Assert.True(recorder.TryStartCapture(Timed with { Sanitize = true }, out var error, automaticExportPath: this.Destination), error);
+        this.clock.SetTick(long.MaxValue);
+        recorder.StopCapture();
+        await WaitForIdleAsync(recorder);
+        var result = Assert.IsType<FrameTimingAutomaticExport>(recorder.AutomaticExport);
+        Assert.True(result.Sanitize);
+        Assert.Contains("No new copy was saved", result.Error);
+        using (var lease = Assert.IsType<FrameTimingCaptureExportLease>(recorder.TryAcquireCaptureExport()))
+        {
+            Assert.Equal(FrameTimingCaptureStopReason.Deadline, lease.Capture.StopReason);
+            Assert.Equal(long.MaxValue, lease.Capture.Summary.CutoffTick);
+            Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Write(this.Destination, lease.Capture));
+        }
+
+        Assert.False(recorder.IsExportingCapture);
+        Assert.Empty(this.directory.GetFileSystemInfos());
     }
 
     public void Dispose() => this.directory.Delete(recursive: true);

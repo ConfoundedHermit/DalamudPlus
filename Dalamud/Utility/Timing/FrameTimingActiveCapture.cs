@@ -82,7 +82,7 @@ internal sealed class FrameTimingActiveCapture(
         get
         {
             var request = Volatile.Read(ref this.stop);
-            return new(this.StartTick, this.DeadlineTick, request?.Tick, request?.Reason);
+            return new(this.StartTick, this.DeadlineTick, request?.Tick, request?.Reason, id, options.Sanitize);
         }
     }
 

@@ -28,6 +28,7 @@ internal sealed class FrameTimingRecorder(
     private static long nextCaptureId;
     private readonly Lock lifecycle = new();
     private readonly Lock captureLifecycle = new();
+    private readonly CancellationTokenSource captureReviewShutdown = new();
     private readonly FrameTimingSession?[] sessions = new FrameTimingSession?[BufferCount];
     // Null is disabled, a session admits probes, and ShutDown is terminal.
     private object? admission;
@@ -71,6 +72,9 @@ internal sealed class FrameTimingRecorder(
 
     /// <summary>Gets a value indicating whether shutdown has permanently closed the capture review slot.</summary>
     internal bool IsCaptureReviewClosed => Volatile.Read(ref this.frozenCapture) == ShutDown;
+
+    /// <summary>Gets the shutdown signal for saved-file review workers. Automatic recovery remains independent.</summary>
+    internal CancellationToken CaptureReviewShutdown => this.captureReviewShutdown.Token;
 
     /// <summary>Gets any failure during background capture finalization.</summary>
     internal string? CaptureError => Volatile.Read(ref this.captureError);
@@ -163,6 +167,7 @@ internal sealed class FrameTimingRecorder(
     /// <summary>Closes admission immediately, without waiting on readers or in-flight operations.</summary>
     internal void Shutdown()
     {
+        _ = this.captureReviewShutdown.CancelAsync();
         var observedAdmission = Volatile.Read(ref this.admission);
         var openThroughTick = this.CaptureNow;
         beforeStopCommit?.Invoke(this);
@@ -238,7 +243,7 @@ internal sealed class FrameTimingRecorder(
             }
             catch (Exception ex)
             {
-                error = FrameTimingAutomaticExport.DescribeFailure(ex);
+                error = $"Automatic capture export setup failed. {FrameTimingCaptureFailure.Describe(ex)} No new copy was saved.";
                 return false;
             }
         }
@@ -269,7 +274,7 @@ internal sealed class FrameTimingRecorder(
 
             session = activeSession;
             var id = Interlocked.Increment(ref nextCaptureId);
-            var export = automaticExportPath is null ? null : new FrameTimingAutomaticExport(id, automaticExportPath);
+            var export = automaticExportPath is null ? null : new FrameTimingAutomaticExport(id, automaticExportPath, options.Sanitize);
             try
             {
                 capture = new(id, options, session.Id,
@@ -532,10 +537,14 @@ internal sealed class FrameTimingRecorder(
         catch (Exception ex)
         {
             capture.Abandon();
-            Log.Error(ex, "Could not finalize frame timing capture");
-            Volatile.Write(ref this.captureError, "Could not finalize the frame timing capture.");
+            var error = $"Capture finalization failed. {FrameTimingCaptureFailure.Describe(ex)}";
             if (export is not null)
-                Interlocked.CompareExchange(ref this.automaticExport, export with { IsCompleted = true, Error = this.CaptureError }, export);
+                error += " No new copy was saved.";
+
+            Log.Error("{CaptureError}", error);
+            Volatile.Write(ref this.captureError, error);
+            if (export is not null)
+                Interlocked.CompareExchange(ref this.automaticExport, export with { IsCompleted = true, Error = error }, export);
         }
 
         FrameTimingCaptureExportLease? lease = null;
@@ -560,23 +569,22 @@ internal sealed class FrameTimingRecorder(
 
     private void WriteAutomaticExport(FrameTimingFrozenCapture capture, FrameTimingAutomaticExport export)
     {
-        Exception? failure = null;
+        string? error = null;
         try
         {
             beforeAutomaticExport?.Invoke();
-            FrameTimingCaptureFile.Write(export.Path, capture);
+            FrameTimingCaptureFile.Write(export.Path, capture, sanitize: export.Sanitize);
         }
         catch (Exception ex)
         {
-            failure = ex;
+            error = $"Automatic capture export failed. {FrameTimingCaptureFailure.Describe(ex)} No new copy was saved.";
         }
 
-        var error = failure is null ? null : FrameTimingAutomaticExport.DescribeFailure(failure);
         Interlocked.CompareExchange(ref this.automaticExport, export with { IsCompleted = true, Error = error }, export);
-        if (failure is null)
-            Log.Information("Saved frame timing capture {CaptureId} to {Path}", export.CaptureId, export.Path);
+        if (error is null)
+            Log.Information("Saved frame timing capture {CaptureId} (sanitized: {Sanitized})", export.CaptureId, export.Sanitize);
         else
-            Log.Error(failure, "Could not export frame timing capture {CaptureId} to {Path}", export.CaptureId, export.Path);
+            Log.Error("Frame timing capture {CaptureId} (sanitized: {Sanitized}) {CaptureError}", export.CaptureId, export.Sanitize, error);
     }
 
     private void EndUnboundControlsChange()

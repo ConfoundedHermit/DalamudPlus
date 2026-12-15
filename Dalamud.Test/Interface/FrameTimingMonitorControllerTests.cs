@@ -11,6 +11,8 @@ using Dalamud.Interface.Internal;
 using Dalamud.Utility;
 using Dalamud.Utility.Timing;
 
+using Newtonsoft.Json;
+
 using Xunit;
 
 namespace Dalamud.Test.Interface;
@@ -22,6 +24,43 @@ public class FrameTimingMonitorControllerTests
         typeof(FrameTimingMonitorController).GetField("hitchJob", BindingFlags.Instance | BindingFlags.NonPublic)!;
     private static readonly FieldInfo ReadoutJob =
         typeof(FrameTimingMonitorController).GetField("readoutJob", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SanitizeCapturesDefaultsOffAndSavesIndependentlyOfStartupAndMonitoring(bool startup)
+    {
+        Assert.False(new DalamudConfiguration().SanitizeFrameTimingCaptures);
+        var previous = JsonConvert.SerializeObject(new { EnableFrameTimingOnStartup = startup });
+        var configuration = JsonConvert.DeserializeObject<DalamudConfiguration>(previous)!;
+        var pending = typeof(DalamudConfiguration).GetField("isSaveQueued", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var recorder = new FrameTimingRecorder(capacity: 32);
+        try
+        {
+            var controller = new FrameTimingMonitorController(configuration, recorder, () => FrameTimingSource.None);
+            Assert.False(controller.SanitizeCaptures);
+            Assert.False(Assert.IsType<bool>(pending.GetValue(configuration)));
+            controller.SanitizeCaptures = true;
+            Assert.True(Assert.IsType<bool>(pending.GetValue(configuration)));
+            Assert.True(configuration.SanitizeFrameTimingCaptures);
+            Assert.False(controller.IsEnabled);
+
+            var restored = JsonConvert.DeserializeObject<DalamudConfiguration>(JsonConvert.SerializeObject(configuration))!;
+            Assert.True(recorder.ApplyStartupPreference(restored.EnableFrameTimingOnStartup));
+            var restarted = new FrameTimingMonitorController(restored, recorder, () => FrameTimingSource.None);
+            Assert.True(restarted.SanitizeCaptures);
+            Assert.Equal(startup, restarted.EnableOnStartup);
+            Assert.Equal(startup, restarted.IsEnabled);
+            Assert.Null(restarted.AutomaticExport);
+            restarted.SanitizeCaptures = false;
+            Assert.False(restored.SanitizeFrameTimingCaptures);
+            Assert.Equal(startup, restarted.IsEnabled);
+        }
+        finally
+        {
+            recorder.Shutdown();
+        }
+    }
 
     [Fact]
     public async Task ClosingTheReadoutKeepsTheSessionAndTheStartupPreferenceIsIndependent()
@@ -150,6 +189,27 @@ public class FrameTimingMonitorControllerTests
             Assert.Equal(path, controller.ExportedCapturePath);
             Assert.Same(frozen, controller.FrozenCapture);
             Assert.Equal(revisedNotes, FrameTimingCaptureFile.Read(path).Capture.Options.Notes);
+            Assert.Equal(startNotes, frozen.Options.Notes);
+
+            var original = await File.ReadAllBytesAsync(path, cancellationToken);
+            controller.ExportCapture(frozen, path, revisedNotes, sanitize: true);
+            Assert.Null(controller.ExportedCapturePath);
+            Assert.True(controller.ExportSanitized);
+            await UpdateCaptureUntilAsync(controller, () => !controller.IsExportingCapture);
+            var error = Assert.IsType<string>(controller.CaptureExportError);
+            Assert.Contains("No new copy was saved", error);
+            Assert.DoesNotContain(Path.GetFileName(path), error);
+            Assert.Null(controller.ExportedCapturePath);
+            Assert.Equal(original, await File.ReadAllBytesAsync(path, cancellationToken));
+
+            var copyPath = Path.Combine(directory.FullName, "copy.frametime");
+            controller.ExportCapture(frozen, copyPath, revisedNotes, sanitize: true);
+            Assert.Null(controller.CaptureExportError);
+            Assert.Null(controller.ExportedCapturePath);
+            await UpdateCaptureUntilAsync(controller, () => !controller.IsExportingCapture);
+            Assert.Equal(copyPath, controller.ExportedCapturePath);
+            Assert.True(FrameTimingCaptureFile.Read(copyPath, cancellationToken).IsSanitized);
+            Assert.False(controller.SanitizeCaptures);
             Assert.Equal(startNotes, frozen.Options.Notes);
         }
         finally

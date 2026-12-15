@@ -16,7 +16,7 @@ using Xunit;
 namespace Dalamud.Test.Interface;
 
 /// <summary>Exercises the saved-file comparison worker and the lifetime of its results.</summary>
-public sealed class FrameTimingMonitorComparisonTests
+public sealed partial class FrameTimingMonitorComparisonTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
     private static readonly FieldInfo ComparisonJob =
@@ -88,7 +88,10 @@ public sealed class FrameTimingMonitorComparisonTests
                 controller.UpdateCaptureControls();
                 return !controller.IsStartingCapture;
             }, Timeout));
-            Assert.Contains("already exists", controller.CaptureError);
+            var failure = Assert.IsType<string>(controller.CaptureError);
+            Assert.Contains("already exists", failure);
+            Assert.Contains("No new copy was saved", failure);
+            Assert.DoesNotContain(Path.GetFileName(typeof(FrameTimingMonitorComparisonTests).Assembly.Location), failure);
             Assert.Null(recorder.CaptureStatus);
         }
         finally
@@ -97,8 +100,10 @@ public sealed class FrameTimingMonitorComparisonTests
         }
     }
 
-    [Fact]
-    public async Task AutomaticExportKeepsTheSlotWhileHiddenAndSupportsInspectionAndRetryAfterCollision()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AutomaticExportKeepsTheSlotWhileHiddenAndSupportsInspectionAndRetryAfterCollision(bool sanitize)
     {
         var directory = Directory.CreateTempSubdirectory("dalamud-frame-automatic-interlock-");
         var path = Path.Combine(directory.FullName, "automatic.frametime");
@@ -118,10 +123,16 @@ public sealed class FrameTimingMonitorComparisonTests
         {
             Assert.True(recorder.SetEnabled(true));
             var notes = new FrameTimingCaptureNotes("Armed workload", "Fixture", false);
+            controller.SanitizeCaptures = sanitize;
             controller.StartCapture(TimeSpan.Zero, TimeSpan.FromSeconds(60), 90, notes, automaticExportPath: path);
             await PollAsync(controller.UpdateCaptureControls, () => !controller.IsStartingCapture);
             Assert.Null(controller.CaptureError);
+            controller.SanitizeCaptures = !sanitize;
+            var active = Assert.IsType<FrameTimingCaptureStatus>(controller.CaptureStatus);
+            Assert.Equal(sanitize, active.Sanitize);
             var armed = Assert.IsType<FrameTimingAutomaticExport>(controller.AutomaticExport);
+            Assert.Equal(active.CaptureId, armed.CaptureId);
+            Assert.Equal(sanitize, armed.Sanitize);
             Assert.Equal(path, armed.Path);
             clock.Advance(20);
             RecordUpdate(recorder);
@@ -131,6 +142,7 @@ public sealed class FrameTimingMonitorComparisonTests
             window.OnClose();
             var frozen = Assert.IsType<FrameTimingFrozenCapture>(controller.FrozenCapture);
             Assert.Equal(armed.CaptureId, frozen.Identity);
+            Assert.Equal(sanitize, frozen.Options.Sanitize);
             Assert.Null(controller.CaptureStatus);
             Assert.True(controller.IsExportingCapture);
             controller.SetComparisonPaths(path, retry);
@@ -153,14 +165,18 @@ public sealed class FrameTimingMonitorComparisonTests
 
             var updated = notes with { Workload = "Revised after the run" };
             controller.ExportCapture(frozen, retry, updated);
+            Assert.Null(controller.AutomaticExport);
             await PollAsync(controller.UpdateCaptureControls, () => !controller.IsExportingCapture);
+            Assert.Equal(sanitize, controller.ExportSanitized);
             Assert.Equal(retry, controller.ExportedCapturePath);
             Assert.Null(controller.CaptureExportError);
             controller.SetInspectionPath(retry);
             Assert.True(controller.TryStartComparison());
             await PollComparisonAsync(controller);
             var inspected = Assert.IsType<FrameTimingCaptureProjection>(controller.Inspection);
-            Assert.Equal(updated, inspected.Metadata.Notes);
+            Assert.Equal(sanitize, inspected.Metadata.IsSanitized);
+            Assert.Equal(sanitize ? updated with { Workload = "", Machine = "" } : updated, inspected.Metadata.Notes);
+            Assert.Equal(!sanitize, controller.CanConvertInspection);
             Assert.Equal(notes, frozen.Options.Notes);
             Assert.Equal(FrameTimingCaptureStopReason.Disabled, inspected.Metadata.StopReason);
             Assert.Equal(frozen.Recovery, inspected.Metadata.Recovery);
@@ -704,6 +720,8 @@ public sealed class FrameTimingMonitorComparisonTests
             await PollComparisonAsync(controller);
             var fromSlot = Assert.IsType<FrameTimingCaptureComparisonResult>(controller.Comparison);
             Assert.Null(controller.ComparisonError);
+            Assert.False(fromFile.CandidateIsLocalOriginal);
+            Assert.True(fromSlot.CandidateIsLocalOriginal);
             Assert.Equal(fromFile.Baseline, fromSlot.Baseline);
             Assert.Equal(fromFile.Candidate, fromSlot.Candidate);
             Assert.Equal<FrameTimingComparisonCadenceRow>(fromFile.Cadence, fromSlot.Cadence);
@@ -863,6 +881,47 @@ public sealed class FrameTimingMonitorComparisonTests
             controller.ShutdownComparison();
             await PollComparisonAsync(controller);
             recorder.Shutdown();
+        }
+    }
+
+    /// <summary>Runs the same malformed file through all three inputs of the monitor.</summary>
+    /// <param name="path">The invalid fixture, retained until all three requests finish.</param>
+    /// <returns>The asynchronous assertions on the controller's published results.</returns>
+    internal static async Task AssertRejectedInAllPositionsAsync(string path)
+    {
+        var valid = Path.Combine(AppContext.BaseDirectory, "Utility", "Fixtures", "frame-timing-v1-smoke.frametime");
+        var recorder = new FrameTimingRecorder(capacity: 32);
+        var controller = NewController(recorder);
+        try
+        {
+            controller.SetInspectionPath(path);
+            await AssertRejectedAsync("Capture");
+            controller.SetComparisonPaths(path, valid);
+            await AssertRejectedAsync("Baseline");
+            controller.SetComparisonPaths(valid, path);
+            await AssertRejectedAsync("Candidate");
+        }
+        finally
+        {
+            controller.ShutdownComparison();
+            await PollComparisonAsync(controller);
+            recorder.Shutdown();
+        }
+
+        async Task AssertRejectedAsync(string input)
+        {
+            Assert.Null(controller.ComparisonError);
+            Assert.True(controller.TryStartComparison());
+            var worker = Assert.IsAssignableFrom<Task>(ComparisonJob.GetValue(controller));
+            await worker.WaitAsync(Timeout, TestContext.Current.CancellationToken);
+            controller.UpdateComparison();
+            var error = Assert.IsType<string>(controller.ComparisonError);
+            Assert.StartsWith(input + ":", error);
+            Assert.DoesNotContain(Path.GetFileName(path), error);
+            Assert.DoesNotContain("private", error);
+            Assert.Null(controller.Inspection);
+            Assert.Null(controller.Comparison);
+            Assert.False(controller.CanConvertInspection);
         }
     }
 

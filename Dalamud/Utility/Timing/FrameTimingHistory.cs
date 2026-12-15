@@ -14,13 +14,13 @@ internal sealed class FrameTimingHistory : IReadOnlyList<FrameTimingRecord>
     private const int MaxBlockRecords = 512;
     private static readonly FrameTimingHistory Empty = new([], 0);
 
-    private readonly bool ownsCapture;
+    private readonly FrameTimingRecord[]? captureRecords;
 
-    private FrameTimingHistory(ImmutableArray<ReadOnlyMemory<FrameTimingRecord>> blocks, int length, bool ownsCapture = false)
+    private FrameTimingHistory(ImmutableArray<ReadOnlyMemory<FrameTimingRecord>> blocks, int length, FrameTimingRecord[]? captureRecords = null)
     {
         this.Blocks = blocks;
         this.Length = length;
-        this.ownsCapture = ownsCapture;
+        this.captureRecords = captureRecords;
     }
 
     /// <summary>Gets the total number of records.</summary>
@@ -31,6 +31,10 @@ internal sealed class FrameTimingHistory : IReadOnlyList<FrameTimingRecord>
 
     /// <summary>Gets the immutable blocks in time order.</summary>
     internal ImmutableArray<ReadOnlyMemory<FrameTimingRecord>> Blocks { get; }
+
+    /// <summary>Gets the same detached array as a span for collector validation without copying the blocks.</summary>
+    internal ReadOnlySpan<FrameTimingRecord> CaptureRows =>
+        this.captureRecords is not null || this.Length == 0 ? this.captureRecords : throw new InvalidOperationException("Expected frozen records.");
 
     /// <inheritdoc/>
     public FrameTimingRecord this[int index]
@@ -80,7 +84,7 @@ internal sealed class FrameTimingHistory : IReadOnlyList<FrameTimingRecord>
             blocks.Add(records.AsMemory(i, Math.Min(MaxBlockRecords, records.Length - i)));
         }
 
-        return new(blocks.MoveToImmutable(), records.Length, ownsCapture: true);
+        return new(blocks.MoveToImmutable(), records.Length, records);
     }
 
     /// <summary>Copies records into immutable blocks and reuses matching blocks from the previous read.</summary>
@@ -94,7 +98,7 @@ internal sealed class FrameTimingHistory : IReadOnlyList<FrameTimingRecord>
             return Empty;
 
         // A live read retaining even one capture slice would keep the entire frozen array alive.
-        if (previous?.ownsCapture == true)
+        if (previous?.captureRecords is not null)
             previous = null;
 
         var blockTicks = Math.Max(1, (clockFrequency ?? Stopwatch.Frequency) / 20);

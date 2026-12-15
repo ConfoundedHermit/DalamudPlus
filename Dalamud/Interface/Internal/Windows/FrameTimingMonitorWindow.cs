@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
 using System.Numerics;
 using System.Threading;
 
@@ -47,10 +46,14 @@ internal sealed partial class FrameTimingMonitorWindow : Window
     private string captureMachine = string.Empty;
     private string exportWorkload = string.Empty;
     private string exportMachine = string.Empty;
-    private string captureExportPath = string.Empty;
+    private ExportDestination? standardExport;
+    private ExportDestination? sanitizedExport;
     private bool automaticExport;
-    private string automaticExportPath = string.Empty;
+    private ExportDestination? standardAutomatic;
+    private ExportDestination? sanitizedAutomatic;
+    private (bool Sanitize, string? Destination)? requestedCapture;
     private long? lastAutomaticCapture;
+    private ExportDestination? conversion;
     private string inspectionPath = string.Empty;
     private string baselinePath = string.Empty;
     private string candidatePath = string.Empty;
@@ -724,7 +727,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         }, -1f);
     }
 
-    private static void DrawComparisonMetadata(FrameTimingComparisonMetadata capture)
+    private static void DrawComparisonMetadata(FrameTimingComparisonMetadata capture, bool localOriginal = false)
     {
         var settings = capture.Settings;
         var notes = capture.Notes;
@@ -733,7 +736,12 @@ internal sealed partial class FrameTimingMonitorWindow : Window
                                ? "unavailable"
                                : SourceLabel(settings.EffectivePresentationSource);
         var requested = capture.RequestedDuration is { } duration ? $"{duration.TotalSeconds:G6} s requested" : "manual duration";
-        ImGui.TextWrapped($"Build {settings.BuildVersion}\nRevision {settings.Revision ?? "unavailable"}\nSCM {settings.ScmVersion ?? "unavailable"}");
+        ImGui.TextUnformatted(capture.IsSanitized ? "Sanitized v1"u8 : localOriginal ? "Local original"u8 : "Standard file"u8);
+        var missing = capture.IsSanitized ? "Withheld" : "unavailable";
+        ImGui.TextWrapped($"Build {settings.BuildVersion}\nRevision {settings.Revision ?? missing}\nSCM {settings.ScmVersion ?? missing}");
+        if (capture.IsSanitized)
+            ImGui.TextWrapped("Workload / warmup · Withheld\nMachine / graphics · Withheld"u8);
+
         ImGui.TextWrapped($"Collector {capture.CollectorVersion} · Clock {capture.ClockFrequency:N0} Hz");
         ImGui.TextWrapped($"Presentation: {presentation}\nRecorded budget: {capture.BudgetMilliseconds:G6} ms ({settings.TargetRate:G6} Hz)");
         ImGui.TextWrapped(
@@ -777,6 +785,8 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         FrameTimingComparisonLimit.ClosedWindowNotQualified => "Closed-window qualification was not demonstrated for both captures.",
         FrameTimingComparisonLimit.OperatorConfirmationMissing => "At least one capture lacks operator confirmation that controls were closed.",
         FrameTimingComparisonLimit.OperatorNotesDiffer => "Operator workload or machine notes differ.",
+        FrameTimingComparisonLimit.BaselineSanitized => "Baseline withholds user notes. Recorded plugin names remain visible. IDs apply only within that file.",
+        FrameTimingComparisonLimit.CandidateSanitized => "Candidate withholds user notes. Recorded plugin names remain visible. IDs apply only within that file.",
         FrameTimingComparisonLimit.ContributorGroupsDiffer => "Contributor selections differ. Probe cost and observable work can differ between runs.",
         FrameTimingComparisonLimit.IncompleteContributorCoverage => "Contributor evidence is incomplete in at least one capture. Check retention, missing links and owner mappings.",
         FrameTimingComparisonLimit.GpuTimingDiffers => "Only one capture sampled GPU commands. Query overhead can affect CPU measurements.",
@@ -911,6 +921,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
     private void DrawInspectionResult(FrameTimingCaptureProjection capture)
     {
         ImGui.Separator();
+        this.DrawConversionControls(capture);
         DrawComparisonMetadata(capture.Metadata);
         if (capture.Metadata.HasReducedCollectorValidation)
             ImGui.TextWrapped("Unrecognized collector version. Collector-specific timing and replay checks were skipped."u8);
@@ -986,7 +997,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
                 ImGui.TableNextColumn();
                 DrawComparisonMetadata(result.Baseline);
                 ImGui.TableNextColumn();
-                DrawComparisonMetadata(result.Candidate);
+                DrawComparisonMetadata(result.Candidate, result.CandidateIsLocalOriginal);
             }
         }
 
@@ -1176,7 +1187,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
                 ImGui.Checkbox("Use current frozen capture"u8, ref this.useFrozenCandidate);
 
             if (this.useFrozenCandidate)
-                ImGui.TextDisabled("Candidate uses the frozen capture and its export notes."u8);
+                ImGui.TextWrapped("Local original · The candidate includes local details and edited notes. Open the saved file to see what you shared."u8);
             else
                 ImGui.InputText("Candidate"u8, ref this.candidatePath, MaximumPathLength);
 
@@ -1206,7 +1217,8 @@ internal sealed partial class FrameTimingMonitorWindow : Window
 
             if (this.controller.IsComparingCaptures)
             {
-                ImGui.TextDisabled(this.controller.IsCancelingComparison ? "Waiting for the canceled analysis to finish…"u8
+                ImGui.TextDisabled(this.controller.IsCancelingComparison ? "Waiting for the canceled job to finish…"u8
+                                       : this.controller.IsConvertingInspection ? "Exporting a sanitized copy of the inspected capture…"u8
                                        : inspect ? "Reading capture…"u8 : "Comparing captures…"u8);
             }
         }
@@ -1218,12 +1230,17 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         if (this.controller.Comparison is null)
             this.formattedPhases = null;
         if (this.controller.Inspection is null)
+        {
             this.formattedInspection = null;
+            this.conversion = null;
+        }
 
         if (this.controller.ComparisonError is { } error)
             ImGui.TextWrapped(error);
         else if (this.controller.Inspection is { } inspection)
             this.DrawInspectionResult(inspection);
+        else if (this.controller.ConversionError is { } conversionError)
+            ImGui.TextWrapped(conversionError);
         else if (this.controller.Comparison is { } comparison)
             this.DrawComparisonResult(comparison);
     }
@@ -1312,13 +1329,19 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         }
 
         var status = this.controller.CaptureStatus;
-        var automatic = this.controller.AutomaticExport;
+        var automatic = this.controller.IsStartingCapture ? null : this.controller.AutomaticExport;
+        if (!this.controller.IsStartingCapture && (this.controller.CaptureError is null || automatic is not null))
+            this.requestedCapture = null;
+
         if (automatic is not null && this.lastAutomaticCapture != automatic.CaptureId)
         {
             // Consume the opt-in only after successful arming. Leave invalid input in place for correction.
             this.lastAutomaticCapture = automatic.CaptureId;
             this.automaticExport = false;
-            this.automaticExportPath = string.Empty;
+            if (automatic.Sanitize)
+                this.sanitizedAutomatic = null;
+            else
+                this.standardAutomatic = null;
         }
 
         var label = status is not null ? "Captures (in progress)###FrameTimingCaptures"u8
@@ -1330,12 +1353,29 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         if (!ImGui.CollapsingHeader(label))
             return capture;
 
+        var sanitize = this.controller.SanitizeCaptures;
+        if (ImGui.Checkbox("Sanitize captures"u8, ref sanitize))
+            this.controller.SanitizeCaptures = sanitize;
+        ImGui.SameLine();
+        ImGui.TextDisabled(sanitize ? "Next capture · Sanitized"u8 : "Next capture · Standard"u8);
+        DrawSharingHelp();
+        if (sanitize)
+            DrawSanitizedDisclosure();
+
+        if (this.requestedCapture is { } request)
+        {
+            if (request.Destination is { } path)
+                ImGui.TextWrapped($"Requested automatic export · {ExportMode(request.Sanitize)} · {path}");
+            else
+                ImGui.TextDisabled($"Requested capture · {ExportMode(request.Sanitize)}");
+        }
+
         if (automatic is not null)
         {
             var state = automatic.Error is not null ? "failed"
                       : automatic.IsCompleted ? "saved"
                       : this.controller.IsExportingCapture ? "writing" : "armed";
-            ImGui.TextWrapped($"Capture #{automatic.CaptureId} · Automatic export {state} · {automatic.Path}");
+            ImGui.TextWrapped($"Capture #{automatic.CaptureId} · Automatic export {state} · {ExportMode(automatic.Sanitize)} · {automatic.Path}");
             if (automatic.Error is { } failure)
             {
                 ImGui.TextWrapped(failure);
@@ -1387,32 +1427,36 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         this.DrawContributorSelection();
         ImGui.InputText("Run workload / warmup"u8, ref this.captureWorkload, MaximumNotesLength);
         ImGui.InputText("Run machine / graphics"u8, ref this.captureMachine, MaximumNotesLength);
-        if (ImGui.Checkbox("Automatically export the next timed capture"u8, ref this.automaticExport) &&
-            this.automaticExport && this.automaticExportPath.Length == 0 && this.captureExportDirectory is { Length: > 0 } directory)
-        {
-            this.automaticExportPath = Path.Combine(directory, $"dalamud-frame-timing-{Guid.NewGuid():N}.frametime");
-        }
-
+        ImGui.Checkbox("Automatically export the next timed capture"u8, ref this.automaticExport);
+        string? automaticPath = null;
         if (this.automaticExport)
         {
-            ImGui.InputText("Automatic export path"u8, ref this.automaticExportPath, MaximumPathLength);
-            if (this.automaticExportPath.Length > 0)
-                ImGui.TextWrapped($"Destination · {this.automaticExportPath}");
-            ImGui.TextWrapped("Enter the full path to a new .frametime file in an existing folder. The timed run saves the notes above without post-run confirmation, even if stopped early."u8);
+            var sanitize = this.controller.SanitizeCaptures;
+            var destination = sanitize
+                                  ? this.sanitizedAutomatic ??= this.NewSanitizedDestination()
+                                  : this.standardAutomatic ??= this.NewStandardAutomaticDestination();
+            destination.Draw("Automatic export path"u8, sanitize);
+            automaticPath = destination.Resolved;
+            ImGui.TextWrapped(sanitize
+                                  ? "The timed run saves a sanitized copy without notes, even if stopped early. Local notes remain visible."u8
+                                  : "The timed run saves the notes above without post-run confirmation, even if stopped early."u8);
         }
 
         var startManual = ImGui.Button("Start manual capture"u8);
         ImGui.SameLine();
-        var startTimed = ImGui.Button("Start timed capture"u8);
+        bool startTimed;
+        using (ImRaii.Disabled(this.automaticExport && automaticPath is null))
+            startTimed = ImGui.Button("Start timed capture"u8);
         if (startManual || startTimed)
         {
+            this.requestedCapture = (this.controller.SanitizeCaptures, startTimed ? automaticPath : null);
             this.controller.StartCapture(
                 TimeSpan.FromSeconds(this.captureLeadInSeconds),
                 startTimed ? timedDuration : null,
                 this.targetRate,
                 new(this.captureWorkload, this.captureMachine, false),
                 expectedCycles,
-                startTimed && this.automaticExport ? this.automaticExportPath : null,
+                startTimed ? automaticPath : null,
                 this.captureDetails,
                 this.captureGpuTiming);
         }
@@ -1422,6 +1466,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
 
     private void DrawActiveCaptureControls(FrameTimingCaptureStatus status)
     {
+        ImGui.TextUnformatted($"Capture #{status.CaptureId} · {ExportMode(status.Sanitize)}");
         if (status.CutoffTick is not null)
         {
             ImGui.TextDisabled("Finalizing capture…"u8);
@@ -1453,8 +1498,8 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         this.exportWorkload = notes.Workload;
         this.exportMachine = notes.Machine;
         this.confirmClosedControls = notes.ConfirmClosedControls;
-        var filename = $"dalamud-frame-timing-{capture.Summary.SessionId}-{capture.Summary.RetainedFromTick}.frametime";
-        this.captureExportPath = this.captureExportDirectory is { Length: > 0 } directory ? Path.Combine(directory, filename) : filename;
+        this.standardExport = null;
+        this.sanitizedExport = null;
     }
 
     private FrameTimingCaptureNotes GetExportNotes()
@@ -1472,7 +1517,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         var summary = capture.Summary;
         var duration = (summary.CutoffTick - summary.RetainedFromTick) / (double)summary.ClockFrequency;
         var requested = capture.Options.Duration is { } timed ? $"{timed.TotalSeconds:F1} s requested" : "Manual duration";
-        ImGui.TextUnformatted($"Frozen capture · {CaptureStopLabel(capture.StopReason)} · {duration:F2} s recorded · {requested}");
+        ImGui.TextUnformatted($"Frozen capture #{capture.Identity} · {CaptureStopLabel(capture.StopReason)} · {duration:F2} s recorded · {requested}");
         if (summary.CutoffTick == summary.RetainedFromTick)
             ImGui.TextWrapped("The capture ended before there was a measured range."u8);
         ImGui.TextWrapped($"Lead-in {capture.Options.LeadIn.TotalSeconds:F1} s · Captured target {capture.Options.Settings.TargetRate:G} fps · " +
@@ -1493,6 +1538,9 @@ internal sealed partial class FrameTimingMonitorWindow : Window
 
         using (ImRaii.Disabled(this.controller.IsExportingCapture))
         {
+            if (capture.Options.Sanitize)
+                ImGui.TextWrapped("All exports of this capture are sanitized. The local original and edited notes stay visible here and in Compare."u8);
+
             ImGui.InputText("Export workload / warmup"u8, ref this.exportWorkload, MaximumNotesLength);
             ImGui.InputText("Export machine / graphics"u8, ref this.exportMachine, MaximumNotesLength);
             if (capture.Options.Duration is not null)
@@ -1501,22 +1549,8 @@ internal sealed partial class FrameTimingMonitorWindow : Window
                 ImGui.TextWrapped("Confirm only if the monitor, its dialogs, and the Debug menu stayed hidden throughout the timed capture."u8);
             }
 
-            ImGui.InputText("Export path"u8, ref this.captureExportPath, MaximumPathLength);
-            ImGui.TextDisabled("Choose a new .frametime file in an existing folder."u8);
-            using (ImRaii.Disabled(this.controller.IsStartingCapture || this.controller.IsComparingCaptures ||
-                                   this.controller.CaptureStatus is not null || string.IsNullOrWhiteSpace(this.captureExportPath)))
-            {
-                if (ImGui.Button("Export frozen capture"u8))
-                    this.controller.ExportCapture(capture, this.captureExportPath, this.GetExportNotes());
-            }
+            this.DrawExportControls(capture);
         }
-
-        if (this.controller.IsExportingCapture)
-            ImGui.TextDisabled("Exporting…"u8);
-        if (this.controller.CaptureExportError is { } exportError)
-            ImGui.TextWrapped(exportError);
-        else if (this.controller.ExportedCapturePath is { } exportedPath)
-            ImGui.TextWrapped($"Saved capture to {exportedPath}");
     }
 
     private FrameTimingPhaseView? DrawPhaseSelector(FrameTimingRange range)

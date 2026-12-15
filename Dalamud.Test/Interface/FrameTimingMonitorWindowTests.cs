@@ -297,6 +297,31 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                     fixture.ClickControl("Done", inPopup: true);
                     Assert.DoesNotContain("operations · ~", fixture.LoggedFrame());
                     Assert.Same(view, fixture.Controller.FrozenCapture!.DetailView);
+
+                    fixture.ClickControl("Frozen capture · Contributor evidence");
+                    var path = Path.Combine(Path.GetTempPath(), $"dalamud-plugins-{Guid.NewGuid():N}.frametime");
+                    try
+                    {
+                        Assert.Contains("keep recorded plugin names", fixture.LoggedFrame());
+                        fixture.EnterText("Sanitized export path", path, replace: true);
+                        fixture.ClickControl("Export sanitized copy");
+                        fixture.FrameUntil(() => !fixture.Controller.IsExportingCapture);
+                        Assert.Null(fixture.Controller.CaptureExportError);
+                        fixture.ClickControl("Captures###FrameTimingCaptures");
+                        fixture.ClickControl("Inspect##FrameTimingView");
+                        fixture.EnterText("Saved capture", path);
+                        fixture.ClickControl("Inspect");
+                        fixture.FrameUntil(() => !fixture.Controller.IsComparingCaptures);
+                        Assert.Null(fixture.Controller.ComparisonError);
+                        var shared = fixture.LoggedFrame();
+                        Assert.Contains("Sanitized v1", shared);
+                        Assert.Contains("Review the plugin names", shared);
+                        Assert.Contains("Test plugin", shared);
+                    }
+                    finally
+                    {
+                        File.Delete(path);
+                    }
                 }
                 finally
                 {
@@ -383,6 +408,16 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
     {
         await Task.Factory.StartNew(
             RunCaptureExportPathTest,
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task NativeSanitizedDestinationsStaySeparateAndTheRunningCaptureKeepsItsMode()
+    {
+        await Task.Factory.StartNew(
+            RunSanitizedExportTest,
             TestContext.Current.CancellationToken,
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default);
@@ -1793,7 +1828,8 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
 
     private static void RunCaptureExportPathTest()
     {
-        using var fixture = new NativeFixture();
+        using var fixture = new NativeFixture { WindowHeight = 1000 };
+        ImGui.GetIO().DisplaySize = new Vector2(1050, 1100);
         fixture.Controller.SetEnabled(true);
         fixture.FrameUntil(() => fixture.Controller.IsEnabled && !fixture.Controller.IsChangingCollection);
         fixture.Controller.StartCapture(TimeSpan.Zero, null, 60, new("Fixture", "", false));
@@ -1817,9 +1853,39 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             fixture.FrameUntil(() => fixture.Controller.ExportedCapturePath is not null || fixture.Controller.CaptureExportError is not null);
 
             Assert.Null(fixture.Controller.CaptureExportError);
-            Assert.Equal(enteredPath, fixture.Controller.ExportedCapturePath);
+            Assert.Equal(Path.GetFullPath(enteredPath), fixture.Controller.ExportedCapturePath);
             Assert.True(File.Exists(enteredPath));
             Assert.False(File.Exists(trimmedPath));
+
+            var original = File.ReadAllBytes(enteredPath);
+            fixture.EnterText("Sanitized export path", enteredPath, replace: true);
+            fixture.ClickControl("Export sanitized copy");
+            fixture.FrameUntil(() => !fixture.Controller.IsExportingCapture);
+            Assert.True(fixture.Controller.ExportSanitized);
+            Assert.Null(fixture.Controller.ExportedCapturePath);
+            Assert.Contains("No new copy was saved", fixture.LoggedFrame());
+            Assert.DoesNotContain("Saved sanitized copy", fixture.LoggedFrame());
+            Assert.Equal(original, File.ReadAllBytes(enteredPath));
+
+            fixture.EnterText("Sanitized export path", trimmedPath, replace: true);
+            fixture.ClickControl("Export sanitized copy");
+            fixture.FrameUntil(() => !fixture.Controller.IsExportingCapture);
+            Assert.Null(fixture.Controller.CaptureExportError);
+            Assert.Equal(Path.GetFullPath(trimmedPath), fixture.Controller.ExportedCapturePath);
+            Assert.Contains("Saved sanitized copy", fixture.LoggedFrame());
+            Assert.True(FrameTimingCaptureFile.Read(trimmedPath).IsSanitized);
+            Assert.Equal(original, File.ReadAllBytes(enteredPath));
+
+            fixture.ClickControl("Captures###FrameTimingCaptures");
+            fixture.ClickControl("Compare##FrameTimingView");
+            fixture.EnterText("Baseline", enteredPath);
+            fixture.EnterText("Candidate", trimmedPath);
+            fixture.ClickControl("Compare");
+            fixture.FrameUntil(() => !fixture.Controller.IsComparingCaptures);
+            Assert.Null(fixture.Controller.ComparisonError);
+            var report = fixture.LoggedFrame();
+            Assert.Contains("Candidate withholds user notes", report);
+            Assert.DoesNotContain("Operator workload or machine notes differ", report);
         }
         finally
         {
@@ -1831,6 +1897,66 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                 File.Delete(Path.Combine(directory, "capture.frametime"));
                 Directory.Delete(directory);
             }
+        }
+    }
+
+    private static void RunSanitizedExportTest()
+    {
+        var directory = Directory.CreateTempSubdirectory("dalamud-share-");
+        try
+        {
+            var standard = Path.Combine(directory.FullName, "standard.frametime");
+            var clock = new ManualClock();
+            clock.AdvanceRefreshInterval();
+            using var fixture = new NativeFixture(captureClock: clock, exportDirectory: directory.FullName) { WindowHeight = 1450 };
+            ImGui.GetIO().DisplaySize = new Vector2(1050, 1550);
+            fixture.ClickControl("Captures###FrameTimingCaptures");
+            Assert.Contains("Next capture · Standard", fixture.LoggedFrame());
+            fixture.ClickControl("Sanitize captures");
+            Assert.True(fixture.Controller.SanitizeCaptures);
+            Assert.Contains("keep recorded plugin names", fixture.LoggedFrame());
+            fixture.ClickControl("What is shared?");
+            // Ending the popup closes ImGui's log buffer before the parent window can read it.
+            fixture.Frame(() => Assert.True(ImGui.IsPopupOpen("Sharing a capture"u8)));
+            fixture.ClickControl("Close", inPopup: true);
+            fixture.Frame(() => Assert.False(ImGui.IsPopupOpen("Sharing a capture"u8)));
+            Assert.False(fixture.Controller.IsEnabled);
+            Assert.True(fixture.Recorder.SetEnabled(true));
+            fixture.ClickControl("Automatically export the next timed capture");
+            Assert.Contains("dalamud-frame-timing-sanitized-", fixture.LoggedFrame());
+            fixture.ClickControl("Sanitize captures");
+            Assert.DoesNotContain("dalamud-frame-timing-sanitized-", fixture.LoggedFrame());
+            fixture.EnterText("Automatic export path", standard, replace: true);
+            fixture.ClickControl("Sanitize captures");
+            var preview = fixture.LoggedFrame();
+            Assert.DoesNotContain(standard, preview);
+            fixture.ClickControl("Start timed capture");
+            fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
+            Assert.Null(fixture.Controller.CaptureError);
+            var automatic = Assert.IsType<FrameTimingAutomaticExport>(fixture.Controller.AutomaticExport);
+            Assert.True(automatic.Sanitize);
+            Assert.Contains(automatic.Path, preview);
+            fixture.ClickControl("Sanitize captures");
+            Assert.False(fixture.Controller.SanitizeCaptures);
+            fixture.ClickControl("Stop before recording");
+            fixture.FrameUntil(() => !fixture.Controller.HasCaptureWork);
+            Assert.Null(fixture.Controller.AutomaticExport?.Error);
+            Assert.True(FrameTimingCaptureFile.Read(automatic.Path).IsSanitized);
+            Assert.True(fixture.Controller.FrozenCapture!.Options.Sanitize);
+            fixture.ClickControl("Export frozen capture");
+            fixture.FrameUntil(() => !fixture.Controller.IsExportingCapture);
+            var saved = Assert.IsType<string>(fixture.Controller.ExportedCapturePath);
+            Assert.NotEqual(automatic.Path, saved);
+            Assert.StartsWith("dalamud-frame-timing-sanitized-", Path.GetFileName(saved));
+            Assert.True(FrameTimingCaptureFile.Read(saved).IsSanitized);
+            Assert.Contains("Saved sanitized copy", fixture.LoggedFrame());
+            fixture.ClickControl("Automatically export the next timed capture");
+            Assert.Contains(standard, fixture.LoggedFrame());
+            Assert.False(File.Exists(standard));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
         }
     }
 
@@ -1899,6 +2025,32 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             Assert.DoesNotContain("Baseline", report);
             Assert.DoesNotContain("Deltas", report);
 
+            var copy = Path.Combine(directory.FullName, "shared.frametime");
+            review.EnterText("Sanitized copy path", copy, replace: true);
+            review.ClickControl("Export sanitized copy##Inspected");
+            review.FrameUntil(() => !review.Controller.IsConvertingInspection);
+            Assert.Null(review.Controller.ConversionError);
+            Assert.Equal(copy, review.Controller.ConvertedCapturePath);
+            Assert.Contains("Saved sanitized copy", review.LoggedFrame());
+            review.EnterText("Saved capture", copy, replace: true);
+            Assert.Null(review.Controller.ConvertedCapturePath);
+            review.ClickControl("Inspect");
+            review.FrameUntil(() => !review.Controller.IsComparingCaptures);
+            Assert.Null(review.Controller.ComparisonError);
+            var sanitized = review.LoggedFrame();
+            Assert.Contains("Sanitized v1", sanitized);
+            Assert.Contains($"Build {saved.Metadata.Settings.BuildVersion}", sanitized);
+            var settings = review.Controller.Inspection!.Metadata.Settings;
+            Assert.Contains($"Revision {settings.Revision ?? "Withheld"}", sanitized);
+            Assert.Contains($"SCM {settings.ScmVersion ?? "Withheld"}", sanitized);
+            Assert.Contains(saved.Metadata.Qualification.Reason, sanitized);
+            Assert.Contains("Machine / graphics · Withheld", sanitized);
+            Assert.Contains("select Plugin Draw and Update", sanitized);
+            Assert.DoesNotContain("Pause at 58 seconds", sanitized);
+            Assert.Contains("At least 2000 ms without another entry", sanitized);
+            Assert.Contains("already sanitized", sanitized);
+            Assert.DoesNotContain("Export sanitized copy", sanitized);
+
             var legacy = Path.Combine(AppContext.BaseDirectory, "Utility", "Fixtures", "frame-timing-v1-smoke.frametime");
             review.EnterText("Saved capture", legacy, replace: true);
             Assert.Null(review.Controller.Inspection);
@@ -1906,6 +2058,7 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             review.FrameUntil(() => !review.Controller.IsComparingCaptures);
             Assert.Null(review.Controller.ComparisonError);
             Assert.Contains("Renderer completion evidence is unavailable", review.LoggedFrame());
+            Assert.Contains("collector 5 or 6", review.LoggedFrame());
             Assert.Null(review.Controller.Comparison);
             Assert.False(review.Controller.IsEnabled);
         }
@@ -2115,6 +2268,7 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             Assert.Equal(result.Baseline.Qualification, result.Candidate.Qualification);
             Assert.Equal(recordedNotes, frozen.Options.Notes);
             Assert.Same(frozen, fixture.Controller.FrozenCapture);
+            Assert.Contains("Local original", fixture.LoggedFrame());
         }
         finally
         {
@@ -2224,7 +2378,8 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             Func<FrameTimingSource>? getOverlaySource = null,
             Action<FrameTimingRecorder>? beforeStopCommit = null,
             TimeProvider? timeProvider = null,
-            TimeProvider? captureClock = null)
+            TimeProvider? captureClock = null,
+            string? exportDirectory = null)
         {
             this.previousGui = ImGui.GetCurrentContext();
             this.previousPlot = ImPlot.GetCurrentContext();
@@ -2245,7 +2400,7 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             this.Recorder = new FrameTimingRecorder(capacity, beforeStopCommit, captureClock: captureClock);
             this.Controller = new FrameTimingMonitorController(
                 new DalamudConfiguration(), this.Recorder, getOverlaySource ?? (() => FrameTimingSource.DxgiPresent), timeProvider);
-            this.window = new FrameTimingMonitorWindow(this.Controller) { IsOpen = true };
+            this.window = new FrameTimingMonitorWindow(this.Controller, exportDirectory) { IsOpen = true };
         }
 
         public FrameTimingRecorder Recorder { get; }

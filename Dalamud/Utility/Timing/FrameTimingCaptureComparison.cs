@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.IO;
 using System.Linq;
 using System.Threading;
 
@@ -13,12 +14,19 @@ internal static class FrameTimingCaptureComparison
     /// <param name="path">The saved capture path.</param>
     /// <param name="cancellationToken">Cancels import and analysis between bounded operations.</param>
     /// <returns>The compact capture projection.</returns>
-    internal static FrameTimingCaptureProjection Read(string path, CancellationToken cancellationToken)
+    internal static FrameTimingCaptureProjection Read(string path, CancellationToken cancellationToken) =>
+        Analyze(FrameTimingCaptureFile.Read(path, cancellationToken), cancellationToken);
+
+    /// <summary>Inspects one file and binds any later conversion to the bytes validated here.</summary>
+    /// <param name="path">The saved capture path.</param>
+    /// <param name="cancellationToken">Cancels import and analysis between bounded operations.</param>
+    /// <returns>The preview and, for an eligible source, its local conversion information.</returns>
+    internal static FrameTimingCaptureProjection Inspect(string path, CancellationToken cancellationToken)
     {
-        var document = FrameTimingCaptureFile.Read(path, cancellationToken);
-        return Analyze(
-            document.Capture, document.CollectorVersion, document.HasReducedCollectorValidation,
-            document.Capture.Options.Notes, cancellationToken);
+        var fullPath = Path.GetFullPath(path);
+        var (document, digest) = FrameTimingCaptureFile.ReadForInspection(fullPath, cancellationToken);
+        var preview = Analyze(document, cancellationToken);
+        return document.CanSanitize ? preview with { InspectedPath = fullPath, Digest = digest } : preview;
     }
 
     /// <summary>Analyzes a capture frozen by the current collector.</summary>
@@ -37,7 +45,7 @@ internal static class FrameTimingCaptureComparison
         FrameTimingFrozenCapture capture, FrameTimingCaptureNotes? notes, CancellationToken cancellationToken) =>
         Analyze(
             capture, FrameTimingCaptureFile.VersionFor(capture), hasReducedCollectorValidation: false,
-            notes ?? capture.Options.Notes, cancellationToken);
+            notes ?? capture.Options.Notes, isSanitized: false, cancellationToken) with { IsLocalOriginal = true };
 
     /// <summary>Compares two compact capture projections.</summary>
     /// <param name="baseline">The reference capture.</param>
@@ -69,12 +77,20 @@ internal static class FrameTimingCaptureComparison
             cadence,
             phases,
             new(baseline.Replay, candidate.Replay),
-            GetLimits(baseline.Metadata, candidate.Metadata).ToImmutableArray());
+            GetLimits(baseline.Metadata, candidate.Metadata).ToImmutableArray())
+        {
+            CandidateIsLocalOriginal = candidate.IsLocalOriginal,
+        };
     }
+
+    private static FrameTimingCaptureProjection Analyze(FrameTimingCaptureDocument document, CancellationToken cancellationToken) =>
+        Analyze(
+            document.Capture, document.CollectorVersion, document.HasReducedCollectorValidation,
+            document.Capture.Options.Notes, document.IsSanitized, cancellationToken);
 
     private static FrameTimingCaptureProjection Analyze(
         FrameTimingFrozenCapture capture, int collectorVersion, bool hasReducedCollectorValidation,
-        FrameTimingCaptureNotes notes, CancellationToken cancellationToken)
+        FrameTimingCaptureNotes notes, bool isSanitized, CancellationToken cancellationToken)
     {
         var summary = capture.Summary;
         var options = capture.Options;
@@ -87,6 +103,7 @@ internal static class FrameTimingCaptureComparison
             range.DurationSeconds, range.BudgetMilliseconds, capture.StopReason, range.CoverageComplete,
             summary.Records.Count, summary.Capacity, summary.DroppedRecords, summary.UnreadRecords)
         {
+            IsSanitized = isSanitized,
             Recovery = capture.Recovery,
             Gpu = capture.Gpu,
             Details = capture.DetailView ?? (capture.Details is { } details ? FrameTimingDetailProjection.Create(details, summary, cancellationToken) : null),
@@ -122,6 +139,12 @@ internal static class FrameTimingCaptureComparison
 
         if (b.HasReducedCollectorValidation)
             yield return FrameTimingComparisonLimit.CandidateCollectorValidationReduced;
+
+        if (a.IsSanitized)
+            yield return FrameTimingComparisonLimit.BaselineSanitized;
+
+        if (b.IsSanitized)
+            yield return FrameTimingComparisonLimit.CandidateSanitized;
 
         if (string.IsNullOrWhiteSpace(left.Revision) || left.Revision == "N/A" || string.IsNullOrWhiteSpace(right.Revision) || right.Revision == "N/A")
             yield return FrameTimingComparisonLimit.RevisionUnavailable;
@@ -168,7 +191,7 @@ internal static class FrameTimingCaptureComparison
         if (!a.Notes.ConfirmClosedControls || !b.Notes.ConfirmClosedControls)
             yield return FrameTimingComparisonLimit.OperatorConfirmationMissing;
 
-        if (a.Notes.Workload != b.Notes.Workload || a.Notes.Machine != b.Notes.Machine)
+        if (!a.IsSanitized && !b.IsSanitized && (a.Notes.Workload != b.Notes.Workload || a.Notes.Machine != b.Notes.Machine))
             yield return FrameTimingComparisonLimit.OperatorNotesDiffer;
     }
 }

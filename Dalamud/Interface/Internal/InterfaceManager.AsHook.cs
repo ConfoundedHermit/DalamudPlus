@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
+using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Utility;
 using Dalamud.Utility.Timing;
@@ -124,8 +125,8 @@ internal unsafe partial class InterfaceManager
             // The native status belongs to the continuation. The callback outcome describes overlay work.
             continuation.End(status >= 0 ? FrameTimingOutcome.Completed : FrameTimingOutcome.Failed, status);
             if (status < 0 && target == FrameTimingTarget.Display && Dx11Renderer.GpuQueries.IsDeviceLost(status) &&
-                this.backend?.Renderer is Dx11Renderer renderer)
-                renderer.NotifyDeviceLost();
+                this.backend is Dx11Win32Backend backend)
+                backend.NotifyPresentDeviceLost(swapChain, status);
 
             outcome = overlayOutcome;
             return status;

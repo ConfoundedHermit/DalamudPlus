@@ -6,6 +6,7 @@ using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game;
@@ -44,6 +45,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
     // The backend serializes graphics work. Only invalidation can race the owner.
     private volatile FrameTimingGpuPool? gpuTiming;
+    private int gpuTimingDeviceLost;
     private bool releaseUnmanagedResourceCalled;
 
     private ComPtr<ID3D11Device> device;
@@ -301,12 +303,15 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         var enabled = FrameTimingRecorder.Instance.GpuTiming;
         if (pool is null)
         {
-            if (!enabled)
+            if (!enabled || Volatile.Read(ref this.gpuTimingDeviceLost) != 0)
                 return;
 
             try
             {
                 this.gpuTiming = pool = new FrameTimingGpuPool(new GpuQueries(this.device.Get(), this.context.Get()));
+                // Pair with NotifyDeviceLost so either it sees the new pool or we see the loss.
+                if (Interlocked.CompareExchange(ref this.gpuTimingDeviceLost, 0, 0) != 0)
+                    pool.DeviceLost();
             }
             catch (Exception)
             {
@@ -324,7 +329,11 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     internal void InvalidateGpuTiming() => this.gpuTiming?.Invalidate();
 
     /// <summary>Reports a device failure without calling the immediate context.</summary>
-    internal void NotifyDeviceLost() => this.gpuTiming?.DeviceLost();
+    internal void NotifyDeviceLost()
+    {
+        if (Interlocked.Exchange(ref this.gpuTimingDeviceLost, 1) == 0)
+            this.gpuTiming?.DeviceLost();
+    }
 
     /// <summary>Samples only copies on this renderer's immediate context under the viewport read guards.</summary>
     /// <param name="context">The context already acquired by the copy operation.</param>
@@ -928,6 +937,9 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         if (this.blurTexWidth == width && this.blurTexHeight == height && this.blurTexFormat == format)
             return;
 
+        // A failed allocation can be followed by another replay of the same snapshot.
+        // Keep the cache invalid until every texture and view is ready.
+        this.blurTexWidth = -1;
         this.blurCaptureTexture.Reset();
         this.blurCaptureSrv.Reset();
         this.blurHalfTexture.Reset();
@@ -939,10 +951,6 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         this.blurEighthTexture.Reset();
         this.blurEighthSrv.Reset();
         this.blurEighthRtv.Reset();
-
-        this.blurTexWidth = width;
-        this.blurTexHeight = height;
-        this.blurTexFormat = format;
 
         var halfWidth = Math.Max(1, width / 2);
         var halfHeight = Math.Max(1, height / 2);
@@ -1018,6 +1026,10 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         fixed (ID3D11RenderTargetView** pp = &this.blurEighthRtv.GetPinnableReference())
             this.device.Get()->CreateRenderTargetView(
                 (ID3D11Resource*)this.blurEighthTexture.Get(), null, pp).ThrowOnError();
+
+        this.blurTexWidth = width;
+        this.blurTexHeight = height;
+        this.blurTexFormat = format;
     }
 
     /// <summary>

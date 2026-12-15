@@ -21,6 +21,9 @@ internal readonly record struct FrameTimingSnapshotReuse(long SnapshotId, int Co
 /// <summary>The number of recorded overlay callback exits for one source and outcome.</summary>
 internal readonly record struct FrameTimingOverlayOutcomeCount(FrameTimingSource Source, FrameTimingOutcome Outcome, int Count);
 
+/// <summary>Failed display Present calls and the first failing return, in seconds from range start.</summary>
+internal readonly record struct FrameTimingDisplayPresentFailures(int Count, int FirstHResult, double FirstReturnSeconds);
+
 /// <summary>Analysis and plot data for one selected range in a recorder session.</summary>
 /// <remarks>The range is inclusive at the start and exclusive at the end. Build the view outside rendering guards.</remarks>
 internal sealed class FrameTimingRange
@@ -48,6 +51,9 @@ internal sealed class FrameTimingRange
         var completedOperations = this.CoverageComplete ? new HashSet<long>() : null;
         var phaseCounts = new Dictionary<(FrameTimingSpan Span, FrameTimingSource Source), int>();
         var overlayOutcomes = new Dictionary<(FrameTimingSource Source, FrameTimingOutcome Outcome), int>();
+        var failedPresents = 0;
+        var firstFailureTick = this.EndTick;
+        var firstFailureStatus = 0;
         var reuse = new Dictionary<long, int>();
         var knownReplayAges = 0;
         var plottedReplayAges = 0;
@@ -76,6 +82,19 @@ internal sealed class FrameTimingRange
                         {
                             var outcome = (record.Source, record.Outcome);
                             overlayOutcomes[outcome] = overlayOutcomes.GetValueOrDefault(outcome) + 1;
+                        }
+
+                        if (record.Span == FrameTimingSpan.DxgiNativePresent && record.Source == FrameTimingSource.DxgiPresent &&
+                            record.Target == FrameTimingTarget.Display && record.NativeStatus is < 0 and var status)
+                        {
+                            failedPresents++;
+
+                            // Overlapping calls can return in a different order than they started.
+                            if (record.EndTick < firstFailureTick)
+                            {
+                                firstFailureTick = record.EndTick;
+                                firstFailureStatus = status;
+                            }
                         }
 
                         if (record.Span == FrameTimingSpan.MainReplay)
@@ -119,6 +138,9 @@ internal sealed class FrameTimingRange
                 }
             }
         }
+
+        if (failedPresents > 0)
+            this.DisplayPresentFailures = new(failedPresents, firstFailureStatus, this.SecondsFromStart(firstFailureTick));
 
         var phasePlots = new Dictionary<(FrameTimingSpan Span, FrameTimingSource Source), PlotBuilder>(phaseCounts.Count);
         using var agePlot = new PlotBuilder(knownReplayAges, this.DurationSeconds, plotBuckets?.Age, plottedReplayAges, recordSampleTicks: true);
@@ -239,6 +261,9 @@ internal sealed class FrameTimingRange
 
     /// <summary>Gets counts of recorded overlay callback exits by source and outcome.</summary>
     internal ImmutableArray<FrameTimingOverlayOutcomeCount> OverlayOutcomes { get; }
+
+    /// <summary>Gets the failing native DXGI returns observed on the game display, if any.</summary>
+    internal FrameTimingDisplayPresentFailures? DisplayPresentFailures { get; }
 
     /// <summary>Gets completed replay counts within the range for observed snapshots.</summary>
     /// <remarks>A count of zero indicates a publication with no observed completion in the range.</remarks>

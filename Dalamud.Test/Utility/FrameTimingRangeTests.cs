@@ -452,6 +452,36 @@ public class FrameTimingRangeTests
     }
 
     [Fact]
+    public void DisplayPresentFailuresUseNativeResultsAndEarliestReturnWithinRange()
+    {
+        const int removed = unchecked((int)0x887A0005);
+        const int reset = unchecked((int)0x887A0007);
+        var buffer = new FrameTimingBuffer(16);
+        Write(buffer, Present(1, 9, 11, reset));
+        Write(buffer, Present(2, 10, 12, reset) with { Target = FrameTimingTarget.Other });
+        Write(buffer, Present(3, 11, 13, reset) with { Target = FrameTimingTarget.Unknown });
+        Write(buffer, Present(4, 12, 14, reset) with { Span = FrameTimingSpan.OverlayCallback });
+        Write(buffer, Present(5, 13, 15, null));
+        Write(buffer, Present(6, 14, 16, 1));
+        Write(buffer, Present(7, 17, 40, reset));
+        Write(buffer, Present(8, 18, 20, removed));
+        Write(buffer, Present(9, 35, 50, reset));
+
+        var summary = buffer.Read(1, At(0), At(60));
+        var range = FrameTimingRange.Create(summary, At(10), At(50), 60);
+        Assert.Equal(new FrameTimingDisplayPresentFailures(2, removed, 0.010), range.DisplayPresentFailures);
+        Assert.Null(FrameTimingRange.Create(summary, At(10), At(20), 60).DisplayPresentFailures);
+
+        static FrameTimingRecord Present(int id, int start, int end, int? status) =>
+            Elapsed(id, start, end, id, FrameTimingSource.DxgiPresent, FrameTimingSpan.DxgiNativePresent,
+                    status >= 0 ? FrameTimingOutcome.Completed : FrameTimingOutcome.Failed) with
+            {
+                Target = FrameTimingTarget.Display,
+                NativeStatus = status,
+            };
+    }
+
+    [Fact]
     public void UiAgeReuseAndCallbackOutcomesUseTheirOwnBoundaries()
     {
         var buffer = new FrameTimingBuffer(32);

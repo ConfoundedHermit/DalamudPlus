@@ -79,6 +79,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private ComPtr<ID3D11DeviceContext> deviceContext;
     private ComPtr<ID3D11Multithread> deviceMultithread;
     private bool restoreMultithreadProtection;
+    private int presentLossReported;
 
     private int targetWidth;
     private int targetHeight;
@@ -349,6 +350,48 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         return fullscreen;
     }
 
+    /// <summary>Records the first device-loss return from display Present for this backend.</summary>
+    /// <param name="presenting">The caller's swap chain, which may wrap the rendering target.</param>
+    /// <param name="status">The original Present HRESULT.</param>
+    internal void NotifyPresentDeviceLost(IDXGISwapChain* presenting, int status)
+    {
+        if (Interlocked.Exchange(ref this.presentLossReported, 1) != 0)
+            return;
+
+        this.imguiRenderer.NotifyDeviceLost();
+
+        // A matching output window does not establish device identity. Query both devices
+        // while the callback owns their lifetime, without entering the immediate context.
+        try
+        {
+            var rendererReason = (int)this.Device->GetDeviceRemovedReason();
+            using var device = default(ComPtr<ID3D11Device>);
+            HRESULT hr;
+            fixed (Guid* iid = &IID.IID_ID3D11Device)
+                hr = presenting->GetDevice(iid, (void**)device.GetAddressOf());
+
+            if (hr.FAILED || device.IsEmpty())
+            {
+                Log.Error(
+                    "Display Present failed 0x{Status:X8}. Renderer removal reason 0x{RendererReason:X8}. " +
+                    "Presenting device unavailable (GetDevice 0x{DeviceStatus:X8}).",
+                    status, rendererReason, (int)hr);
+                return;
+            }
+
+            var presentReason = device.Get() == this.Device ? rendererReason : (int)device.Get()->GetDeviceRemovedReason();
+            var sameDevice = device.Get() == this.Device || AreIUnknownEqual(device.Get(), this.Device);
+            Log.Error(
+                "Display Present failed 0x{Status:X8}. Presenting device removal reason 0x{PresentReason:X8}, " +
+                "renderer removal reason 0x{RendererReason:X8}, same COM device {SameDevice}.",
+                status, presentReason, rendererReason, sameDevice);
+        }
+        catch (Exception)
+        {
+            // A diagnostic failure must never replace the original Present result.
+        }
+    }
+
     private static bool AreIUnknownEqual<T1, T2>(T1* punk1, T2* punk2)
         where T1 : unmanaged, IUnknown.Interface
         where T2 : unmanaged, IUnknown.Interface
@@ -607,7 +650,10 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         catch (Exception e) when (Dx11Renderer.GpuQueries.IsDeviceLost(e.HResult))
         {
             this.imguiRenderer?.NotifyDeviceLost();
-            throw;
+            // Finish the overlay transaction so queued work and the game's own Present
+            // still run. Keep the replay error separate from the native Present HRESULT.
+            span.End(FrameTimingOutcome.Failed, e.HResult);
+            return FrameTimingOutcome.Failed;
         }
     }
 

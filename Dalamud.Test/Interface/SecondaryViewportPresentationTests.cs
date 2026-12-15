@@ -523,6 +523,37 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Fact]
+    public void SmoothMotionRestoresRenderTargetWithoutLeakingCallbackUav()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            SetField(fixture.Backend, "enableMultithreadProtection", true);
+            using var pipeline = fixture.BindPipelineState();
+            pipeline.BindOutputs(bindTarget: true, bindUav: false);
+            pipeline.AssertRestored(expectUav: false);
+
+            var calls = 0;
+            DrawCallback draw = (_, _) =>
+            {
+                calls++;
+                pipeline.BindOutputs(bindTarget: false, bindUav: true);
+            };
+            fixture.Backend.BuildUi += () => AddCallback(
+                NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport())),
+                Marshal.GetFunctionPointerForDelegate(draw),
+                1);
+
+            fixture.Backend.Step();
+            Assert.Equal(1, calls);
+            pipeline.AssertRestored(expectUav: false);
+            fixture.Backend.Render();
+            pipeline.AssertRestored(expectUav: false);
+            GC.KeepAlive(draw);
+        });
+    }
+
+    [Fact]
     public void SmoothMotionBlursTheCurrentSceneBetweenCallbackLayers()
     {
         RunOnOwner(() =>
@@ -1022,10 +1053,7 @@ public partial class SecondaryViewportPresentationTests
                 Marshal.FreeHGlobal(viewDesc);
             }
 
-            // A nonzero UAV start and trailing null slots exercise both bounds and pointer offsets on restore.
-            var target = this.renderTarget;
-            var unordered = this.unorderedView;
-            ComMethod<SetTargetsCallback>(context, 34)(context, 1, ref target, 0, 3, 1, ref unordered, 0);
+            this.BindOutputs(bindTarget: true, bindUav: true);
 
             // These two counts are independent. Give each slot distinct values to catch truncation.
             this.viewports = new D3D11_VIEWPORT[viewportCount];
@@ -1069,7 +1097,15 @@ public partial class SecondaryViewportPresentationTests
         public void SetScissorRects(params RECT[] rects) =>
             ComMethod<SetScissors>(this.context, 45)(this.context, (uint)rects.Length, rects);
 
-        public void AssertRestored()
+        public void BindOutputs(bool bindTarget, bool bindUav)
+        {
+            // A nonzero UAV start and trailing null slots exercise both bounds and pointer offsets on restore.
+            var target = bindTarget ? this.renderTarget : nint.Zero;
+            var unordered = bindUav ? this.unorderedView : nint.Zero;
+            ComMethod<SetTargetsCallback>(this.context, 34)(this.context, 1, ref target, 0, 3, 1, ref unordered, 0);
+        }
+
+        public void AssertRestored(bool expectUav = true)
         {
             const int capacity = D3D11.D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
             Span<D3D11_VIEWPORT> viewports = stackalloc D3D11_VIEWPORT[capacity];
@@ -1086,7 +1122,7 @@ public partial class SecondaryViewportPresentationTests
             try
             {
                 Assert.Equal(this.renderTarget, target);
-                Assert.Equal(this.unorderedView, unordered);
+                Assert.Equal(expectUav ? this.unorderedView : nint.Zero, unordered);
             }
             finally
             {
@@ -1099,9 +1135,7 @@ public partial class SecondaryViewportPresentationTests
 
         public void Dispose()
         {
-            var emptyTarget = nint.Zero;
-            var emptyUnordered = nint.Zero;
-            ComMethod<SetTargetsCallback>(this.context, 34)(this.context, 1, ref emptyTarget, 0, 3, 1, ref emptyUnordered, 0);
+            this.BindOutputs(bindTarget: false, bindUav: false);
             Marshal.Release(this.unorderedView);
             Marshal.Release(this.buffer);
             Marshal.Release(this.renderTarget);

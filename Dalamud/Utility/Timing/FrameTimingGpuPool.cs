@@ -61,6 +61,8 @@ internal sealed class FrameTimingGpuPool(IFrameTimingGpuQueries queries, int sam
     private int opportunity = -1;
     private int rotation = -1;
     private bool sampled;
+    private int callbackCount;
+    private int nextCallback;
 
     /// <inheritdoc/>
     public void Dispose()
@@ -103,6 +105,11 @@ internal sealed class FrameTimingGpuPool(IFrameTimingGpuQueries queries, int sam
                 this.generation = new();
         }
 
+        // A replay with no callbacks must not reset the position chosen during Step.
+        if (this.callbackCount > 0 && this.nextCallback >= this.callbackCount)
+            this.nextCallback = 0;
+        this.callbackCount = 0;
+
         if (++this.opportunity == sampleStride)
         {
             this.opportunity = 0;
@@ -135,8 +142,7 @@ internal sealed class FrameTimingGpuPool(IFrameTimingGpuQueries queries, int sam
     /// <returns>A scope to close around just this command range.</returns>
     internal FrameTimingGpuScope Begin(DetailPhase phase, DetailPass pass, in DetailScope operation)
     {
-        if (this.active >= 0 || this.lost || this.sampled || this.opportunity < 0 ||
-            operation.Cursor.Buffer?.Gpu is not { IsOpen: true } buffer)
+        if (this.active >= 0 || this.lost || this.opportunity < 0)
             return default;
 
         // Give each range three adjacent opportunities in its turn to avoid phase locking
@@ -144,11 +150,21 @@ internal sealed class FrameTimingGpuPool(IFrameTimingGpuQueries queries, int sam
         if (sampleStride > 1 && (this.opportunity >= 3 || (this.rotation >= 0 && Ranges[this.rotation] != phase)))
             return default;
 
-        if (this.capture is not null && this.capture != buffer)
+        // Count later callbacks even after sampling so a background overlay cannot
+        // monopolize every callback turn when another overlay follows it.
+        var rotateCallback = sampleStride > 1 && phase == DetailPhase.CustomCallback;
+        if (rotateCallback && this.callbackCount++ != this.nextCallback)
+            return default;
+
+        if (this.sampled || operation.Cursor.Buffer?.Gpu is not { IsOpen: true } buffer ||
+            (this.capture is not null && this.capture != buffer))
             return default;
 
         this.capture = buffer;
         this.sampled = true;
+        if (rotateCallback)
+            this.nextCallback++;
+
         var id = buffer.Begin(this.generation, operation.Cursor, phase, pass, out var expires);
         if (id == 0)
             return default;
@@ -287,6 +303,8 @@ internal sealed class FrameTimingGpuPool(IFrameTimingGpuQueries queries, int sam
         this.sampled = false;
         this.rotation = -1;
         this.opportunity = -1;
+        this.callbackCount = 0;
+        this.nextCallback = 0;
     }
 
     private void Release(int index)

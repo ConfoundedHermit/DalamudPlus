@@ -20,6 +20,39 @@ public sealed class FrameTimingGpuPoolTests : IDisposable
         this.details = new(FrameTimingGpu.RequiredGroups, 1, 42, this.clock, 64, gpuTiming: true);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void DefaultSamplingRotatesCallbacksInOneLayerAcrossReplays(int callbackCount)
+    {
+        using var sampler = new FrameTimingGpuPool(this.queries);
+        this.queries.Read = _ => FrameTimingGpuStatus.Completed;
+
+        // Four rotations of seven ranges at eight polls each, with a Step and a replay per frame.
+        for (var frame = 0; frame < 4 * 7 * 8 / 2; frame++)
+        {
+            sampler.Poll();
+            for (var i = 0; i < callbackCount; i++)
+            {
+                using var callback = this.details.Begin(DetailPhase.CustomCallback, DetailPass.CaptureWhole, ordinal: i, layer: 0);
+                var before = this.queries.Issued;
+                using (sampler.Begin(DetailPhase.CustomCallback, DetailPass.CaptureWhole, callback))
+                {
+                    if (this.queries.Issued > before)
+                        Assert.Equal(before % callbackCount, i);
+                }
+
+                callback.End();
+            }
+
+            sampler.Poll();
+        }
+
+        // The initial unrestricted sample is followed by one per callback turn.
+        Assert.Equal(5, this.queries.Issued);
+        Assert.Equal(this.queries.Issued, this.queries.Ends);
+    }
+
     [Fact]
     public void OutOfOrderReturnsRetainIssuingOperationsPastLaterPublicationAndCpuEviction()
     {

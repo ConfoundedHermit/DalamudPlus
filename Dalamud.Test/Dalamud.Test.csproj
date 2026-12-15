@@ -14,6 +14,7 @@
 
     <ItemGroup>
         <ProjectReference Include="..\Dalamud\Dalamud.csproj" />
+        <None Update="Utility\Fixtures\frame-timing-v1-smoke.frametime" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
     <!-- Refresh native fixtures on every build so tests cannot silently use older DLLs. -->

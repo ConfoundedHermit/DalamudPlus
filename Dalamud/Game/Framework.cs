@@ -14,6 +14,7 @@ using Dalamud.Plugin.Internal;
 using Dalamud.Plugin.Internal.Types;
 using Dalamud.Plugin.Services;
 using Dalamud.Utility;
+using Dalamud.Utility.Timing;
 
 using CSFramework = FFXIVClientStructs.FFXIV.Client.System.Framework.Framework;
 
@@ -360,6 +361,7 @@ internal sealed class Framework : IInternalDisposableService, IFramework
     internal void ProfileAndInvoke(IFramework.OnUpdateDelegate? eventDelegate, IFramework frameworkInstance, Action<Exception, string>? errorHandler = null)
     {
         // Individually invoke OnUpdate handlers and time them.
+        var ordinal = 0;
         foreach (var d in Delegate.EnumerateInvocationList(eventDelegate))
         {
             var isScopedService = d.Method.DeclaringType == typeof(FrameworkPluginScoped); // ignore FrameworkPluginScoped.OnUpdateForward itself
@@ -367,7 +369,10 @@ internal sealed class Framework : IInternalDisposableService, IFramework
 
             try
             {
-                d(frameworkInstance);
+                if (!isScopedService && FrameTimingDetail.Enabled(DetailGroup.Plugins))
+                    InvokeWithTiming(d, frameworkInstance, ordinal);
+                else
+                    d(frameworkInstance);
             }
             catch (Exception ex)
             {
@@ -382,6 +387,7 @@ internal sealed class Framework : IInternalDisposableService, IFramework
             }
 
             var elapsedMilliseconds = Stopwatch.GetElapsedTime(startTime).TotalMilliseconds;
+            ordinal++;
 
             if (!isScopedService && StatsEnabled)
             {
@@ -413,18 +419,40 @@ internal sealed class Framework : IInternalDisposableService, IFramework
         }
 
         static string GetFullHandlerName(IFramework.OnUpdateDelegate d) => $"{d.Method.DeclaringType?.FullName ?? d.Target}::{d.Method.Name}";
+
+        static void InvokeWithTiming(IFramework.OnUpdateDelegate handler, IFramework framework, int index)
+        {
+            using var invocation = framework is FrameworkPluginScoped scoped
+                                       ? FrameTimingDetail.BeginPlugin(DetailPhase.PluginUpdateHandler, scoped.TimingOwner?.Identity ?? default, index)
+                                       : FrameTimingDetail.Begin(DetailPhase.FrameworkUpdateHandler, DetailGroup.Plugins, ordinal: index);
+            handler(framework);
+            invocation.End(DetailResult.Completed);
+        }
     }
 
     private unsafe bool HandleFrameworkUpdate(CSFramework* thisPtr)
     {
-        this.RunFrameworkTick();
-
-        // Exclude worker renders from native UI updates and finalization.
-        // The kernel Present detour suspends this lock's ownership only while native presentation runs.
-        using (ThreadSafety.NativeFrameworkRenderSyncRoot.EnterScope())
+        var update = FrameTimingRecorder.Instance.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _);
+        using var duration = new FrameTimingSpanScope(update);
+        using (var managed = new FrameTimingSpanScope(update.Begin(FrameTimingSpan.FrameworkManagedTick)))
         {
-            return this.updateHook.OriginalDisposeSafe(thisPtr);
+            this.RunFrameworkTick();
+            managed.End();
         }
+
+        // Serialize native UI updates and finalization with worker rendering.
+        using var acquisition = new FrameTimingSpanScope(update.Begin(FrameTimingSpan.FrameworkGuard));
+        bool result;
+        using (ThreadSafety.EnterFramework())
+        {
+            acquisition.End();
+            using var native = new FrameTimingSpanScope(update.Begin(FrameTimingSpan.FrameworkNativeUpdate));
+            result = this.updateHook.OriginalDisposeSafe(thisPtr);
+            native.End(nativeStatus: result ? 1 : 0);
+        }
+
+        duration.End();
+        return result;
     }
 
     private unsafe void RunFrameworkTick()
@@ -534,6 +562,7 @@ internal class FrameworkPluginScoped : IInternalDisposableService, IFramework
     {
         this.plugin = plugin;
         this.pluginErrorHandler = pluginErrorHandler;
+        this.TimingOwner = plugin.DalamudInterface?.LocalUiBuilder.TimingOwner;
 
         this.frameworkService.Update += this.OnUpdateForward;
     }
@@ -555,6 +584,9 @@ internal class FrameworkPluginScoped : IInternalDisposableService, IFramework
 
     /// <inheritdoc/>
     public bool IsFrameworkUnloading => this.frameworkService.IsFrameworkUnloading;
+
+    /// <summary>Gets the original registration's identity even if the plugin is subsequently reloaded.</summary>
+    internal PluginTimingOwner? TimingOwner { get; }
 
     /// <inheritdoc/>
     void IInternalDisposableService.DisposeService()

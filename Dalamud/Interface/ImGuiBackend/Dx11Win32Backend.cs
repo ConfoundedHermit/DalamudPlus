@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 
@@ -10,6 +11,7 @@ using Dalamud.Interface.ImGuiBackend.InputHandler;
 using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Interface.Internal;
 using Dalamud.Utility;
+using Dalamud.Utility.Timing;
 
 using Serilog;
 
@@ -27,6 +29,8 @@ namespace Dalamud.Interface.ImGuiBackend;
     Justification = "Multiple fixed/using scopes")]
 internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 {
+    private static int nextGuardId;
+    private readonly uint guardId = unchecked((uint)Interlocked.Increment(ref nextGuardId));
     private readonly Dx11Renderer imguiRenderer;
     private readonly Win32InputHandler imguiInput;
     private readonly bool enableMultithreadProtection;
@@ -42,6 +46,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private readonly Lock renderLock = new();
     private readonly ReaderWriterLockSlim drawDataLock = new(LockRecursionPolicy.NoRecursion);
     private readonly DrawDataSnapshot snapshot = new();
+    private int renderDepth;
 
     // Owned native contexts and initialized companion bindings.
     private ImGuiContextPtr imguiContext;
@@ -50,8 +55,15 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private bool implotImGuiContextSet;
     private bool disposed;
 
-    // Protected by drawDataLock; replay is allowed only after a complete capture.
+    // Protected by drawDataLock. Timing metadata belongs to the same published draw data.
     private bool hasSnapshot;
+    private FrameTimingSnapshot snapshotTiming;
+    private long capturePublicationId;
+    private long capturePublicationVisibility;
+
+    // Step runs on the game thread. Only the first observation of an already visible state needs a point.
+    private long captureVisibleId;
+    private long captureVisibleState;
 
     // Detects resize during UI construction, which runs outside drawDataLock.
     private long resizeGeneration;
@@ -249,170 +261,31 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         this.imguiInput.ProcessWndProcW(hWnd, msg, wParam, lParam);
 
     /// <inheritdoc/>
-    public void Step()
-    {
-        ThreadSafety.AssertMainThread();
-
-        // Sample before callbacks to detect resize even if it finishes during UI construction.
-        var generation = Volatile.Read(ref this.resizeGeneration);
-
-        if (this.IsResizeInProgress)
-            return;
-
-        this.imguiRenderer.OnNewFrame();
-        this.NewRenderFrame?.Invoke();
-        this.imguiInput.NewFrame(this.targetWidth, this.targetHeight);
-        this.NewInputFrame?.Invoke();
-
-        ImGui.NewFrame();
-        ImGuizmo.BeginFrame();
-
-        // Build live UI before acquiring snapshot write access. Resources referenced by the previous snapshot
-        // must remain valid until retirement, even if UI construction requests their disposal.
-        this.BuildUi?.Invoke();
-
-        ImGui.Render();
-
-        // Complete platform updates, main capture, and secondary presentation under write exclusion.
-        // Native factory hooks may acquire the device lock, so enter it first to preserve lock ordering.
-        using var deviceLock = new DeviceLock(this);
-        this.drawDataLock.EnterWriteLock();
-        try
-        {
-            // Platform-window mutation or a partial copy can invalidate the previous snapshot even if Step fails.
-            this.hasSnapshot = false;
-
-            // ImGui requires platform completion before the next NewFrame, even if resize discards this capture.
-            ImGui.UpdatePlatformWindows();
-
-            // Discard construction overlapping resize without publishing or advancing resource retirement.
-            if (this.IsResizeInProgress || generation != Volatile.Read(ref this.resizeGeneration))
-                return;
-
-            this.snapshot.CopyFrom(ImGui.GetDrawData().Handle);
-
-            // NvPresent may present a single game frame more than once, including on worker threads.
-            if (this.enableMultithreadProtection)
-                this.imguiRenderer.CaptureCallbacks(new ImDrawDataPtr(this.snapshot.Handle));
-
-            // Present may synchronously message the secondary HWND, so draw and present on its owning thread
-            // before the kernel Present handoff. Write exclusion keeps live viewport data and resources stable.
-            var viewports = ImGui.GetPlatformIO().Viewports;
-            for (var i = 1; i < viewports.Size; i++)
-            {
-                var viewport = viewports[i];
-
-                if ((viewport.Flags & ImGuiViewportFlags.Minimized) != 0)
-                    continue;
-
-                var rendererUserData = (nint)viewport.RendererUserData;
-                if (rendererUserData == nint.Zero)
-                    continue;
-
-                this.imguiRenderer.RenderViewport(rendererUserData, viewport.DrawData);
-            }
-
-            // Retire previous-frame resources after replay readers drain and live secondary drawing completes.
-            this.PostCopy?.Invoke();
-
-            // Publish only after main capture, secondary presentation, and retirement succeed.
-            this.hasSnapshot = true;
-        }
-        finally
-        {
-            this.drawDataLock.ExitWriteLock();
-        }
-    }
+    public void Step() => this.MeasureStep(FrameTimingRecorder.Instance.Begin(FrameTimingSpan.Step, out _));
 
     /// <inheritdoc/>
-    public void Render()
-    {
-        // Skip work while resize is announced, including the interval between resource callbacks.
-        if (this.IsResizeInProgress)
-            return;
+    public FrameTimingOutcome Step(FrameTimingProbe probe) => this.MeasureStep(probe.Begin(FrameTimingSpan.Step));
 
-        using (new DeviceLock(this))
-        using (this.renderLock.EnterScope())
-        {
-            // Resize may have been announced while waiting for the graphics locks.
-            if (this.IsResizeInProgress)
-                return;
+    /// <inheritdoc/>
+    public void Render() => this.MeasureRender(FrameTimingRecorder.Instance.Begin(FrameTimingSpan.MainRender, out _));
 
-            // Hold the main snapshot stable for the complete render pass.
-            this.drawDataLock.EnterReadLock();
-            try
-            {
-                // Resize invalidates the captured presentation target; wait for a complete, fresh capture.
-                if (this.IsResizeInProgress || !this.hasSnapshot)
-                    return;
-
-                // The main snapshot may be composited once for every generated frame.
-                this.imguiRenderer.RenderDrawData(new ImDrawDataPtr(this.snapshot.Handle));
-            }
-            finally
-            {
-                this.drawDataLock.ExitReadLock();
-            }
-        }
-    }
+    /// <inheritdoc/>
+    public FrameTimingOutcome Render(FrameTimingProbe probe) => this.MeasureRender(probe.Begin(FrameTimingSpan.MainRender));
 
     /// <inheritdoc/>
     public bool TryReadViewportBackBuffer(uint viewportId, Action<nint> reader)
     {
-        if (this.IsResizeInProgress)
-            return false;
-
-        using (new DeviceLock(this))
-        using (this.renderLock.EnterScope())
+        using var readback = FrameTimingDetail.Begin(DetailPhase.ViewportReadback, DetailGroup.Readback, target: viewportId);
+        try
         {
-            this.drawDataLock.EnterReadLock();
-            try
-            {
-                if (this.IsResizeInProgress)
-                    return false;
-
-                // The surrounding presentation/framework transaction excludes live ImGui platform mutations.
-                var viewports = ImGui.GetPlatformIO().Viewports;
-                for (var i = 0; i < viewports.Size; i++)
-                {
-                    var viewport = viewports[i];
-                    if (viewport.ID != viewportId)
-                        continue;
-
-                    using var texture = i == 0
-                                            ? GetMainViewportBackBuffer()
-                                            : this.imguiRenderer.GetViewportBackBuffer((nint)viewport.RendererUserData);
-                    reader((nint)texture.Get());
-                    return true;
-                }
-
-                throw new ArgumentOutOfRangeException(nameof(viewportId), viewportId, "Could not find a viewport with the given ID.");
-            }
-            finally
-            {
-                this.drawDataLock.ExitReadLock();
-            }
+            var read = this.TryReadViewportBackBufferCore(viewportId, reader);
+            readback.End(read ? DetailResult.Completed : DetailResult.Skipped);
+            return read;
         }
-
-        static ComPtr<ID3D11Texture2D> GetMainViewportBackBuffer()
+        catch (Exception e) when (Dx11Renderer.GpuQueries.IsDeviceLost(e.HResult))
         {
-            // Middleware can make the effective display chain differ from the raw game swap chain.
-            var texture = default(ComPtr<ID3D11Texture2D>);
-            try
-            {
-                fixed (Guid* piid = &IID.IID_ID3D11Texture2D)
-                {
-                    SwapChainHelper.GameDisplaySwapChain->GetBuffer(0, piid, (void**)texture.GetAddressOf())
-                        .ThrowOnError();
-                }
-
-                return texture;
-            }
-            catch
-            {
-                texture.Dispose();
-                throw;
-            }
+            this.imguiRenderer?.NotifyDeviceLost();
+            throw;
         }
     }
 
@@ -424,17 +297,11 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         Interlocked.Increment(ref this.resizeRequests);
         try
         {
-            this.drawDataLock.EnterWriteLock();
-            try
-            {
-                // Deferred resources survive resize because an already-started Step can still use them.
-                this.hasSnapshot = false;
-                Interlocked.Increment(ref this.resizeGeneration);
-            }
-            finally
-            {
-                this.drawDataLock.ExitWriteLock();
-            }
+            this.imguiRenderer?.InvalidateGpuTiming();
+            using var writer = new SnapshotLock(this, write: true);
+            // Deferred resources survive resize because an already-started Step can still use them.
+            this.hasSnapshot = false;
+            Interlocked.Increment(ref this.resizeGeneration);
         }
         catch
         {
@@ -449,32 +316,18 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     public void OnPreResize()
     {
         using var deviceLock = new DeviceLock(this);
-        this.drawDataLock.EnterWriteLock();
-        try
-        {
-            this.imguiRenderer.OnPreResize();
-        }
-        finally
-        {
-            this.drawDataLock.ExitWriteLock();
-        }
+        using var writer = new SnapshotLock(this, write: true);
+        this.imguiRenderer.OnPreResize();
     }
 
     /// <inheritdoc/>
     public void OnPostResize(int newWidth, int newHeight)
     {
         using var deviceLock = new DeviceLock(this);
-        this.drawDataLock.EnterWriteLock();
-        try
-        {
-            this.imguiRenderer.OnPostResize(newWidth, newHeight);
-            this.targetWidth = newWidth;
-            this.targetHeight = newHeight;
-        }
-        finally
-        {
-            this.drawDataLock.ExitWriteLock();
-        }
+        using var writer = new SnapshotLock(this, write: true);
+        this.imguiRenderer.OnPostResize(newWidth, newHeight);
+        this.targetWidth = newWidth;
+        this.targetHeight = newHeight;
     }
 
     /// <inheritdoc/>
@@ -521,19 +374,285 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         }
     }
 
-    private void EndResize()
+    private bool TryReadViewportBackBufferCore(uint viewportId, Action<nint> reader)
     {
-        this.drawDataLock.EnterWriteLock();
+        if (this.IsResizeInProgress)
+            return false;
+
+        using (new DeviceLock(this))
+        using (new FrameTimingRenderLock(this.renderLock, ref this.renderDepth, this.guardId))
+        using (new SnapshotLock(this, write: false))
+        {
+            if (this.IsResizeInProgress)
+                return false;
+
+            // The surrounding presentation/framework transaction excludes live ImGui platform mutations.
+            var viewports = ImGui.GetPlatformIO().Viewports;
+            for (var i = 0; i < viewports.Size; i++)
+            {
+                var viewport = viewports[i];
+                if (viewport.ID != viewportId)
+                    continue;
+
+                using var texture = i == 0
+                                        ? GetMainViewportBackBuffer()
+                                        : this.imguiRenderer.GetViewportBackBuffer((nint)viewport.RendererUserData);
+                reader((nint)texture.Get());
+                return true;
+            }
+
+            throw new ArgumentOutOfRangeException(nameof(viewportId), viewportId, "Could not find a viewport with the given ID.");
+        }
+
+        static ComPtr<ID3D11Texture2D> GetMainViewportBackBuffer()
+        {
+            // Middleware can make the effective display chain differ from the raw game swap chain.
+            var texture = default(ComPtr<ID3D11Texture2D>);
+            try
+            {
+                fixed (Guid* piid = &IID.IID_ID3D11Texture2D)
+                {
+                    SwapChainHelper.GameDisplaySwapChain->GetBuffer(0, piid, (void**)texture.GetAddressOf())
+                        .ThrowOnError();
+                }
+
+                return texture;
+            }
+            catch
+            {
+                texture.Dispose();
+                throw;
+            }
+        }
+    }
+
+    private FrameTimingOutcome MeasureStep(FrameTimingProbe step)
+    {
+        using var span = new FrameTimingSpanScope(step);
         try
         {
-            // Reject construction that began anywhere within this scope, even if no capture was attempted then.
-            Interlocked.Increment(ref this.resizeGeneration);
-            Interlocked.Decrement(ref this.resizeRequests);
+            var outcome = this.StepCore(step);
+            span.End(outcome);
+            return outcome;
         }
-        finally
+        catch (Exception e) when (Dx11Renderer.GpuQueries.IsDeviceLost(e.HResult))
         {
-            this.drawDataLock.ExitWriteLock();
+            this.imguiRenderer?.NotifyDeviceLost();
+            throw;
         }
+    }
+
+    private FrameTimingOutcome StepCore(FrameTimingProbe step)
+    {
+        ThreadSafety.AssertMainThread();
+
+        // Sample before callbacks to detect resize even if it finishes during UI construction.
+        var generation = Volatile.Read(ref this.resizeGeneration);
+
+        if (this.IsResizeInProgress)
+            return FrameTimingOutcome.Suspended;
+
+        var captureId = step.CaptureObservationId;
+        // The capture can arm during UI construction. Snapshot visibility does not depend on capture admission.
+        var controls = FrameTimingCaptureControls.Instance;
+        var controlsAtBuild = controls.State;
+        var controlsGeneration = FrameTimingCaptureControls.GetGeneration(controlsAtBuild);
+        var hiddenObservedTick = captureId != 0 && FrameTimingCaptureControls.IsHidden(controlsAtBuild) ? Stopwatch.GetTimestamp() : 0;
+        if (captureId != 0 && FrameTimingCaptureControls.IsVisible(controlsAtBuild) &&
+            (captureId != this.captureVisibleId || controlsAtBuild != this.captureVisibleState) &&
+            step.RecordVisibleControls(controls, controlsAtBuild, captureId))
+        {
+            this.captureVisibleId = captureId;
+            this.captureVisibleState = controlsAtBuild;
+        }
+
+        using (var uiBuild = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.UiBuild)))
+        {
+            this.imguiRenderer.OnNewFrame();
+            this.NewRenderFrame?.Invoke();
+            this.imguiInput.NewFrame(this.targetWidth, this.targetHeight);
+            this.NewInputFrame?.Invoke();
+
+            ImGui.NewFrame();
+            ImGuizmo.BeginFrame();
+
+            // Build live UI before acquiring snapshot write access. Resources referenced by the previous snapshot
+            // must remain valid until retirement, even if UI construction requests their disposal.
+            this.BuildUi?.Invoke();
+            uiBuild.End();
+        }
+
+        // Replay age is measured from draw-data finalization, even if publication occurs later.
+        long finalizedTick;
+        using (var uiFinalize = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.UiFinalize)))
+        {
+            ImGui.Render();
+            finalizedTick = uiFinalize.End();
+        }
+
+        var controlsAtFinalize = controls.State;
+        var controlsWereVisible = FrameTimingCaptureControls.IsVisible(controlsAtBuild) ||
+                                  FrameTimingCaptureControls.IsVisible(controlsAtFinalize) ||
+                                  (FrameTimingCaptureControls.IsHidden(controlsAtBuild) && controlsAtBuild != controlsAtFinalize);
+
+        // Complete platform updates, main capture, and secondary presentation under write exclusion.
+        // Native factory hooks may acquire the device lock, so enter it first to preserve lock ordering.
+        using var deviceLock = new DeviceLock(this, step.Begin(FrameTimingSpan.StepDeviceGuard));
+        using var writer = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.StepWriterGuard));
+        using (new SnapshotLock(this, write: true))
+        {
+            writer.End();
+
+            // Platform-window mutation or a partial copy can invalidate the previous snapshot even if Step fails.
+            this.hasSnapshot = false;
+
+            // ImGui requires platform completion before the next NewFrame, even if resize discards this capture.
+            using (var platform = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.Platform)))
+            {
+                ImGui.UpdatePlatformWindows();
+                platform.End();
+            }
+
+            // Discard construction overlapping resize without publishing or advancing resource retirement.
+            if (this.IsResizeInProgress || generation != Volatile.Read(ref this.resizeGeneration))
+                return FrameTimingOutcome.Suspended;
+
+            using (var copy = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.SnapshotCopy)))
+            {
+                this.snapshot.CopyFrom(ImGui.GetDrawData().Handle);
+                copy.End();
+            }
+
+            this.imguiRenderer.PollGpuTiming(this);
+
+            // NvPresent may present a single game frame more than once, including on worker threads.
+            if (this.enableMultithreadProtection)
+            {
+                this.imguiRenderer.CaptureCallbacks(new ImDrawDataPtr(this.snapshot.Handle));
+            }
+            else if (FrameTimingDetail.Enabled(DetailGroup.Renderer))
+            {
+                using var skipped = FrameTimingDetail.Begin(DetailPhase.CaptureCallbacks, DetailGroup.Renderer);
+                skipped.End(DetailResult.Skipped);
+            }
+
+            // Keep live secondary draw data and its resources stable through presentation.
+            var secondary = step.Begin(FrameTimingSpan.SecondaryWork);
+            using (var secondaryWork = new FrameTimingSpanScope(secondary))
+            {
+                var viewports = ImGui.GetPlatformIO().Viewports;
+                for (var i = 1; i < viewports.Size; i++)
+                {
+                    var viewport = viewports[i];
+
+                    // Secondary draw data belongs to this Step, even if main publication subsequently fails.
+                    using var submission = FrameTimingDetail.Enabled(DetailGroup.Secondary)
+                                               ? FrameTimingDetail.Begin(
+                                                   DetailPhase.SecondaryViewport, DetailGroup.Secondary,
+                                                   pass: DetailPass.Secondary, ordinal: i, target: viewport.ID)
+                                               : default;
+                    if ((viewport.Flags & ImGuiViewportFlags.Minimized) != 0)
+                    {
+                        submission.End(DetailResult.Skipped);
+                        continue;
+                    }
+
+                    var rendererUserData = (nint)viewport.RendererUserData;
+                    if (rendererUserData == nint.Zero)
+                    {
+                        submission.End(DetailResult.Skipped);
+                        continue;
+                    }
+
+                    this.imguiRenderer.RenderViewport(rendererUserData, viewport.DrawData, secondary);
+                    submission.End();
+                }
+
+                secondaryWork.End();
+            }
+
+            // Retire previous-frame resources after replay readers drain and live secondary drawing completes.
+            using (var retirement = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.Retirement)))
+            {
+                this.PostCopy?.Invoke();
+                retirement.End();
+            }
+
+            // Publish only after main capture, secondary presentation, and retirement succeed.
+            this.snapshotTiming = step.CreateSnapshot(finalizedTick) with { HasCaptureControls = controlsWereVisible };
+            this.hasSnapshot = true;
+            step.RecordPublication(this.snapshotTiming);
+            if (hiddenObservedTick != 0 && controlsAtBuild == controlsAtFinalize && this.snapshotTiming.Id > 0 &&
+                (captureId != this.capturePublicationId || controlsAtBuild != this.capturePublicationVisibility) &&
+                step.RecordCapturePoint(FrameTimingSpan.CaptureHiddenPublication, this.snapshotTiming, hiddenObservedTick, captureId,
+                                        controlsGeneration: controlsGeneration))
+            {
+                this.capturePublicationId = captureId;
+                this.capturePublicationVisibility = controlsAtBuild;
+            }
+
+            return FrameTimingOutcome.Completed;
+        }
+    }
+
+    private FrameTimingOutcome MeasureRender(FrameTimingProbe render)
+    {
+        using var span = new FrameTimingSpanScope(render, FrameTimingTarget.Display);
+        try
+        {
+            var outcome = this.RenderCore(render);
+            span.End(outcome);
+            return outcome;
+        }
+        catch (Exception e) when (Dx11Renderer.GpuQueries.IsDeviceLost(e.HResult))
+        {
+            this.imguiRenderer?.NotifyDeviceLost();
+            throw;
+        }
+    }
+
+    private FrameTimingOutcome RenderCore(FrameTimingProbe render)
+    {
+        // Skip work while resize is announced, including the interval between resource callbacks.
+        if (this.IsResizeInProgress)
+            return FrameTimingOutcome.Suspended;
+
+        const FrameTimingTarget target = FrameTimingTarget.Display;
+        using var deviceLock = new DeviceLock(this, render.Begin(FrameTimingSpan.ReplayDeviceGuard), target);
+        using var renderGuard = new FrameTimingSpanScope(render.Begin(FrameTimingSpan.ReplayRenderGuard), target);
+        using var renderLock = new FrameTimingRenderLock(this.renderLock, ref this.renderDepth, this.guardId);
+        renderGuard.End();
+
+        // Resize may have been announced while waiting for the graphics locks.
+        if (this.IsResizeInProgress)
+            return FrameTimingOutcome.Suspended;
+
+        // Hold the main snapshot stable for the complete render pass.
+        using var reader = new FrameTimingSpanScope(render.Begin(FrameTimingSpan.ReplayReaderGuard), target);
+        using (new SnapshotLock(this, write: false))
+        {
+            reader.End();
+
+            // Resize invalidates the captured presentation target; wait for a complete, fresh capture.
+            if (this.IsResizeInProgress)
+                return FrameTimingOutcome.Suspended;
+
+            this.imguiRenderer?.PollGpuTiming(this);
+            if (!this.hasSnapshot)
+                return FrameTimingOutcome.MissingSnapshot;
+
+            this.imguiRenderer.RenderDrawData(
+                new ImDrawDataPtr(this.snapshot.Handle), render, this.snapshotTiming, FrameTimingRecorder.Instance);
+            return FrameTimingOutcome.Completed;
+        }
+    }
+
+    private void EndResize()
+    {
+        using var writer = new SnapshotLock(this, write: true);
+        // Reject construction that began anywhere within this scope, even if no capture was attempted then.
+        Interlocked.Increment(ref this.resizeGeneration);
+        Interlocked.Decrement(ref this.resizeRequests);
     }
 
     private void ReleaseUnmanagedResources()
@@ -613,28 +732,93 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             ImPlot.SetImGuiContext(context);
     }
 
+    private readonly ref struct SnapshotLock
+    {
+        private readonly ReaderWriterLockSlim gate;
+        private readonly bool write;
+        private readonly DetailScope hold;
+
+        public SnapshotLock(Dx11Win32Backend backend, bool write)
+        {
+            this.gate = backend.drawDataLock;
+            this.write = write;
+            using var wait = FrameTimingDetail.Begin(
+                write ? DetailPhase.SnapshotWriteWait : DetailPhase.SnapshotReadWait,
+                DetailGroup.Synchronization, ordinal: 1, target: backend.guardId);
+            if (write)
+                this.gate.EnterWriteLock();
+            else
+                this.gate.EnterReadLock();
+            wait.End();
+
+            // ReaderWriterLockSlim disallows recursion for this backend.
+            this.hold = FrameTimingDetail.Begin(
+                write ? DetailPhase.SnapshotWriteHold : DetailPhase.SnapshotReadHold,
+                DetailGroup.Synchronization, ordinal: 1, target: backend.guardId);
+        }
+
+        public void Dispose()
+        {
+            if (this.write)
+                this.gate.ExitWriteLock();
+            else
+                this.gate.ExitReadLock();
+            this.hold.End();
+        }
+    }
+
     private readonly ref struct DeviceLock
     {
         private readonly ID3D11Multithread* multithread;
+        private readonly DetailScope hold;
 
-        public DeviceLock(Dx11Win32Backend backend)
+        public DeviceLock(
+            Dx11Win32Backend backend,
+            FrameTimingProbe probe = default,
+            FrameTimingTarget target = FrameTimingTarget.Unknown)
         {
+            using var acquisition = new FrameTimingSpanScope(probe, target);
             this.multithread = backend.deviceMultithread.Get();
+            // Middleware may own the native gate on entry. Never infer a recursion depth
+            // or an outside holder from these observations alone.
+            using var wait = FrameTimingDetail.Begin(DetailPhase.DeviceEnter, DetailGroup.Synchronization, target: backend.guardId);
             if (this.multithread is null)
+            {
+                wait.End(DetailResult.Unavailable);
+                acquisition.End(FrameTimingOutcome.Skipped);
                 return;
+            }
 
             this.multithread->Enter();
+            wait.End();
+            this.hold = FrameTimingDetail.Begin(DetailPhase.DeviceHold, DetailGroup.Synchronization, target: backend.guardId);
 
             // ReShade may restore temporary protection after backend initialization. Reassert the NvPresent
             // policy before context use and remember disabled-to-enabled transitions for disposal.
-            if (backend.enableMultithreadProtection && !this.multithread->SetMultithreadProtected(BOOL.TRUE))
-                backend.restoreMultithreadProtection = true;
+            using var protection = FrameTimingDetail.Begin(
+                DetailPhase.DeviceProtection, DetailGroup.Synchronization, target: backend.guardId);
+            if (backend.enableMultithreadProtection)
+            {
+                var wasProtected = this.multithread->SetMultithreadProtected(BOOL.TRUE);
+                if (!wasProtected)
+                    backend.restoreMultithreadProtection = true;
+                protection.End(value: wasProtected ? 1 : 0);
+            }
+            else
+            {
+                protection.End(DetailResult.Bypassed);
+            }
+
+            acquisition.End();
         }
 
         public void Dispose()
         {
             if (this.multithread is not null)
+            {
                 this.multithread->Leave();
+                this.hold.End();
+            }
         }
     }
 

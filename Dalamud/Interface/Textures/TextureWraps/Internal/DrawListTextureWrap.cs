@@ -180,7 +180,7 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
 
         // Managed framework callbacks run outside native-update exclusion. Serialize clearing, drawing,
         // and state restoration with presentation work.
-        using var drawScope = ThreadSafety.NativeFrameworkRenderSyncRoot.EnterScope();
+        using var drawScope = ThreadSafety.EnterFramework();
 
         if (this.rtv.IsEmpty())
             return;

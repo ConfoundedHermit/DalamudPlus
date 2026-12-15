@@ -74,8 +74,8 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
 
     // Keep resources whose disposal was requested during UI construction alive across repeated presentations.
     // PostCopy promotes pending cleanup into a batch that runs after the following snapshot capture.
-    private readonly ConcurrentQueue<Action> pendingRetireQueue = new();
-    private readonly List<Action> frameRetireActions = [];
+    private readonly ConcurrentQueue<Retirement> pendingRetireQueue = new();
+    private readonly List<Retirement> frameRetireActions = [];
 
     [ServiceManager.ServiceDependency]
     private readonly DalamudConfiguration dalamudConfiguration = Service<DalamudConfiguration>.Get();
@@ -106,7 +106,9 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     private readonly GamepadAutoExit gamepadAutoExit = new();
 
     private Task? hookCleanupTask;
+    private int renderDepth;
     private IWin32Backend? backend;
+    private volatile FrameTimingSource frameTimingOverlaySource;
     // Recursive presentation locks allow reentry, so construction needs a separate guard.
     private bool isInitializingBackend;
 
@@ -182,6 +184,9 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     /// Invoked when either the currently chosen style in Dalamud or a style or color variable within the currently chosen style has been changed through Dalamud.
     /// </summary>
     public event Action? DefaultStyleChanged;
+
+    /// <summary>Raised on the game thread when a UI build skips <see cref="Draw"/> dispatch.</summary>
+    internal event Action? DrawSuppressed;
 
     /// <summary>
     /// Gets the default ImGui font.<br />
@@ -328,6 +333,9 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         set => this.assertHandler.EnableVerboseLogging = value;
     }
 
+    /// <summary>Gets the installed overlay callback source, or <see cref="FrameTimingSource.None"/> when unavailable.</summary>
+    internal FrameTimingSource FrameTimingOverlaySource => this.frameTimingOverlaySource;
+
     /// <summary>
     /// Drains interface callbacks and releases resources while allowing the framework thread to progress.
     /// </summary>
@@ -367,7 +375,12 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     /// <param name="action">
     /// The cleanup action to run during retirement.
     /// </param>
-    public void DeferUntilFrameRetired(Action action) => this.pendingRetireQueue.Enqueue(action);
+    public void DeferUntilFrameRetired(Action action)
+    {
+        using var request = FrameTimingDetail.Begin(DetailPhase.RetireRequest, DetailGroup.Retirement);
+        this.pendingRetireQueue.Enqueue(new(action, request.Id, request.CaptureId));
+        request.End();
+    }
 
     /// <summary>
     /// Queues a texture for disposal through <see cref="DeferUntilFrameRetired"/>.
@@ -390,12 +403,17 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     public Task RunBeforeImGuiRender(Action action)
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var enqueue = FrameTimingDetail.Begin(DetailPhase.EnqueueBefore, DetailGroup.Queue);
+        // Capture only numeric IDs. The consumer can run on another thread before Enqueue even returns.
+        var (request, capture) = (enqueue.Id, enqueue.CaptureId);
         this.runBeforeImGuiRender.Enqueue(
             () =>
             {
                 try
                 {
+                    using var call = FrameTimingDetail.Begin(DetailPhase.ExecuteBefore, DetailGroup.Queue, link: request, linkCapture: capture);
                     action();
+                    call.End();
                     tcs.SetResult();
                 }
                 catch (Exception e)
@@ -403,6 +421,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
                     tcs.SetException(e);
                 }
             });
+        enqueue.End();
         return tcs.Task;
     }
 
@@ -414,18 +433,24 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     public Task<T> RunBeforeImGuiRender<T>(Func<T> func)
     {
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var enqueue = FrameTimingDetail.Begin(DetailPhase.EnqueueBefore, DetailGroup.Queue);
+        var (request, capture) = (enqueue.Id, enqueue.CaptureId);
         this.runBeforeImGuiRender.Enqueue(
             () =>
             {
                 try
                 {
-                    tcs.SetResult(func());
+                    using var call = FrameTimingDetail.Begin(DetailPhase.ExecuteBefore, DetailGroup.Queue, link: request, linkCapture: capture);
+                    var result = func();
+                    call.End();
+                    tcs.SetResult(result);
                 }
                 catch (Exception e)
                 {
                     tcs.SetException(e);
                 }
             });
+        enqueue.End();
         return tcs.Task;
     }
 
@@ -436,12 +461,16 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     public Task RunAfterImGuiRender(Action action)
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var enqueue = FrameTimingDetail.Begin(DetailPhase.EnqueueAfter, DetailGroup.Queue);
+        var (request, capture) = (enqueue.Id, enqueue.CaptureId);
         this.runAfterImGuiRender.Enqueue(
             () =>
             {
                 try
                 {
+                    using var call = FrameTimingDetail.Begin(DetailPhase.ExecuteAfter, DetailGroup.Queue, link: request, linkCapture: capture);
                     action();
+                    call.End();
                     tcs.SetResult();
                 }
                 catch (Exception e)
@@ -449,6 +478,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
                     tcs.SetException(e);
                 }
             });
+        enqueue.End();
         return tcs.Task;
     }
 
@@ -460,18 +490,24 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     public Task<T> RunAfterImGuiRender<T>(Func<T> func)
     {
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var enqueue = FrameTimingDetail.Begin(DetailPhase.EnqueueAfter, DetailGroup.Queue);
+        var (request, capture) = (enqueue.Id, enqueue.CaptureId);
         this.runAfterImGuiRender.Enqueue(
             () =>
             {
                 try
                 {
-                    tcs.SetResult(func());
+                    using var call = FrameTimingDetail.Begin(DetailPhase.ExecuteAfter, DetailGroup.Queue, link: request, linkCapture: capture);
+                    var result = func();
+                    call.End();
+                    tcs.SetResult(result);
                 }
                 catch (Exception e)
                 {
                     tcs.SetException(e);
                 }
             });
+        enqueue.End();
         return tcs.Task;
     }
 
@@ -571,11 +607,15 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     }
 
     private static void CallOriginalKernelDeviceSwapChainPresent(PresentDelegate original, nint thisPtr)
+        => CallTimedOriginalKernelDeviceSwapChainPresent(original, thisPtr, default);
+
+    private static void CallTimedOriginalKernelDeviceSwapChainPresent(PresentDelegate original, nint thisPtr, FrameTimingProbe timing)
     {
-        // Release native-update ownership while Present may wait for NvPresent worker renders.
-        // Restore every recursion level before the native update resumes.
-        using var presentation = ThreadSafety.EnterNativePresentation();
+        // Release the framework guard so NvPresent workers can render while native Present waits.
+        using var presentation = ThreadSafety.EnterNativePresentation(timing);
+        using var continuation = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.KernelNativePresent));
         original(thisPtr);
+        continuation.End();
     }
 
     private void OnLogin()
@@ -672,6 +712,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
                 return this.hookCleanupTask;
 
             this.callbackLifetime.Stop();
+            this.frameTimingOverlaySource = FrameTimingSource.None;
             this.framework.Update -= this.FrameworkOnUpdate;
             this.wndProcHookManager.PreWndProc -= this.WndProcHookManagerOnPreWndProc;
             if (this.reShadeAddonInterface is { } addon)
@@ -748,17 +789,29 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     /// <summary>Gets or initializes the game swap-chain backend and checks font readiness.</summary>
     /// <param name="swapChain">The presentation target.</param>
     /// <param name="flags">Flags passed to <see cref="IDXGISwapChain.Present"/>.</param>
-    /// <returns>The initialized backend, or <c>null</c> if the target or backend is not ready to draw.</returns>
+    /// <param name="target">The classification. It stays unknown until both output windows can be compared.</param>
+    /// <returns>The initialized backend, if any, and the readiness outcome.</returns>
     /// <remarks>The caller must hold <see cref="ThreadSafety.NativeFrameworkRenderSyncRoot"/>
     /// and <see cref="renderDalamudLock"/>.</remarks>
-    private unsafe IImGuiBackend? RenderDalamudCheckAndInitialize(IDXGISwapChain* swapChain, uint flags)
+    private unsafe (IImGuiBackend? Backend, FrameTimingOutcome Outcome) RenderDalamudCheckAndInitialize(
+        IDXGISwapChain* swapChain, uint flags, ref FrameTimingTarget target)
     {
         // Status probes do not submit a frame.
         if ((flags & DXGI.DXGI_PRESENT_TEST) != 0)
-            return null;
+            return (null, FrameTimingOutcome.Test);
 
-        if (!SwapChainHelper.IsGameDeviceSwapChain(swapChain))
-            return null;
+        if (!SwapChainHelper.IsGameDeviceSwapChain(swapChain, out var targetCompared))
+        {
+            if (targetCompared)
+            {
+                target = FrameTimingTarget.Other;
+                return (null, FrameTimingOutcome.OtherTarget);
+            }
+
+            return (null, FrameTimingOutcome.Skipped);
+        }
+
+        target = FrameTimingTarget.Display;
 
         Debug.Assert(this.dalamudAtlas is not null, "dalamudAtlas should have been set already");
 
@@ -766,7 +819,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         if (activeBackend is null)
         {
             if (this.isInitializingBackend)
-                return null;
+                return (null, FrameTimingOutcome.BackendUnavailable);
 
             this.isInitializingBackend = true;
             try
@@ -787,10 +840,10 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
                 Util.Fatal("Failed to initialize Dalamud base fonts.\nPlease report this error.", "Dalamud");
             }
 
-            return null;
+            return (null, FrameTimingOutcome.BackendUnavailable);
         }
 
-        return activeBackend;
+        return (activeBackend, FrameTimingOutcome.Completed);
     }
 
     /// <summary>Serializes backend initialization and overlay rendering when framework admission succeeds.</summary>
@@ -798,40 +851,75 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     /// <param name="flags">Flags passed to <see cref="IDXGISwapChain.Present"/>.</param>
     private unsafe void RenderDalamudDraw(IDXGISwapChain* swapChain, uint flags)
     {
+        var target = FrameTimingTarget.Unknown;
+        this.RenderTimedDalamudDraw(swapChain, flags, default, ref target);
+    }
+
+    private unsafe FrameTimingOutcome RenderTimedDalamudDraw(
+        IDXGISwapChain* swapChain, uint flags, FrameTimingProbe timing, ref FrameTimingTarget target)
+    {
         // Middleware may hold the device lock needed by Step; waiting here can deadlock.
         // Reject contention before backend initialization, counters, or queued work.
-        if (!ThreadSafety.NativeFrameworkRenderSyncRoot.TryEnter())
-            return;
-
+        var admission = timing.Begin(FrameTimingSpan.MainAdmission);
+        ThreadSafety.FrameworkScope framework = default;
         try
         {
-            using (this.renderDalamudLock.EnterScope())
+            using (var frameworkGuard = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.MainFrameworkGuard)))
             {
-                if (this.RenderDalamudCheckAndInitialize(swapChain, flags) is not { } activeBackend)
-                    return;
-
-                this.CumulativePresentCalls++;
-
-                this.PreImGuiRender();
-
-                // Secondary viewports require windowed mode and multiple monitors.
-                var viewportsDisabled = this.dalamudConfiguration.IsDisableViewport ||
-                                      activeBackend.IsMainViewportFullScreen() ||
-                                      ImGui.GetPlatformIO().Monitors.Size == 1;
-                if (viewportsDisabled)
-                    ImGui.GetIO().ConfigFlags &= ~ImGuiConfigFlags.ViewportsEnable;
-                else
-                    ImGui.GetIO().ConfigFlags |= ImGuiConfigFlags.ViewportsEnable;
-
-                // Render the captured frame; UI construction and Draw callbacks run during Step().
-                activeBackend.Render();
-
-                this.PostImGuiRender();
+                framework = ThreadSafety.EnterFramework(tryOnly: true);
+                frameworkGuard.End(framework.Acquired ? FrameTimingOutcome.Completed : FrameTimingOutcome.Contended);
             }
+
+            if (!framework.Acquired)
+            {
+                admission.End(FrameTimingOutcome.Contended);
+                admission = default;
+                return FrameTimingOutcome.Contended;
+            }
+
+            using var renderGuard = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.MainRenderGuard));
+            using var renderLock = new FrameTimingRenderLock(this.renderDalamudLock, ref this.renderDepth);
+            renderGuard.End();
+
+            var readiness = this.RenderDalamudCheckAndInitialize(swapChain, flags, ref target);
+            admission.End(readiness.Outcome, target);
+            admission = default;
+
+            if (readiness.Backend is not { } activeBackend)
+                return readiness.Outcome;
+
+            this.CumulativePresentCalls++;
+            timing.RecordPoint(FrameTimingSpan.MainReadyAttempt, FrameTimingTarget.Display);
+
+            using (var before = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.MainPreQueue), target))
+            {
+                this.PreImGuiRender();
+                before.End();
+            }
+
+            // Secondary viewports require windowed mode and multiple monitors.
+            var viewportsDisabled = this.dalamudConfiguration.IsDisableViewport ||
+                                    activeBackend.IsMainViewportFullScreen() ||
+                                    ImGui.GetPlatformIO().Monitors.Size == 1;
+            if (viewportsDisabled)
+                ImGui.GetIO().ConfigFlags &= ~ImGuiConfigFlags.ViewportsEnable;
+            else
+                ImGui.GetIO().ConfigFlags |= ImGuiConfigFlags.ViewportsEnable;
+
+            var outcome = activeBackend.Render(timing);
+
+            using (var after = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.MainPostQueue), target))
+            {
+                this.PostImGuiRender();
+                after.End();
+            }
+
+            return outcome;
         }
         finally
         {
-            ThreadSafety.NativeFrameworkRenderSyncRoot.Exit();
+            admission.End(FrameTimingOutcome.Failed, target);
+            framework.Dispose();
         }
     }
 
@@ -984,22 +1072,51 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
 
     private void KernelDeviceSwapChainPresentDetour(nint thisPtr)
     {
-        using var callback = this.callbackLifetime.Enter();
-        var original = callback.IsTracked ? this.kernelDeviceSwapchainPresentHook!.Original : this.kernelDeviceSwapchainPresentFallback!;
-
-        // Build UI once per game frame; presentation workers only render captured draw data.
-
+        var timing = FrameTimingRecorder.Instance.Begin(FrameTimingSource.KernelPresent, FrameTimingSpan.KernelPresent, out _);
+        var outcome = FrameTimingOutcome.Failed;
         try
         {
-            if (callback.CanUseBackend && this.backend is not null && this.dalamudAtlas!.HasBuiltAtlas)
-                this.backend.Step();
-        }
-        catch (Exception ex)
-        {
-            Log.Error(ex, "Exception in KernelDeviceSwapChainPresentDetour");
-        }
+            using var callback = this.callbackLifetime.Enter();
+            var original = callback.IsTracked ? this.kernelDeviceSwapchainPresentHook!.Original : this.kernelDeviceSwapchainPresentFallback!;
 
-        CallOriginalKernelDeviceSwapChainPresent(original, thisPtr);
+            // Build UI on the game thread before handing off to native Present.
+            var admission = timing.Begin(FrameTimingSpan.KernelStepAdmission);
+            var stepOutcome = FrameTimingOutcome.Failed;
+            try
+            {
+                if (!callback.CanUseBackend)
+                {
+                    stepOutcome = FrameTimingOutcome.Shutdown;
+                }
+                else if (this.backend is { } activeBackend && this.dalamudAtlas!.HasBuiltAtlas)
+                {
+                    admission.End();
+                    admission = default;
+                    stepOutcome = activeBackend.Step(timing);
+                }
+                else
+                {
+                    stepOutcome = FrameTimingOutcome.BackendUnavailable;
+                }
+            }
+            catch (Exception ex)
+            {
+                stepOutcome = FrameTimingOutcome.Failed;
+                Log.Error(ex, "Exception in KernelDeviceSwapChainPresentDetour");
+            }
+            finally
+            {
+                admission.End(stepOutcome);
+            }
+
+            // A failed step still reaches native Present, whose outcome is measured separately.
+            CallTimedOriginalKernelDeviceSwapChainPresent(original, thisPtr, timing);
+            outcome = stepOutcome;
+        }
+        finally
+        {
+            timing.End(outcome);
+        }
     }
 
     private void PreImGuiRender()
@@ -1026,7 +1143,12 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         }
 
         while (this.pendingRetireQueue.TryDequeue(out var action))
+        {
+            using var promotion = FrameTimingDetail.Begin(
+                DetailPhase.RetirePromotion, DetailGroup.Retirement, link: action.Request, linkCapture: action.CaptureId);
             this.frameRetireActions.Add(action);
+            promotion.End();
+        }
     }
 
     private unsafe void SetupHooks(
@@ -1375,9 +1497,13 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         this.dxgiSwapChainHook?.Enable();
         this.kernelDeviceSwapchainPresentHook.Enable();
 
-        // Set up ReShade callbacks after we are sure we are set
+        // Report the selected overlay source once its hook is enabled or its addon callback is subscribed.
         if (this.reShadeAddonInterface is null)
         {
+            if (this.dxgiSwapChainPresentHook is not null)
+                this.frameTimingOverlaySource = FrameTimingSource.DxgiPresent;
+            else if (this.reShadeDxgiSwapChainPresentHook is not null)
+                this.frameTimingOverlaySource = FrameTimingSource.LegacyReShadePresent;
             return;
         }
 
@@ -1386,10 +1512,12 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         if (this.dalamudConfiguration.ReShadeHandlingMode == ReShadeHandlingMode.ReShadeAddonPresent)
         {
             this.reShadeAddonInterface.Present += this.ReShadeAddonInterfaceOnPresent;
+            this.frameTimingOverlaySource = FrameTimingSource.ReShadePresent;
         }
         else
         {
             this.reShadeAddonInterface.ReShadeOverlay += this.ReShadeAddonInterfaceOnReShadeOverlay;
+            this.frameTimingOverlaySource = FrameTimingSource.ReShadeOverlay;
         }
     }
 
@@ -1534,6 +1662,39 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
             }
 
             Service<NotificationManager>.GetNullable()?.Draw();
+        }
+        else
+        {
+            this.DrawSuppressed?.Invoke();
+        }
+    }
+
+    /// <summary>Cleanup and its submission identity, without holding the recording session alive.</summary>
+    internal readonly record struct Retirement(Action Callback, long Request, long CaptureId)
+    {
+        /// <summary>Preserves the usual per-handler error boundary for multicast cleanup actions.</summary>
+        public void InvokeSafely()
+        {
+            if (!FrameTimingDetail.Enabled(DetailGroup.Retirement))
+            {
+                this.Callback.InvokeSafely();
+                return;
+            }
+
+            foreach (var action in Delegate.EnumerateInvocationList(this.Callback))
+            {
+                try
+                {
+                    using var call = FrameTimingDetail.Begin(
+                        DetailPhase.RetireAction, DetailGroup.Retirement, link: this.Request, linkCapture: this.CaptureId);
+                    action();
+                    call.End();
+                }
+                catch (Exception ex)
+                {
+                    Serilog.Log.Error(ex, "Exception during raise of {handler}", action.Method);
+                }
+            }
         }
     }
 

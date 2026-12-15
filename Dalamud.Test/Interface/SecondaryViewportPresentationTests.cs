@@ -469,14 +469,18 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
-    [Fact]
-    public void SmoothMotionReplaysOneShotCallbackPixelsOnFreshBackBuffers()
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(1, 2)]
+    [InlineData(15, 1)]
+    [InlineData(16, 16)]
+    public void SmoothMotionReplaysOneShotCallbackPixelsOnFreshBackBuffers(int viewportCount, int scissorCount)
     {
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
             SetField(fixture.Backend, "enableMultithreadProtection", true);
-            using var pipeline = fixture.BindPipelineState();
+            using var pipeline = fixture.BindPipelineState(viewportCount, scissorCount);
             var calls = 0;
             var thread = 0;
             DrawCallback draw = (_, _) =>
@@ -486,6 +490,8 @@ public partial class SecondaryViewportPresentationTests
                     return;
 
                 thread = Environment.CurrentManagedThreadId;
+                // Custom overlays may leave their own clip rectangle bound.
+                pipeline.SetScissorRects(new RECT(0, 0, 160, 100));
                 fixture.ClearBoundTarget(new Vector4(0.5f, 0, 0, 0.5f));
             };
 
@@ -501,6 +507,7 @@ public partial class SecondaryViewportPresentationTests
 
             // Each presentation starts with a fresh scene. Reusing the previous back buffer would hide a missing draw.
             Assert.Equal(0x80000080u, fixture.RenderPixel(Vector4.Zero));
+            pipeline.AssertRestored();
             var workerPixel = Task.Run(() => fixture.RenderPixel(new Vector4(0, 0, 1, 1)));
             Assert.Equal(0xff7f0080u, workerPixel.GetAwaiter().GetResult());
             Assert.Equal(1, calls);
@@ -510,6 +517,7 @@ public partial class SecondaryViewportPresentationTests
             fixture.Backend.BuildUi -= QueuePacket;
             fixture.Backend.Step();
             Assert.Equal(0u, fixture.RenderPixel(Vector4.Zero));
+            pipeline.AssertRestored();
             GC.KeepAlive(draw);
         });
     }
@@ -858,7 +866,8 @@ public partial class SecondaryViewportPresentationTests
 
         private HideWindowCallback HideWindow { get; }
 
-        public PipelineState BindPipelineState() => new(this.device, this.context);
+        public PipelineState BindPipelineState(int viewportCount = 1, int scissorCount = 1) =>
+            new(this.device, this.context, viewportCount, scissorCount);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void GetTarget(nint self, uint count, out nint target, nint depth);
@@ -968,7 +977,7 @@ public partial class SecondaryViewportPresentationTests
     }
 
     /// <summary>
-    /// Binds render-target and UAV state to verify that backend rendering restores the caller's pipeline.
+    /// Verifies that backend rendering restores the caller's output merger and rasterizer state.
     /// </summary>
     private sealed class PipelineState : IDisposable
     {
@@ -977,8 +986,10 @@ public partial class SecondaryViewportPresentationTests
         private readonly nint renderTarget;
         private readonly nint buffer;
         private readonly nint unorderedView;
+        private readonly D3D11_VIEWPORT[] viewports;
+        private readonly RECT[] scissors;
 
-        public PipelineState(nint device, nint context)
+        public PipelineState(nint device, nint context, int viewportCount, int scissorCount)
         {
             this.context = context;
             var textureDesc = new D3D11_TEXTURE2D_DESC
@@ -1015,6 +1026,16 @@ public partial class SecondaryViewportPresentationTests
             var target = this.renderTarget;
             var unordered = this.unorderedView;
             ComMethod<SetTargetsCallback>(context, 34)(context, 1, ref target, 0, 3, 1, ref unordered, 0);
+
+            // These two counts are independent. Give each slot distinct values to catch truncation.
+            this.viewports = new D3D11_VIEWPORT[viewportCount];
+            this.scissors = new RECT[scissorCount];
+            for (var i = 0; i < viewportCount; i++)
+                this.viewports[i] = new D3D11_VIEWPORT(i, i, 32, 24);
+            for (var i = 0; i < scissorCount; i++)
+                this.scissors[i] = new RECT(i, i, 16 + i, 12 + i);
+            ComMethod<SetViewports>(context, 44)(context, (uint)viewportCount, this.viewports);
+            this.SetScissorRects(this.scissors);
             this.AssertRestored();
         }
 
@@ -1033,8 +1054,34 @@ public partial class SecondaryViewportPresentationTests
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void GetTargetsCallback(nint self, uint count, out nint target, nint depth, uint start, uint unorderedCount, out nint unordered);
 
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void SetViewports(nint self, uint count, D3D11_VIEWPORT[] viewports);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void SetScissors(nint self, uint count, RECT[] scissors);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void GetViewports(nint self, ref uint count, ref D3D11_VIEWPORT first);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void GetScissors(nint self, ref uint count, ref RECT first);
+
+        public void SetScissorRects(params RECT[] rects) =>
+            ComMethod<SetScissors>(this.context, 45)(this.context, (uint)rects.Length, rects);
+
         public void AssertRestored()
         {
+            const int capacity = D3D11.D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            Span<D3D11_VIEWPORT> viewports = stackalloc D3D11_VIEWPORT[capacity];
+            Span<RECT> scissors = stackalloc RECT[capacity];
+            uint viewportCount = capacity, scissorCount = capacity;
+            ComMethod<GetViewports>(this.context, 95)(this.context, ref viewportCount, ref viewports[0]);
+            ComMethod<GetScissors>(this.context, 96)(this.context, ref scissorCount, ref scissors[0]);
+            Assert.Equal((uint)this.viewports.Length, viewportCount);
+            Assert.Equal((uint)this.scissors.Length, scissorCount);
+            Assert.Equal(this.viewports.AsSpan(), viewports[..(int)viewportCount]);
+            Assert.Equal(this.scissors.AsSpan(), scissors[..(int)scissorCount]);
+
             ComMethod<GetTargetsCallback>(this.context, 90)(this.context, 1, out var target, 0, 3, 1, out var unordered);
             try
             {

@@ -173,6 +173,9 @@ internal sealed record FrameTimingComparisonMetadata(
     /// <summary>Gets a value indicating whether this file passed sanitized v1 validation.</summary>
     internal bool IsSanitized { get; init; }
 
+    /// <summary>Gets the observed native display Present failures in the measured range, if any.</summary>
+    internal FrameTimingDisplayPresentFailures? DisplayPresentFailures { get; init; }
+
     /// <summary>Gets the compact cutoff evidence retained after releasing the raw records.</summary>
     internal FrameTimingRecovery Recovery { get; init; } = FrameTimingRecovery.Empty;
 

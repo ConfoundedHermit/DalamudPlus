@@ -13,6 +13,8 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using Dalamud.Utility.Timing;
 
+using TerraFX.Interop.DirectX;
+
 namespace Dalamud.Interface.Internal.Windows;
 
 /// <summary>Displays callback cadence, inclusive elapsed spans, and main UI age for timing sessions and capture comparisons.</summary>
@@ -358,6 +360,25 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         ImGui.TextUnformatted($"Dropped {summary.DroppedRecords:N0} · Unread {summary.UnreadRecords:N0} this read · Evicted {summary.EvictedRecords:N0}");
         if (!range.CoverageComplete)
             ImGui.TextWrapped("Record coverage is incomplete in the selected range."u8);
+
+        DrawDisplayPresentFailures(range.DisplayPresentFailures);
+    }
+
+    private static void DrawDisplayPresentFailures(FrameTimingDisplayPresentFailures? failures)
+    {
+        if (failures is { } observed)
+        {
+            var reason = observed.FirstHResult switch
+            {
+                DXGI.DXGI_ERROR_DEVICE_REMOVED => nameof(DXGI.DXGI_ERROR_DEVICE_REMOVED),
+                DXGI.DXGI_ERROR_DEVICE_RESET => nameof(DXGI.DXGI_ERROR_DEVICE_RESET),
+                DXGI.DXGI_ERROR_DEVICE_HUNG => nameof(DXGI.DXGI_ERROR_DEVICE_HUNG),
+                DXGI.DXGI_ERROR_DRIVER_INTERNAL_ERROR => nameof(DXGI.DXGI_ERROR_DRIVER_INTERNAL_ERROR),
+                _ => "HRESULT",
+            };
+            ImGui.TextWrapped($"Failed DXGI Present calls on the game display · {observed.Count:N0}\n" +
+                              $"First failure at +{observed.FirstReturnSeconds:F3} s from range start ({reason} 0x{observed.FirstHResult:X8}).");
+        }
     }
 
     private static string CaptureStopLabel(FrameTimingCaptureStopReason reason) => reason switch
@@ -751,6 +772,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         ImGui.TextWrapped(
             $"Coverage: {(capture.CoverageComplete ? "complete" : "incomplete")} · {capture.RecordCount:N0} records\n" +
             $"Capacity {capture.Capacity:N0} · Dropped {capture.DroppedRecords:N0} · Unread {capture.UnreadRecords:N0}");
+        DrawDisplayPresentFailures(capture.DisplayPresentFailures);
         ImGui.TextWrapped($"Closed-window qualification: {qualification.Status}. {qualification.Reason}");
         ImGui.TextWrapped($"Observed replay entries: {qualification.ReplayEntries:N0}");
         if (qualification.VerifiedSnapshotId is { } snapshot)

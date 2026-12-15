@@ -236,15 +236,23 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
                     uavc--;
                 uavc -= uavlb;
 
-                // The UAV pointer starts at the first restored slot, matching UAVStartSlot.
-                ctx->OMSetRenderTargetsAndUnorderedAccessViews(
-                    rtvc,
-                    (ID3D11RenderTargetView**)pThis->rtvs,
-                    pThis->dsv,
-                    uavc == 0 ? 0 : uavlb,
-                    uavc,
-                    uavc == 0 ? null : (ID3D11UnorderedAccessView**)pThis->uavs + uavlb,
-                    null);
+                if (uavc == 0)
+                {
+                    // The combined setter requires UAVStartSlot >= NumRTVs even for an empty UAV range.
+                    ctx->OMSetRenderTargets(rtvc, (ID3D11RenderTargetView**)pThis->rtvs, pThis->dsv);
+                }
+                else
+                {
+                    // The UAV pointer starts at the first restored slot, matching UAVStartSlot.
+                    ctx->OMSetRenderTargetsAndUnorderedAccessViews(
+                        rtvc,
+                        (ID3D11RenderTargetView**)pThis->rtvs,
+                        pThis->dsv,
+                        uavlb,
+                        uavc,
+                        (ID3D11UnorderedAccessView**)pThis->uavs + uavlb,
+                        null);
+                }
 
                 this.context.Reset();
                 this.blendState.Reset();

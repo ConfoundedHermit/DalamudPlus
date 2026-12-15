@@ -158,7 +158,10 @@ public partial class SecondaryViewportPresentationTests
         Assert.Contains(gpu.Records, row => row.Status is FrameTimingGpuStatus.Completed or FrameTimingGpuStatus.Unsupported or FrameTimingGpuStatus.Disjoint);
         if (!gpu.Records.Any(row => row.Status == FrameTimingGpuStatus.Unsupported))
         {
-            Assert.Contains(gpu.Records, row => row is { Phase: DetailPhase.CustomCallback, Pass: DetailPass.CaptureSegmented });
+            var callbackLayers = gpu.Records
+                                    .Where(row => row is { Phase: DetailPhase.CustomCallback, Pass: DetailPass.CaptureSegmented })
+                                    .Select(row => operations[row.OperationId].Layer);
+            Assert.Equal([0, 1], callbackLayers.Distinct().Order());
             Assert.Contains(gpu.Records, row => row is { Phase: DetailPhase.LayerDraw, Pass: DetailPass.CaptureSegmented });
             Assert.Contains(gpu.Records, row => row is { Phase: DetailPhase.MainReplay, Pass: DetailPass.CompositeSegmented });
             Assert.Contains(gpu.Records, row => row is { Phase: DetailPhase.CompositeLayer, Pass: DetailPass.CompositeSegmented });

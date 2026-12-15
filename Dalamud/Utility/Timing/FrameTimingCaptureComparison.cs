@@ -104,6 +104,7 @@ internal static class FrameTimingCaptureComparison
             summary.Records.Count, summary.Capacity, summary.DroppedRecords, summary.UnreadRecords)
         {
             IsSanitized = isSanitized,
+            DisplayPresentFailures = range.DisplayPresentFailures,
             Recovery = capture.Recovery,
             Gpu = capture.Gpu,
             Details = capture.DetailView ?? (capture.Details is { } details ? FrameTimingDetailProjection.Create(details, summary, cancellationToken) : null),

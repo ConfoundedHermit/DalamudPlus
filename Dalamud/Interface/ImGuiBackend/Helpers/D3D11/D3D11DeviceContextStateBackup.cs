@@ -13,6 +13,7 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
     private InputAssemblerState inputAssemblerState;
     private RasterizerState rasterizerState;
     private OutputMergerState outputMergerState;
+    private ConstantBufferState constantBufferState;
     private VertexShaderState vertexShaderState;
     private HullShaderState hullShaderState;
     private DomainShaderState domainShaderState;
@@ -26,11 +27,13 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
     /// </summary>
     /// <param name="featureLevel">The feature level.</param>
     /// <param name="ctx">The device context.</param>
-    public D3D11DeviceContextStateBackup(D3D_FEATURE_LEVEL featureLevel, ID3D11DeviceContext* ctx)
+    /// <param name="ranges">The same context with constant buffer offsetting support, or null.</param>
+    public D3D11DeviceContextStateBackup(D3D_FEATURE_LEVEL featureLevel, ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ranges)
     {
         this.inputAssemblerState = InputAssemblerState.From(ctx);
         this.rasterizerState = RasterizerState.From(ctx);
         this.outputMergerState = OutputMergerState.From(featureLevel, ctx);
+        this.constantBufferState = ConstantBufferState.From(ctx, ranges);
         this.vertexShaderState = VertexShaderState.From(ctx);
         this.hullShaderState = HullShaderState.From(ctx);
         this.domainShaderState = DomainShaderState.From(ctx);
@@ -45,6 +48,7 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
         this.inputAssemblerState.Dispose();
         this.rasterizerState.Dispose();
         this.outputMergerState.Dispose();
+        this.constantBufferState.Dispose();
         this.vertexShaderState.Dispose();
         this.hullShaderState.Dispose();
         this.domainShaderState.Dispose();
@@ -267,12 +271,107 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
     }
 
     /// <summary>
+    /// Captures the constant buffer bindings of all six shader stages. The legacy setters reset
+    /// the shader-visible range even when the buffer pointer is unchanged.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ConstantBufferState : IDisposable
+    {
+        private const int SlotCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+        private const int Vertex = 0;
+        private const int Hull = Vertex + SlotCount;
+        private const int Domain = Hull + SlotCount;
+        private const int Geometry = Domain + SlotCount;
+        private const int Pixel = Geometry + SlotCount;
+        private const int Compute = Pixel + SlotCount;
+        private const int Total = Compute + SlotCount;
+
+        private ComPtr<ID3D11DeviceContext> context;
+        private ComPtr<ID3D11DeviceContext1> rangeContext;
+        private fixed ulong buffers[Total];
+        private fixed uint firstConstants[Total];
+        private fixed uint constantCounts[Total];
+
+        /// <summary>Captures every slot using the most capable available interface.</summary>
+        /// <param name="ctx">The device context.</param>
+        /// <param name="ranges">The same context with constant buffer offsetting support, or null.</param>
+        /// <returns>The captured state.</returns>
+        public static ConstantBufferState From(ID3D11DeviceContext* ctx, ID3D11DeviceContext1* ranges)
+        {
+            var state = default(ConstantBufferState);
+            var buffers = (ID3D11Buffer**)state.buffers;
+            if (ranges is null)
+            {
+                state.context = new(ctx);
+                ctx->VSGetConstantBuffers(0, SlotCount, buffers + Vertex);
+                ctx->HSGetConstantBuffers(0, SlotCount, buffers + Hull);
+                ctx->DSGetConstantBuffers(0, SlotCount, buffers + Domain);
+                ctx->GSGetConstantBuffers(0, SlotCount, buffers + Geometry);
+                ctx->PSGetConstantBuffers(0, SlotCount, buffers + Pixel);
+                ctx->CSGetConstantBuffers(0, SlotCount, buffers + Compute);
+            }
+            else
+            {
+                state.rangeContext = new(ranges);
+                var first = state.firstConstants;
+                var counts = state.constantCounts;
+                ranges->VSGetConstantBuffers1(0, SlotCount, buffers + Vertex, first + Vertex, counts + Vertex);
+                ranges->HSGetConstantBuffers1(0, SlotCount, buffers + Hull, first + Hull, counts + Hull);
+                ranges->DSGetConstantBuffers1(0, SlotCount, buffers + Domain, first + Domain, counts + Domain);
+                ranges->GSGetConstantBuffers1(0, SlotCount, buffers + Geometry, first + Geometry, counts + Geometry);
+                ranges->PSGetConstantBuffers1(0, SlotCount, buffers + Pixel, first + Pixel, counts + Pixel);
+                ranges->CSGetConstantBuffers1(0, SlotCount, buffers + Compute, first + Compute, counts + Compute);
+            }
+
+            return state;
+        }
+
+        /// <inheritdoc/>
+        public void Dispose()
+        {
+            fixed (ConstantBufferState* state = &this)
+            {
+                var buffers = (ID3D11Buffer**)state->buffers;
+                var ranges = state->rangeContext.Get();
+                if (ranges is null)
+                {
+                    var ctx = state->context.Get();
+                    if (ctx is null)
+                        return;
+
+                    ctx->VSSetConstantBuffers(0, SlotCount, buffers + Vertex);
+                    ctx->HSSetConstantBuffers(0, SlotCount, buffers + Hull);
+                    ctx->DSSetConstantBuffers(0, SlotCount, buffers + Domain);
+                    ctx->GSSetConstantBuffers(0, SlotCount, buffers + Geometry);
+                    ctx->PSSetConstantBuffers(0, SlotCount, buffers + Pixel);
+                    ctx->CSSetConstantBuffers(0, SlotCount, buffers + Compute);
+                    state->context.Dispose();
+                }
+                else
+                {
+                    var first = state->firstConstants;
+                    var counts = state->constantCounts;
+                    ranges->VSSetConstantBuffers1(0, SlotCount, buffers + Vertex, first + Vertex, counts + Vertex);
+                    ranges->HSSetConstantBuffers1(0, SlotCount, buffers + Hull, first + Hull, counts + Hull);
+                    ranges->DSSetConstantBuffers1(0, SlotCount, buffers + Domain, first + Domain, counts + Domain);
+                    ranges->GSSetConstantBuffers1(0, SlotCount, buffers + Geometry, first + Geometry, counts + Geometry);
+                    ranges->PSSetConstantBuffers1(0, SlotCount, buffers + Pixel, first + Pixel, counts + Pixel);
+                    ranges->CSSetConstantBuffers1(0, SlotCount, buffers + Compute, first + Compute, counts + Compute);
+                    state->rangeContext.Dispose();
+                }
+
+                foreach (ref var buffer in new Span<ComPtr<ID3D11Buffer>>(buffers, Total))
+                    buffer.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
     /// Captures Vertex Shader states of a <see cref="ID3D11DeviceContext"/>.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct VertexShaderState : IDisposable
     {
-        private const int BufferCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
         private const int SamplerCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
         private const int ResourceCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
         private const int ClassInstanceCount = 256; // According to msdn
@@ -280,7 +379,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
         private ComPtr<ID3D11DeviceContext> context;
         private ComPtr<ID3D11VertexShader> shader;
         private fixed ulong insts[ClassInstanceCount];
-        private fixed ulong buffers[BufferCount];
         private fixed ulong samplers[SamplerCount];
         private fixed ulong resources[ResourceCount];
         private uint instCount;
@@ -297,7 +395,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             ctx->AddRef();
             state.instCount = ClassInstanceCount;
             ctx->VSGetShader(state.shader.GetAddressOf(), (ID3D11ClassInstance**)state.insts, &state.instCount);
-            ctx->VSGetConstantBuffers(0, BufferCount, (ID3D11Buffer**)state.buffers);
             ctx->VSGetSamplers(0, SamplerCount, (ID3D11SamplerState**)state.samplers);
             ctx->VSGetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)state.resources);
             return state;
@@ -313,12 +410,9 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             fixed (VertexShaderState* pThis = &this)
             {
                 ctx->VSSetShader(pThis->shader, (ID3D11ClassInstance**)pThis->insts, pThis->instCount);
-                ctx->VSSetConstantBuffers(0, BufferCount, (ID3D11Buffer**)pThis->buffers);
                 ctx->VSSetSamplers(0, SamplerCount, (ID3D11SamplerState**)pThis->samplers);
                 ctx->VSSetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)pThis->resources);
 
-                foreach (ref var b in new Span<ComPtr<ID3D11Buffer>>(pThis->buffers, BufferCount))
-                    b.Dispose();
                 foreach (ref var b in new Span<ComPtr<ID3D11SamplerState>>(pThis->samplers, SamplerCount))
                     b.Dispose();
                 foreach (ref var b in new Span<ComPtr<ID3D11ShaderResourceView>>(pThis->resources, ResourceCount))
@@ -337,7 +431,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     public struct HullShaderState : IDisposable
     {
-        private const int BufferCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
         private const int SamplerCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
         private const int ResourceCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
         private const int ClassInstanceCount = 256; // According to msdn
@@ -345,7 +438,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
         private ComPtr<ID3D11DeviceContext> context;
         private ComPtr<ID3D11HullShader> shader;
         private fixed ulong insts[ClassInstanceCount];
-        private fixed ulong buffers[BufferCount];
         private fixed ulong samplers[SamplerCount];
         private fixed ulong resources[ResourceCount];
         private uint instCount;
@@ -362,7 +454,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             ctx->AddRef();
             state.instCount = ClassInstanceCount;
             ctx->HSGetShader(state.shader.GetAddressOf(), (ID3D11ClassInstance**)state.insts, &state.instCount);
-            ctx->HSGetConstantBuffers(0, BufferCount, (ID3D11Buffer**)state.buffers);
             ctx->HSGetSamplers(0, SamplerCount, (ID3D11SamplerState**)state.samplers);
             ctx->HSGetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)state.resources);
             return state;
@@ -378,12 +469,9 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             fixed (HullShaderState* pThis = &this)
             {
                 ctx->HSSetShader(pThis->shader, (ID3D11ClassInstance**)pThis->insts, pThis->instCount);
-                ctx->HSSetConstantBuffers(0, BufferCount, (ID3D11Buffer**)pThis->buffers);
                 ctx->HSSetSamplers(0, SamplerCount, (ID3D11SamplerState**)pThis->samplers);
                 ctx->HSSetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)pThis->resources);
 
-                foreach (ref var b in new Span<ComPtr<ID3D11Buffer>>(pThis->buffers, BufferCount))
-                    b.Dispose();
                 foreach (ref var b in new Span<ComPtr<ID3D11SamplerState>>(pThis->samplers, SamplerCount))
                     b.Dispose();
                 foreach (ref var b in new Span<ComPtr<ID3D11ShaderResourceView>>(pThis->resources, ResourceCount))
@@ -402,7 +490,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     public struct DomainShaderState : IDisposable
     {
-        private const int BufferCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
         private const int SamplerCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
         private const int ResourceCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
         private const int ClassInstanceCount = 256; // According to msdn
@@ -410,7 +497,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
         private ComPtr<ID3D11DeviceContext> context;
         private ComPtr<ID3D11DomainShader> shader;
         private fixed ulong insts[ClassInstanceCount];
-        private fixed ulong buffers[BufferCount];
         private fixed ulong samplers[SamplerCount];
         private fixed ulong resources[ResourceCount];
         private uint instCount;
@@ -427,7 +513,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             ctx->AddRef();
             state.instCount = ClassInstanceCount;
             ctx->DSGetShader(state.shader.GetAddressOf(), (ID3D11ClassInstance**)state.insts, &state.instCount);
-            ctx->DSGetConstantBuffers(0, BufferCount, (ID3D11Buffer**)state.buffers);
             ctx->DSGetSamplers(0, SamplerCount, (ID3D11SamplerState**)state.samplers);
             ctx->DSGetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)state.resources);
             return state;
@@ -443,12 +528,9 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             fixed (DomainShaderState* pThis = &this)
             {
                 ctx->DSSetShader(pThis->shader, (ID3D11ClassInstance**)pThis->insts, pThis->instCount);
-                ctx->DSSetConstantBuffers(0, BufferCount, (ID3D11Buffer**)pThis->buffers);
                 ctx->DSSetSamplers(0, SamplerCount, (ID3D11SamplerState**)pThis->samplers);
                 ctx->DSSetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)pThis->resources);
 
-                foreach (ref var b in new Span<ComPtr<ID3D11Buffer>>(pThis->buffers, BufferCount))
-                    b.Dispose();
                 foreach (ref var b in new Span<ComPtr<ID3D11SamplerState>>(pThis->samplers, SamplerCount))
                     b.Dispose();
                 foreach (ref var b in new Span<ComPtr<ID3D11ShaderResourceView>>(pThis->resources, ResourceCount))
@@ -467,7 +549,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     public struct GeometryShaderState : IDisposable
     {
-        private const int BufferCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
         private const int SamplerCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
         private const int ResourceCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
         private const int ClassInstanceCount = 256; // According to msdn
@@ -475,7 +556,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
         private ComPtr<ID3D11DeviceContext> context;
         private ComPtr<ID3D11GeometryShader> shader;
         private fixed ulong insts[ClassInstanceCount];
-        private fixed ulong buffers[BufferCount];
         private fixed ulong samplers[SamplerCount];
         private fixed ulong resources[ResourceCount];
         private uint instCount;
@@ -492,7 +572,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             ctx->AddRef();
             state.instCount = ClassInstanceCount;
             ctx->GSGetShader(state.shader.GetAddressOf(), (ID3D11ClassInstance**)state.insts, &state.instCount);
-            ctx->GSGetConstantBuffers(0, BufferCount, (ID3D11Buffer**)state.buffers);
             ctx->GSGetSamplers(0, SamplerCount, (ID3D11SamplerState**)state.samplers);
             ctx->GSGetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)state.resources);
             return state;
@@ -508,12 +587,9 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             fixed (GeometryShaderState* pThis = &this)
             {
                 ctx->GSSetShader(pThis->shader, (ID3D11ClassInstance**)pThis->insts, pThis->instCount);
-                ctx->GSSetConstantBuffers(0, BufferCount, (ID3D11Buffer**)pThis->buffers);
                 ctx->GSSetSamplers(0, SamplerCount, (ID3D11SamplerState**)pThis->samplers);
                 ctx->GSSetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)pThis->resources);
 
-                foreach (ref var b in new Span<ComPtr<ID3D11Buffer>>(pThis->buffers, BufferCount))
-                    b.Dispose();
                 foreach (ref var b in new Span<ComPtr<ID3D11SamplerState>>(pThis->samplers, SamplerCount))
                     b.Dispose();
                 foreach (ref var b in new Span<ComPtr<ID3D11ShaderResourceView>>(pThis->resources, ResourceCount))
@@ -532,7 +608,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     public struct PixelShaderState : IDisposable
     {
-        private const int BufferCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
         private const int SamplerCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
         private const int ResourceCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
         private const int ClassInstanceCount = 256; // According to msdn
@@ -540,7 +615,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
         private ComPtr<ID3D11DeviceContext> context;
         private ComPtr<ID3D11PixelShader> shader;
         private fixed ulong insts[ClassInstanceCount];
-        private fixed ulong buffers[BufferCount];
         private fixed ulong samplers[SamplerCount];
         private fixed ulong resources[ResourceCount];
         private uint instCount;
@@ -557,7 +631,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             ctx->AddRef();
             state.instCount = ClassInstanceCount;
             ctx->PSGetShader(state.shader.GetAddressOf(), (ID3D11ClassInstance**)state.insts, &state.instCount);
-            ctx->PSGetConstantBuffers(0, BufferCount, (ID3D11Buffer**)state.buffers);
             ctx->PSGetSamplers(0, SamplerCount, (ID3D11SamplerState**)state.samplers);
             ctx->PSGetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)state.resources);
             return state;
@@ -573,12 +646,9 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             fixed (PixelShaderState* pThis = &this)
             {
                 ctx->PSSetShader(pThis->shader, (ID3D11ClassInstance**)pThis->insts, pThis->instCount);
-                ctx->PSSetConstantBuffers(0, BufferCount, (ID3D11Buffer**)pThis->buffers);
                 ctx->PSSetSamplers(0, SamplerCount, (ID3D11SamplerState**)pThis->samplers);
                 ctx->PSSetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)pThis->resources);
 
-                foreach (ref var b in new Span<ComPtr<ID3D11Buffer>>(pThis->buffers, BufferCount))
-                    b.Dispose();
                 foreach (ref var b in new Span<ComPtr<ID3D11SamplerState>>(pThis->samplers, SamplerCount))
                     b.Dispose();
                 foreach (ref var b in new Span<ComPtr<ID3D11ShaderResourceView>>(pThis->resources, ResourceCount))
@@ -597,7 +667,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     public struct ComputeShaderState : IDisposable
     {
-        private const int BufferCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
         private const int SamplerCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
         private const int ResourceCount = TerraFX.Interop.DirectX.D3D11.D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
         private const int InstanceCount = 256; // According to msdn
@@ -605,8 +674,7 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
 
         private ComPtr<ID3D11DeviceContext> context;
         private ComPtr<ID3D11ComputeShader> shader;
-        private fixed ulong insts[InstanceCount];     // ID3D11ClassInstance*[BufferCount]
-        private fixed ulong buffers[BufferCount];     // ID3D11Buffer*[BufferCount]
+        private fixed ulong insts[InstanceCount];     // ID3D11ClassInstance*[InstanceCount]
         private fixed ulong samplers[SamplerCount];   // ID3D11SamplerState*[SamplerCount]
         private fixed ulong resources[ResourceCount]; // ID3D11ShaderResourceView*[ResourceCount]
         private fixed ulong uavs[UavCountMax];        // ID3D11UnorderedAccessView*[UavCountMax]
@@ -629,7 +697,6 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             ctx->AddRef();
             state.instCount = InstanceCount;
             ctx->CSGetShader(state.shader.GetAddressOf(), (ID3D11ClassInstance**)state.insts, &state.instCount);
-            ctx->CSGetConstantBuffers(0, BufferCount, (ID3D11Buffer**)state.buffers);
             ctx->CSGetSamplers(0, SamplerCount, (ID3D11SamplerState**)state.samplers);
             ctx->CSGetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)state.resources);
             ctx->CSGetUnorderedAccessViews(0, (uint)state.uavCount, (ID3D11UnorderedAccessView**)state.uavs);
@@ -646,13 +713,10 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             fixed (ComputeShaderState* pThis = &this)
             {
                 ctx->CSSetShader(pThis->shader, (ID3D11ClassInstance**)pThis->insts, pThis->instCount);
-                ctx->CSSetConstantBuffers(0, BufferCount, (ID3D11Buffer**)pThis->buffers);
                 ctx->CSSetSamplers(0, SamplerCount, (ID3D11SamplerState**)pThis->samplers);
                 ctx->CSSetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)pThis->resources);
                 ctx->CSSetUnorderedAccessViews(0, (uint)this.uavCount, (ID3D11UnorderedAccessView**)pThis->uavs, null);
 
-                foreach (ref var b in new Span<ComPtr<ID3D11Buffer>>(pThis->buffers, BufferCount))
-                    b.Dispose();
                 foreach (ref var b in new Span<ComPtr<ID3D11SamplerState>>(pThis->samplers, SamplerCount))
                     b.Dispose();
                 foreach (ref var b in new Span<ComPtr<ID3D11ShaderResourceView>>(pThis->resources, ResourceCount))

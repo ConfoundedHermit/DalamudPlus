@@ -43,6 +43,8 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
     private ViewportHandler viewportHandler;
 
     private int mouseButtonsDown;
+    private HWND capturedWindow;
+    private bool suspended;
     private bool mouseTracked;
     private long lastTime;
 
@@ -237,13 +239,17 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
     /// <returns>Return value, if not doing further processing.</returns>
     public LRESULT? ProcessWndProcW(HWND hWndCurrent, uint msg, WPARAM wParam, LPARAM lParam)
     {
-        if (ImGui.GetCurrentContext().IsNull)
+        if (this.suspended || ImGui.GetCurrentContext().IsNull)
             return null;
 
         var io = ImGui.GetIO();
 
         switch (msg)
         {
+            case WM.WM_CAPTURECHANGED when hWndCurrent == this.capturedWindow:
+                this.capturedWindow = default;
+                break;
+
             case WM.WM_MOUSEMOVE:
             {
                 if (!this.mouseTracked)
@@ -305,7 +311,7 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
                 {
                     if (this.mouseButtonsDown == 0 && GetCapture() == nint.Zero)
                     {
-                        SetCapture(hWndCurrent);
+                        this.CaptureMouse(hWndCurrent);
                     }
 
                     this.mouseButtonsDown |= 1 << button;
@@ -500,6 +506,39 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
         return null;
     }
 
+    /// <summary>Stops queuing input for a renderer that will no longer consume ImGui frames.</summary>
+    /// <returns>Whether this call suspended input.</returns>
+    internal bool SuspendForDeviceLoss()
+    {
+        if (this.suspended)
+            return false;
+
+        this.suspended = true;
+        var io = ImGui.GetIO();
+        io.WantCaptureMouse = false;
+        io.WantCaptureKeyboard = false;
+        io.WantTextInput = false;
+        io.WantSetMousePos = false;
+        io.MouseDrawCursor = false;
+        io.BackendFlags &= ~ImGuiBackendFlags.HasGamepad;
+        io.ConfigFlags &= ~ImGuiConfigFlags.NavEnableGamepad;
+
+        // The game can own capture on the very same HWND.
+        if (this.capturedWindow != nint.Zero && GetCapture() == this.capturedWindow)
+            ReleaseCapture();
+        this.capturedWindow = default;
+        this.mouseButtonsDown = 0;
+
+        ViewportHandler.HideOwnedWindows();
+        return true;
+    }
+
+    private void CaptureMouse(HWND window)
+    {
+        if (SetCapture(window) != window && GetCapture() == window)
+            this.capturedWindow = window;
+    }
+
     private void UpdateMouseData(HWND focusedWindow)
     {
         var io = ImGui.GetIO();
@@ -658,6 +697,9 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
                 viewport.PlatformRequestResize = true;
                 return 0;
             case WM.WM_MOUSEACTIVATE:
+                if (this.suspended)
+                    return MA.MA_NOACTIVATE;
+
                 // We never want our platform windows to be active, or else Windows will think we
                 // want messages dispatched with its hWnd. We don't. The only way to activate a platform
                 // window is via clicking, it does not appear on the taskbar or alt-tab, so we just
@@ -682,7 +724,7 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
 
                 // Also set the window capture to the main window, as focus will not cause
                 // future messages to be dispatched to the main window unless it is receiving capture
-                SetCapture(this.hWnd);
+                this.CaptureMouse(this.hWnd);
 
                 // We still want to return MA_NOACTIVATE
                 // https://docs.microsoft.com/en-us/windows/win32/inputdev/wm-mouseactivate
@@ -741,6 +783,17 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
         public ViewportHandler(Win32InputHandler input)
         {
             this.input = input;
+        }
+
+        public static void HideOwnedWindows()
+        {
+            var viewports = ImGui.GetPlatformIO().Viewports;
+            for (var i = 1; i < viewports.Size; i++)
+            {
+                var data = (ImGuiViewportDataWin32*)viewports[i].PlatformUserData;
+                if (data != null && data->HwndOwned && data->Hwnd != nint.Zero)
+                    ShowWindow(data->Hwnd, SW.SW_HIDE);
+            }
         }
 
         public void Initialize()

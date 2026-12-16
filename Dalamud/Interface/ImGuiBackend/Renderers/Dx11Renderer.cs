@@ -50,6 +50,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
     private ComPtr<ID3D11Device> device;
     private ComPtr<ID3D11DeviceContext> context;
+    private ComPtr<ID3D11DeviceContext1> constantBufferContext;
     private ComPtr<ID3D11VertexShader> vertexShader;
     private ComPtr<ID3D11PixelShader> pixelShader;
     private ComPtr<ID3D11SamplerState> sampler;
@@ -110,6 +111,13 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             this.device = new(device);
             this.context = new(context);
             this.featureLevel = device->GetFeatureLevel();
+
+            // Feature level alone doesn't tell us if the driver supports constant buffer ranges.
+            var options = default(D3D11_FEATURE_DATA_D3D11_OPTIONS);
+            var result = device->CheckFeatureSupport(
+                D3D11_FEATURE.D3D11_FEATURE_D3D11_OPTIONS, &options, (uint)sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS));
+            if (result.SUCCEEDED && options.ConstantBufferOffsetting)
+                _ = this.context.As(ref this.constantBufferContext);
 
             io.BackendFlags |= ImGuiBackendFlags.RendererHasVtxOffset | ImGuiBackendFlags.RendererHasViewports;
 
@@ -386,6 +394,15 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     private FrameTimingGpuScope BeginGpu(DetailPhase phase, DetailPass pass, in DetailScope operation) =>
         operation.Id != 0 && this.gpuTiming is { } pool ? pool.Begin(phase, pass, operation) : default;
 
+    private int CheckCallbackDevice(FrameTimingGpuBuffer gpu, RendererDeviceCheck check)
+    {
+        var reason = (int)this.device.Get()->GetDeviceRemovedReason();
+        if (reason < 0)
+            this.NotifyDeviceLost();
+        gpu.ObserveDevice(check, reason);
+        return reason;
+    }
+
     private void RenderDrawDataInternal(
         ID3D11Texture2D* renderTargetTexture,
         ID3D11RenderTargetView* renderTargetView,
@@ -403,7 +420,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             return;
 
         // Save before target binding so empty draw lists and setup failures also restore the caller's state.
-        using var oldState = new D3D11DeviceContextStateBackup(this.featureLevel, this.context.Get());
+        using var oldState = new D3D11DeviceContextStateBackup(this.featureLevel, this.context.Get(), this.constantBufferContext.Get());
 
         // Set up render target
         if (pass != CallbackPass.Capture)
@@ -911,9 +928,21 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                         using var callback = FrameTimingDetail.Begin(
                             DetailPhase.CustomCallback, DetailGroup.Renderer, detailPass,
                             ordinal: commandOffset + i, layer: inLayer ? layerIndex - 1 : -1, target: viewportId);
+                        var removalReason = 0;
                         using (this.BeginGpu(DetailPhase.CustomCallback, detailPass, callback))
+                        {
+                            // Sparse timestamps can miss a one-shot callback. Check inside the markers so
+                            // a failed query setup cannot be mistaken for a change during the callback.
+                            var gpu = callback.Cursor.Buffer?.Gpu;
+                            var checkReturn = gpu is { IsOpen: true } &&
+                                              Volatile.Read(ref this.gpuTimingDeviceLost) == 0 &&
+                                              this.CheckCallbackDevice(gpu, RendererDeviceCheck.CallbackEntry) == S.S_OK;
                             userCb(cmdList, (ImDrawCmdPtr)Unsafe.AsPointer(ref cmd));
-                        callback.End(DetailResult.Completed, count: 1);
+                            if (checkReturn)
+                                removalReason = this.CheckCallbackDevice(gpu!, RendererDeviceCheck.CallbackReturn);
+                        }
+
+                        callback.End(DetailResult.Completed, value: removalReason, count: 1);
                         break;
                     }
                 }
@@ -1494,6 +1523,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             fontResourceView.Dispose();
 
         this.device.Reset();
+        this.constantBufferContext.Reset();
         this.context.Reset();
         this.vertexShader.Reset();
         this.pixelShader.Reset();

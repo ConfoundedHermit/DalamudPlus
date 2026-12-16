@@ -34,6 +34,11 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private readonly Dx11Renderer imguiRenderer;
     private readonly Win32InputHandler imguiInput;
     private readonly bool enableMultithreadProtection;
+#if DEBUG
+    // Reproduce the game-thread capture path without changing D3D11 context protection.
+    private readonly bool forceGameThreadCallbackCapture =
+        Environment.GetEnvironmentVariable("DALAMUD_FORCE_GAME_THREAD_CALLBACK_CAPTURE") == "1";
+#endif
 
     // Snapshot synchronization: presentation threads may replay the main snapshot multiple times per Step.
     // Graphics operations take the native device lock first, matching callbacks that already hold it.
@@ -57,6 +62,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
     // Protected by drawDataLock. Timing metadata belongs to the same published draw data.
     private bool hasSnapshot;
+    private bool checkFirstReplay;
     private FrameTimingSnapshot snapshotTiming;
     private long capturePublicationId;
     private long capturePublicationVisibility;
@@ -80,6 +86,8 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private ComPtr<ID3D11Multithread> deviceMultithread;
     private bool restoreMultithreadProtection;
     private int presentLossReported;
+    private int presentSuccessAfterLossReported;
+    private volatile int rendererRemovalReason;
 
     private int targetWidth;
     private int targetHeight;
@@ -202,6 +210,9 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     /// <inheritdoc/>
     public event Action? PostCopy;
 
+    /// <summary>Raised once on the game thread before retiring frames on a lost device.</summary>
+    internal event Action<int>? RendererDeviceLost;
+
     /// <inheritdoc/>
     public bool UpdateCursor
     {
@@ -224,6 +235,9 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
     /// <inheritdoc/>
     public bool IsResizeInProgress => Volatile.Read(ref this.resizeRequests) != 0;
+
+    /// <inheritdoc/>
+    public bool IsDeviceLost => this.rendererRemovalReason != 0;
 
     /// <summary>
     /// Gets the pointer to an instance of <see cref="IDXGISwapChain"/>.
@@ -285,7 +299,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         }
         catch (Exception e) when (Dx11Renderer.GpuQueries.IsDeviceLost(e.HResult))
         {
-            this.imguiRenderer?.NotifyDeviceLost();
+            this.CheckDeviceLoss();
             throw;
         }
     }
@@ -339,8 +353,8 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
     /// <inheritdoc/>
     public bool IsAttachedToPresentationTarget(nint targetHandle) =>
-        AreIUnknownEqual(this.swapChain.Get(), (IUnknown*)targetHandle)
-        || AreIUnknownEqual(this.swapChainPossiblyWrapped.Get(), (IUnknown*)targetHandle);
+        AreIUnknownEqual(this.swapChain.Get(), (IUnknown*)targetHandle) == true
+        || AreIUnknownEqual(this.swapChainPossiblyWrapped.Get(), (IUnknown*)targetHandle) == true;
 
     /// <inheritdoc/>
     public bool IsMainViewportFullScreen()
@@ -355,32 +369,27 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     /// <param name="status">The original Present HRESULT.</param>
     internal void NotifyPresentDeviceLost(IDXGISwapChain* presenting, int status)
     {
-        if (Interlocked.Exchange(ref this.presentLossReported, 1) != 0)
+        if (this.IsDeviceLost && Volatile.Read(ref this.presentLossReported) != 0)
             return;
-
-        this.imguiRenderer.NotifyDeviceLost();
 
         // A matching output window does not establish device identity. Query both devices
         // while the callback owns their lifetime, without entering the immediate context.
         try
         {
-            var rendererReason = (int)this.Device->GetDeviceRemovedReason();
-            using var device = default(ComPtr<ID3D11Device>);
-            HRESULT hr;
-            fixed (Guid* iid = &IID.IID_ID3D11Device)
-                hr = presenting->GetDevice(iid, (void**)device.GetAddressOf());
+            var rendererReason = this.CheckDeviceLoss();
+            if (Interlocked.Exchange(ref this.presentLossReported, 1) != 0)
+                return;
 
-            if (hr.FAILED || device.IsEmpty())
+            var (hr, presentReason, sameDevice) = this.InspectPresentingDevice(presenting, rendererReason);
+            if (presentReason is null)
             {
                 Log.Error(
                     "Display Present failed 0x{Status:X8}. Renderer removal reason 0x{RendererReason:X8}. " +
                     "Presenting device unavailable (GetDevice 0x{DeviceStatus:X8}).",
-                    status, rendererReason, (int)hr);
+                    status, rendererReason, hr);
                 return;
             }
 
-            var presentReason = device.Get() == this.Device ? rendererReason : (int)device.Get()->GetDeviceRemovedReason();
-            var sameDevice = device.Get() == this.Device || AreIUnknownEqual(device.Get(), this.Device);
             Log.Error(
                 "Display Present failed 0x{Status:X8}. Presenting device removal reason 0x{PresentReason:X8}, " +
                 "renderer removal reason 0x{RendererReason:X8}, same COM device {SameDevice}.",
@@ -392,7 +401,32 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         }
     }
 
-    private static bool AreIUnknownEqual<T1, T2>(T1* punk1, T2* punk2)
+    /// <summary>Records the first display Present returning S_OK while the renderer is suspended after loss.</summary>
+    /// <param name="presenting">The caller's swap chain, valid for this callback only.</param>
+    internal void NotifyPresentAfterDeviceLoss(IDXGISwapChain* presenting)
+    {
+        var rendererReason = this.rendererRemovalReason;
+        if (rendererReason == 0 || Volatile.Read(ref this.presentSuccessAfterLossReported) != 0 ||
+            Interlocked.Exchange(ref this.presentSuccessAfterLossReported, 1) != 0)
+            return;
+
+        try
+        {
+            // Observe only the device exposed by the caller. A wrapper can have its own COM identity.
+            var (hr, presentReason, sameDevice) = this.InspectPresentingDevice(presenting);
+            Log.Warning(
+                "Display Present returned S_OK after renderer loss 0x{RendererReason:X8}. " +
+                "GetDevice 0x{DeviceStatus:X8}, presenting device removal reason {PresentReason:l}, " +
+                "same COM device {SameDevice:l}. Overlay remains suspended.",
+                rendererReason, hr, presentReason is int reason ? $"0x{reason:X8}" : "unknown", sameDevice?.ToString() ?? "unknown");
+        }
+        catch (Exception)
+        {
+            // A diagnostic failure must never replace the original Present result.
+        }
+    }
+
+    private static bool? AreIUnknownEqual<T1, T2>(T1* punk1, T2* punk2)
         where T1 : unmanaged, IUnknown.Interface
         where T2 : unmanaged, IUnknown.Interface
     {
@@ -401,32 +435,86 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         // of the object's interfaces must always return the same pointer value.
 
         if (punk1 is null || punk2 is null)
-            return false;
+            return null;
 
         fixed (Guid* iid = &IID.IID_IUnknown)
         {
             using var u1 = default(ComPtr<IUnknown>);
-            if (punk1->QueryInterface(iid, (void**)u1.GetAddressOf()).FAILED)
-                return false;
+            if (punk1->QueryInterface(iid, (void**)u1.GetAddressOf()).FAILED || u1.IsEmpty())
+                return null;
 
             using var u2 = default(ComPtr<IUnknown>);
-            if (punk2->QueryInterface(iid, (void**)u2.GetAddressOf()).FAILED)
-                return false;
+            if (punk2->QueryInterface(iid, (void**)u2.GetAddressOf()).FAILED || u2.IsEmpty())
+                return null;
 
             return u1.Get() == u2.Get();
         }
     }
 
+    private (int Status, int? RemovalReason, bool? SameDevice) InspectPresentingDevice(
+        IDXGISwapChain* presenting, int? knownRendererReason = null)
+    {
+        using var device = default(ComPtr<ID3D11Device>);
+        HRESULT hr;
+        fixed (Guid* iid = &IID.IID_ID3D11Device)
+            hr = presenting->GetDevice(iid, (void**)device.GetAddressOf());
+
+        if (hr.FAILED || device.IsEmpty())
+            return ((int)hr, null, null);
+
+        // Only reuse the removal reason sampled during this call. A later success needs a fresh query.
+        var samePointer = device.Get() == this.Device;
+        var reason = samePointer && knownRendererReason.HasValue ? knownRendererReason.Value : (int)device.Get()->GetDeviceRemovedReason();
+        return ((int)hr, reason, samePointer ? true : AreIUnknownEqual(device.Get(), this.Device));
+    }
+
+    private int CheckDeviceLoss()
+    {
+        // A wrapper or a single operation can fail while our renderer is healthy. Stop
+        // GPU sampling on failure, but only suspend rendering on confirmed device loss.
+        var reason = this.rendererRemovalReason;
+        if (reason != 0)
+            return reason;
+
+        this.imguiRenderer?.NotifyDeviceLost();
+        if (this.Device is null)
+            return S.S_OK;
+
+        return this.ObserveDevice(FrameTimingRecorder.Instance.Details?.Gpu, RendererDeviceCheck.FailureCheck);
+    }
+
+    private bool DetectDeviceLoss(FrameTimingGpuBuffer? gpu, RendererDeviceCheck check)
+    {
+        if (gpu is not { IsOpen: true } || this.Device is null)
+            return false;
+
+        this.ObserveDevice(gpu, check);
+        return this.IsDeviceLost;
+    }
+
+    private int ObserveDevice(FrameTimingGpuBuffer? gpu, RendererDeviceCheck check)
+    {
+        var reason = (int)this.Device->GetDeviceRemovedReason();
+        if (Dx11Renderer.GpuQueries.IsDeviceLost(reason) || reason == DXGI.DXGI_ERROR_INVALID_CALL)
+        {
+            this.rendererRemovalReason = reason;
+            this.imguiRenderer?.NotifyDeviceLost();
+        }
+
+        gpu?.ObserveDevice(check, reason);
+        return reason;
+    }
+
     private bool TryReadViewportBackBufferCore(uint viewportId, Action<nint> reader)
     {
-        if (this.IsResizeInProgress)
+        if (this.IsDeviceLost || this.IsResizeInProgress)
             return false;
 
         using (new DeviceLock(this))
         using (new FrameTimingRenderLock(this.renderLock, ref this.renderDepth, this.guardId))
         using (new SnapshotLock(this, write: false))
         {
-            if (this.IsResizeInProgress)
+            if (this.IsDeviceLost || this.IsResizeInProgress)
                 return false;
 
             // The surrounding presentation/framework transaction excludes live ImGui platform mutations.
@@ -475,12 +563,15 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         try
         {
             var outcome = this.StepCore(step);
+            if (outcome == FrameTimingOutcome.Completed && this.DetectDeviceLoss(step.Gpu, RendererDeviceCheck.KernelHandoff))
+                outcome = FrameTimingOutcome.Suspended;
+
             span.End(outcome);
             return outcome;
         }
         catch (Exception e) when (Dx11Renderer.GpuQueries.IsDeviceLost(e.HResult))
         {
-            this.imguiRenderer?.NotifyDeviceLost();
+            this.CheckDeviceLoss();
             throw;
         }
     }
@@ -488,6 +579,20 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private FrameTimingOutcome StepCore(FrameTimingProbe step)
     {
         ThreadSafety.AssertMainThread();
+
+        if (this.IsDeviceLost)
+        {
+            // Leave ImGui and window operations on the game thread. Stop generating plugin
+            // draw packets, but keep retiring deferred releases under writer exclusion.
+            if (this.imguiInput.SuspendForDeviceLoss())
+                this.RendererDeviceLost?.Invoke(this.rendererRemovalReason);
+
+            using var device = new DeviceLock(this);
+            using var snapshotWriter = new SnapshotLock(this, write: true);
+            this.hasSnapshot = false;
+            this.RetireFrame(step);
+            return FrameTimingOutcome.Suspended;
+        }
 
         // Sample before callbacks to detect resize even if it finishes during UI construction.
         var generation = Volatile.Read(ref this.resizeGeneration);
@@ -557,7 +662,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             }
 
             // Discard construction overlapping resize without publishing or advancing resource retirement.
-            if (this.IsResizeInProgress || generation != Volatile.Read(ref this.resizeGeneration))
+            if (this.IsDeviceLost || this.IsResizeInProgress || generation != Volatile.Read(ref this.resizeGeneration))
                 return FrameTimingOutcome.Suspended;
 
             using (var copy = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.SnapshotCopy)))
@@ -569,9 +674,20 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             this.imguiRenderer.PollGpuTiming(this);
 
             // NvPresent may present a single game frame more than once, including on worker threads.
-            if (this.enableMultithreadProtection)
+            var captureCallbacks = this.enableMultithreadProtection;
+#if DEBUG
+            captureCallbacks |= this.forceGameThreadCallbackCapture;
+#endif
+            if (captureCallbacks)
             {
                 this.imguiRenderer.CaptureCallbacks(new ImDrawDataPtr(this.snapshot.Handle));
+                if (this.DetectDeviceLoss(step.Gpu, RendererDeviceCheck.CaptureComplete))
+                {
+                    // The previous snapshot is already revoked. Preserve post-copy cleanup
+                    // under writer exclusion without submitting more work to the lost device.
+                    this.RetireFrame(step);
+                    return FrameTimingOutcome.Suspended;
+                }
             }
             else if (FrameTimingDetail.Enabled(DetailGroup.Renderer))
             {
@@ -615,14 +731,14 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             }
 
             // Retire previous-frame resources after replay readers drain and live secondary drawing completes.
-            using (var retirement = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.Retirement)))
-            {
-                this.PostCopy?.Invoke();
-                retirement.End();
-            }
+            this.RetireFrame(step);
 
             // Publish only after main capture, secondary presentation, and retirement succeed.
+            if (this.DetectDeviceLoss(step.Gpu, RendererDeviceCheck.BeforePublication))
+                return FrameTimingOutcome.Suspended;
+
             this.snapshotTiming = step.CreateSnapshot(finalizedTick) with { HasCaptureControls = controlsWereVisible };
+            this.checkFirstReplay = step.Gpu is not null;
             this.hasSnapshot = true;
             step.RecordPublication(this.snapshotTiming);
             if (hiddenObservedTick != 0 && controlsAtBuild == controlsAtFinalize && this.snapshotTiming.Id > 0 &&
@@ -638,6 +754,13 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         }
     }
 
+    private void RetireFrame(FrameTimingProbe step)
+    {
+        using var retirement = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.Retirement));
+        this.PostCopy?.Invoke();
+        retirement.End();
+    }
+
     private FrameTimingOutcome MeasureRender(FrameTimingProbe render)
     {
         using var span = new FrameTimingSpanScope(render, FrameTimingTarget.Display);
@@ -649,7 +772,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         }
         catch (Exception e) when (Dx11Renderer.GpuQueries.IsDeviceLost(e.HResult))
         {
-            this.imguiRenderer?.NotifyDeviceLost();
+            this.CheckDeviceLoss();
             // Finish the overlay transaction so queued work and the game's own Present
             // still run. Keep the replay error separate from the native Present HRESULT.
             span.End(FrameTimingOutcome.Failed, e.HResult);
@@ -659,8 +782,8 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
     private FrameTimingOutcome RenderCore(FrameTimingProbe render)
     {
-        // Skip work while resize is announced, including the interval between resource callbacks.
-        if (this.IsResizeInProgress)
+        // Skip work on a lost device or while resize is announced.
+        if (this.IsDeviceLost || this.IsResizeInProgress)
             return FrameTimingOutcome.Suspended;
 
         const FrameTimingTarget target = FrameTimingTarget.Display;
@@ -670,7 +793,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         renderGuard.End();
 
         // Resize may have been announced while waiting for the graphics locks.
-        if (this.IsResizeInProgress)
+        if (this.IsDeviceLost || this.IsResizeInProgress)
             return FrameTimingOutcome.Suspended;
 
         // Hold the main snapshot stable for the complete render pass.
@@ -680,8 +803,17 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             reader.End();
 
             // Resize invalidates the captured presentation target; wait for a complete, fresh capture.
-            if (this.IsResizeInProgress)
+            if (this.IsDeviceLost || this.IsResizeInProgress)
                 return FrameTimingOutcome.Suspended;
+
+            // Replay readers are serialized by renderLock. Only the first reader of a
+            // published snapshot needs this check, before even the first query poll.
+            if (this.checkFirstReplay && this.hasSnapshot)
+            {
+                this.checkFirstReplay = false;
+                if (this.DetectDeviceLoss(render.Gpu, RendererDeviceCheck.FirstReplay))
+                    return FrameTimingOutcome.Suspended;
+            }
 
             this.imguiRenderer?.PollGpuTiming(this);
             if (!this.hasSnapshot)

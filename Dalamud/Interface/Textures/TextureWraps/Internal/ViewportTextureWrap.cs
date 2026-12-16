@@ -119,6 +119,12 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
             var textureChanged = false;
             if (!backend.TryReadViewportBackBuffer(this.args.ViewportId, handle => textureChanged = this.UpdateFromBackBuffer(handle, backend)))
             {
+                if (backend.IsDeviceLost)
+                {
+                    this.firstUpdateTaskCompletionSource.TrySetException(new InvalidOperationException("The viewport rendering device was lost."));
+                    return;
+                }
+
                 // Retry suspended captures even when automatic updates are disabled.
                 this.QueueUpdate();
                 return;

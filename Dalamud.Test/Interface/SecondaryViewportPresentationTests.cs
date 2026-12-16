@@ -796,26 +796,26 @@ public partial class SecondaryViewportPresentationTests
     {
         private readonly ReaderWriterLockSlim snapshotLock = new(LockRecursionPolicy.NoRecursion);
         private readonly DrawDataSnapshot snapshot = new();
-        private readonly nint window;
+        private readonly TestWindow? ownedWindow;
         private readonly nint device;
         private readonly nint context;
         private readonly nint swapChain;
         private readonly bool comInitialized;
 
-        public BackendFixture()
+        public BackendFixture(TestWindow? borrowedWindow = null)
         {
             stage = "loading native bindings";
             PrepareNativeLibraries();
             this.comInitialized = CoInitializeEx(0, 0) >= 0;
-            this.window = CreateWindowExW(0, "STATIC", "Dalamud presentation regression", 0, 0, 0, 160, 100, 0, 0, 0, 0);
-            Assert.NotEqual(nint.Zero, this.window);
+            this.ownedWindow = borrowedWindow is null ? new TestWindow() : null;
+            var window = (borrowedWindow ?? this.ownedWindow!).Handle;
             var desc = new DXGI_SWAP_CHAIN_DESC
             {
                 BufferDesc = { Width = 160, Height = 100, Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM },
                 SampleDesc = new(1, 0),
                 BufferUsage = 0x20,
                 BufferCount = 1,
-                OutputWindow = (HWND)this.window,
+                OutputWindow = (HWND)window,
                 Windowed = true,
             };
             Marshal.ThrowExceptionForHR(D3D11CreateDeviceAndSwapChain(0, 5, 0, 0, 0, 0, 7, ref desc, out this.swapChain, out this.device, out _, out this.context));
@@ -848,12 +848,12 @@ public partial class SecondaryViewportPresentationTests
             // Register platform callbacks without the input constructor's game-service dependencies.
             var input = (Win32InputHandler)RuntimeHelpers.GetUninitializedObject(typeof(Win32InputHandler));
             GC.SuppressFinalize(input);
-            SetField(input, "hWnd", (HWND)this.window);
+            SetField(input, "hWnd", (HWND)window);
             SetField(input, "cursors", new HCURSOR[9]);
             var platformName = Marshal.StringToHGlobalAnsi("presentation-regression");
             SetField(input, "platformNamePtr", platformName);
             Marshal.WriteIntPtr(NativeAddress(ImGui.GetIO()), (int)Marshal.OffsetOf<ImGuiIO>("BackendPlatformName"), platformName);
-            Marshal.WriteIntPtr(NativeAddress(ImGui.GetMainViewport()), (int)Marshal.OffsetOf<ImGuiViewport>("PlatformHandleRaw"), this.window);
+            Marshal.WriteIntPtr(NativeAddress(ImGui.GetMainViewport()), (int)Marshal.OffsetOf<ImGuiViewport>("PlatformHandleRaw"), window);
             var wndProc = typeof(Win32InputHandler).GetField("wndProcDelegate", PrivateInstance)!;
             wndProc.SetValue(input, typeof(Win32InputHandler).GetMethod("WndProcDetour", PrivateInstance)!.CreateDelegate(wndProc.FieldType, input));
             var handlerType = typeof(Win32InputHandler).GetNestedType("ViewportHandler", BindingFlags.NonPublic)!;
@@ -894,6 +894,8 @@ public partial class SecondaryViewportPresentationTests
         private delegate void HideWindowCallback(nint viewport);
 
         public Dx11Win32Backend Backend { get; }
+
+        public nint SwapChain => this.swapChain;
 
         private HideWindowCallback HideWindow { get; }
 
@@ -971,10 +973,23 @@ public partial class SecondaryViewportPresentationTests
             Marshal.Release(this.swapChain);
             Marshal.Release(this.context);
             Marshal.Release(this.device);
-            DestroyWindow(this.window);
+            this.ownedWindow?.Dispose();
             if (this.comInitialized)
                 CoUninitialize();
             GC.KeepAlive(this.HideWindow);
+        }
+
+        public sealed class TestWindow : IDisposable
+        {
+            public TestWindow()
+            {
+                this.Handle = CreateWindowExW(0, "STATIC", "Dalamud presentation regression", 0, 0, 0, 160, 100, 0, 0, 0, 0);
+                Assert.NotEqual(nint.Zero, this.Handle);
+            }
+
+            public nint Handle { get; }
+
+            public void Dispose() => DestroyWindow(this.Handle);
         }
 
         private static void PrepareNativeLibraries([CallerFilePath] string sourceFile = "")

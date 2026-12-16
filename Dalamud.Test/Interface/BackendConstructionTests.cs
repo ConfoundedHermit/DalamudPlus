@@ -232,6 +232,8 @@ public class BackendConstructionTests
         public ConstructionFixture(string failure, int failedDescCall = 2)
         {
             var descCalls = 0;
+            // Simulate a runtime that does not recognize D3D11_OPTIONS during renderer setup.
+            this.Device.SetCallback(33, new CheckFeatureSupportCallback((_, _, _, _) => unchecked((int)0x80070057)));
             this.Device.SetCallback(37, new GetFeatureLevelCallback(_ => (int)D3D_FEATURE_LEVEL.D3D_FEATURE_LEVEL_11_0));
             this.Device.SetCallback(40, new GetImmediateContextCallback((nint _, out nint context) => context = this.Context.Acquire()));
             this.SwapChain.SetCallback(7, new GetDeviceCallback((nint _, nint _, out nint device) =>
@@ -260,6 +262,9 @@ public class BackendConstructionTests
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void GetImmediateContextCallback(nint self, out nint context);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int CheckFeatureSupportCallback(nint self, D3D11_FEATURE feature, nint data, uint size);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int GetFeatureLevelCallback(nint self);

@@ -32,6 +32,9 @@ internal sealed record FrameTimingDetailProjection(
     private const int MaximumProgress = 256;
     private const int MaximumDistributions = 4096;
 
+    /// <summary>Gets the first callback with a healthy device at entry and a removal reason on return.</summary>
+    internal DetailRecord? CallbackDeviceLoss { get; private init; }
+
     /// <summary>Gets a value indicating whether the full measured window has contributor and attribution coverage.</summary>
     internal bool Complete => this.Dropped == 0 && this.Evicted == 0 && this.Pending == 0 && this.Unmapped == 0 &&
                               this.RetainedFromTick == this.StartTick && this.CutoffTick > this.StartTick && this.MissingLinks == 0;
@@ -56,6 +59,7 @@ internal sealed record FrameTimingDetailProjection(
         var missingLinks = 0;
         var needQueue = false;
         var needSecondary = false;
+        DetailRecord? callbackDeviceLoss = null;
         for (var i = 0; i < rows.Length; i++)
         {
             if ((i & 1023) == 0)
@@ -87,6 +91,11 @@ internal sealed record FrameTimingDetailProjection(
 
                 if (row.StartTick >= start && row.Phase != DetailPhase.Publication)
                     Add(DetailMeasurement.Elapsed, in row, row.EndTick - row.StartTick);
+
+                // The longest callback can be unrelated to the first device loss.
+                if (row is { Phase: DetailPhase.CustomCallback, Result: DetailResult.Completed, Value: < 0 } &&
+                    row.StartTick >= start && (callbackDeviceLoss is null || row.EndTick < callbackDeviceLoss.Value.EndTick))
+                    callbackDeviceLoss = row;
             }
 
             needQueue |= IsQueue(in row);
@@ -125,7 +134,10 @@ internal sealed record FrameTimingDetailProjection(
                            .ThenBy(static row => row.Id).ToImmutableArray();
         return new(details.Groups, rows.Length, details.Dropped, details.Evicted, details.Pending, details.Unmapped,
                    start, details.RetainedFromTick, summary.CutoffTick, summary.ClockFrequency, truncated, missingLinks,
-                   details.Owners, progress, SnapshotProgress(summary, cancellationToken), distributions.MoveToImmutable());
+                   details.Owners, progress, SnapshotProgress(summary, cancellationToken), distributions.MoveToImmutable())
+        {
+            CallbackDeviceLoss = callbackDeviceLoss,
+        };
 
         void Add(DetailMeasurement measurement, in DetailRecord row, long ticks)
         {

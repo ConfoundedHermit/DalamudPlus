@@ -618,6 +618,14 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         continuation.End();
     }
 
+    private static void ResetWindowFocus()
+    {
+        WindowSystem.HasAnyWindowSystemFocus = false;
+        WindowSystem.FocusedWindowSystemNamespace = string.Empty;
+        WindowSystem.ShouldInhibitAtkCloseEvents = false;
+        WindowSystem.ShouldInhibitAtkCollisions = false;
+    }
+
     private void OnLogin()
     {
         var player = Service<Game.Player.PlayerState>.GetNullable();
@@ -832,7 +840,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
             }
         }
 
-        if (!this.dalamudAtlas!.HasBuiltAtlas)
+        if (!activeBackend.IsDeviceLost && !this.dalamudAtlas!.HasBuiltAtlas)
         {
             if (this.dalamudAtlas.BuildTask.Exception != null)
             {
@@ -897,14 +905,17 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
                 before.End();
             }
 
-            // Secondary viewports require windowed mode and multiple monitors.
-            var viewportsDisabled = this.dalamudConfiguration.IsDisableViewport ||
-                                    activeBackend.IsMainViewportFullScreen() ||
-                                    ImGui.GetPlatformIO().Monitors.Size == 1;
-            if (viewportsDisabled)
-                ImGui.GetIO().ConfigFlags &= ~ImGuiConfigFlags.ViewportsEnable;
-            else
-                ImGui.GetIO().ConfigFlags |= ImGuiConfigFlags.ViewportsEnable;
+            if (!activeBackend.IsDeviceLost)
+            {
+                // Secondary viewports require windowed mode and multiple monitors.
+                var viewportsDisabled = this.dalamudConfiguration.IsDisableViewport ||
+                                        activeBackend.IsMainViewportFullScreen() ||
+                                        ImGui.GetPlatformIO().Monitors.Size == 1;
+                if (viewportsDisabled)
+                    ImGui.GetIO().ConfigFlags &= ~ImGuiConfigFlags.ViewportsEnable;
+                else
+                    ImGui.GetIO().ConfigFlags |= ImGuiConfigFlags.ViewportsEnable;
+            }
 
             var outcome = activeBackend.Render(timing);
 
@@ -1038,6 +1049,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         }
 
         newBackend.PostCopy += this.PostImGuiCopy;
+        newBackend.RendererDeviceLost += this.OnRendererDeviceLost;
         this.wndProcHookManager.PreWndProc += this.WndProcHookManagerOnPreWndProc;
 
         // Publish only after configuration and all frame/input callbacks have been installed.
@@ -1088,7 +1100,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
                 {
                     stepOutcome = FrameTimingOutcome.Shutdown;
                 }
-                else if (this.backend is { } activeBackend && this.dalamudAtlas!.HasBuiltAtlas)
+                else if (this.backend is { } activeBackend && (activeBackend.IsDeviceLost || this.dalamudAtlas!.HasBuiltAtlas))
                 {
                     admission.End();
                     admission = default;
@@ -1626,6 +1638,15 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         }
     }
 
+    private void OnRendererDeviceLost(int reason)
+    {
+        Log.Error("Suspending the Dalamud overlay for this session after D3D11 device loss (0x{Reason:X8}).", reason);
+        this.lastWantCapture = false;
+        ResetWindowFocus();
+        Service<GamepadState>.GetNullable()?.EnableGamepadNav = false;
+        this.DrawSuppressed?.Invoke();
+    }
+
     private void Display()
     {
         if (this.framework.IsFrameworkUnloading)
@@ -1642,10 +1663,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         this.LastImGuiIoPtr = ImGui.GetIO();
         this.lastWantCapture = this.LastImGuiIoPtr.WantCaptureMouse;
 
-        WindowSystem.HasAnyWindowSystemFocus = false;
-        WindowSystem.FocusedWindowSystemNamespace = string.Empty;
-        WindowSystem.ShouldInhibitAtkCloseEvents = false;
-        WindowSystem.ShouldInhibitAtkCollisions = false;
+        ResetWindowFocus();
 
         if (this.IsDispatchingEvents)
         {

@@ -28,6 +28,13 @@ internal sealed partial class FrameTimingMonitorWindow
                           (data.Complete ? "Complete contributor coverage" : "Incomplete contributor coverage"));
         ImGui.TextWrapped($"Dropped {data.Dropped:N0} · Evicted {data.Evicted:N0} · Pending {data.Pending:N0} · " +
                           $"Unmapped {data.Unmapped:N0} · Missing or out-of-range links {data.MissingLinks:N0}");
+        if (data.CallbackDeviceLoss is { } loss)
+        {
+            var seconds = (loss.EndTick - data.StartTick) / (double)data.Frequency;
+            ImGui.TextWrapped($"Renderer device reported S_OK before custom draw command {loss.Ordinal} ({loss.Pass}) " +
+                              $"and 0x{loss.Value:X8} on return at +{seconds:F6} s. Earlier GPU work may also cause device loss.");
+        }
+
         if (data.Truncated)
             ImGui.TextWrapped("This view reached its display limit. The file retains additional contributor records."u8);
         if (data.RecordCount == 0)
@@ -246,7 +253,7 @@ internal sealed partial class FrameTimingMonitorWindow
         }
 
         if (this.captureGpuTiming)
-            ImGui.TextWrapped("GPU timing adds sparse D3D11 queries and requires CPU probes for construction, rendering, readbacks and blur. Both can affect timing."u8);
+            ImGui.TextWrapped("GPU timing samples D3D11 commands and checks for device loss around custom callbacks. It requires CPU probes for construction, rendering, readbacks and blur. These checks can affect timing."u8);
 
         using var popup = ImRaii.Popup(popupId);
         if (!popup)

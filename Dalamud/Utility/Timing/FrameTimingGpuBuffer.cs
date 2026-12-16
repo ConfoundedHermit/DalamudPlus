@@ -3,7 +3,37 @@ using System.Collections.Immutable;
 using System.Runtime.CompilerServices;
 using System.Threading;
 
+using Serilog;
+
 namespace Dalamud.Utility.Timing;
+
+/// <summary>CPU observations of the renderer device, independent of sampled GPU query ranges.</summary>
+internal enum RendererDeviceCheck
+{
+    /// <summary>No successful query has been observed in this capture.</summary>
+    Unknown,
+
+    /// <summary>Before invoking a custom draw command.</summary>
+    CallbackEntry,
+
+    /// <summary>After a custom draw command returned.</summary>
+    CallbackReturn,
+
+    /// <summary>After restoring the graphics state used for callback capture.</summary>
+    CaptureComplete,
+
+    /// <summary>After secondary presentation and retirement, before publishing the snapshot.</summary>
+    BeforePublication,
+
+    /// <summary>After Step released its guards and before handing off to native Present.</summary>
+    KernelHandoff,
+
+    /// <summary>Before polling or issuing GPU queries for the first replay of the snapshot.</summary>
+    FirstReplay,
+
+    /// <summary>After a graphics operation or native Present reported failure.</summary>
+    FailureCheck,
+}
 
 /// <summary>A revocable device generation shared by all of its submissions, including a blocked issue or poll.</summary>
 internal sealed class FrameTimingGpuGeneration
@@ -30,6 +60,7 @@ internal sealed class FrameTimingGpuGeneration
 internal sealed class FrameTimingGpuBuffer(long sessionId, TimeProvider clock)
 {
     private static long nextSubmission;
+    private readonly long[] healthyTicks = new long[(int)RendererDeviceCheck.FailureCheck + 1];
     private Entry[]? entries = new Entry[FrameTimingGpu.Capacity];
     private long deadline = long.MaxValue;
     private int count;
@@ -37,6 +68,7 @@ internal sealed class FrameTimingGpuBuffer(long sessionId, TimeProvider clock)
     private int writers;
     private long publishedStep;
     private long publishedSnapshot;
+    private DeviceFailure? deviceFailure;
 
     /// <summary>Gets a value indicating whether this capture still accepts observations.</summary>
     internal bool IsOpen => Volatile.Read(ref this.writers) >= 0;
@@ -56,6 +88,26 @@ internal sealed class FrameTimingGpuBuffer(long sessionId, TimeProvider clock)
                 return long.MaxValue;
             }
         }
+    }
+
+    /// <summary>Records renderer observations without writing to a log sink under graphics locks.</summary>
+    /// <param name="check">The CPU boundary where the query returned.</param>
+    /// <param name="reason">The result of GetDeviceRemovedReason, separate from a Present or query HRESULT.</param>
+    internal void ObserveDevice(RendererDeviceCheck check, int reason)
+    {
+        if (!this.IsOpen || Volatile.Read(ref this.deviceFailure) is not null)
+            return;
+
+        var tick = this.Now;
+        if (tick <= 0 || tick >= Volatile.Read(ref this.deadline))
+            return;
+
+        // Game and presentation threads may overlap. Keep each boundary and its timestamp
+        // together without a lock or allocating a new record on every successful check.
+        if (reason == 0)
+            Volatile.Write(ref this.healthyTicks[(int)check], tick);
+        else if (reason < 0)
+            Interlocked.CompareExchange(ref this.deviceFailure, new(check, reason, tick), null);
     }
 
     /// <summary>Sets the exclusive clock boundary as soon as the capture is armed.</summary>
@@ -207,6 +259,9 @@ internal sealed class FrameTimingGpuBuffer(long sessionId, TimeProvider clock)
     internal FrameTimingGpu Freeze(long start, long cutoff)
     {
         var pending = Interlocked.Or(ref this.writers, int.MinValue) & int.MaxValue;
+        if (Volatile.Read(ref this.deviceFailure) is { } failure && failure.Tick < cutoff)
+            this.LogDeviceFailure(failure, start);
+
         var storage = Interlocked.Exchange(ref this.entries, null)!;
         var count = Math.Min(Volatile.Read(ref this.count), storage.Length);
         var records = ImmutableArray.CreateBuilder<FrameTimingGpuRecord>(count);
@@ -257,6 +312,34 @@ internal sealed class FrameTimingGpuBuffer(long sessionId, TimeProvider clock)
         return new(sessionId, start, cutoff, clock.TimestampFrequency, Volatile.Read(ref this.dropped) + pending, records.DrainToImmutable());
     }
 
+    private void LogDeviceFailure(DeviceFailure failure, long start)
+    {
+        var previous = RendererDeviceCheck.Unknown;
+        var last = 0L;
+        for (var i = 1; i < this.healthyTicks.Length; i++)
+        {
+            var observed = Volatile.Read(ref this.healthyTicks[i]);
+            if (observed > last && observed < failure.Tick)
+            {
+                previous = (RendererDeviceCheck)i;
+                last = observed;
+            }
+        }
+
+        try
+        {
+            var scale = 1000d / clock.TimestampFrequency;
+            Log.Error(
+                "GPU timing renderer device checks. Last S_OK at {Previous} ({LastMs:F6} ms), " +
+                "first failure 0x{Reason:X8} at {Check} ({FailureMs:F6} ms). Times relative to capture start.",
+                previous, last == 0 ? null : (last - start) * scale, failure.Reason, failure.Check, (failure.Tick - start) * scale);
+        }
+        catch (Exception)
+        {
+            // A diagnostic sink must not prevent export.
+        }
+    }
+
     private readonly record struct Result(long Tick, FrameTimingGpuStatus Status, ulong Start, ulong End, ulong Frequency);
 
     [InlineArray(FrameTimingGpu.MaxPolls)]
@@ -280,4 +363,6 @@ internal sealed class FrameTimingGpuBuffer(long sessionId, TimeProvider clock)
         internal Result Result;
         internal int Progress;
     }
+
+    private sealed record DeviceFailure(RendererDeviceCheck Check, int Reason, long Tick);
 }

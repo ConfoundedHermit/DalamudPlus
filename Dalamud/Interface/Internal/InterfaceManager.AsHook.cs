@@ -124,9 +124,14 @@ internal unsafe partial class InterfaceManager
             var status = original(swapChain, syncInterval, flags);
             // The native status belongs to the continuation. The callback outcome describes overlay work.
             continuation.End(status >= 0 ? FrameTimingOutcome.Completed : FrameTimingOutcome.Failed, status);
+
+            // Display admission excludes TEST. Require S_OK to exclude occlusion and other status codes.
             if (status < 0 && target == FrameTimingTarget.Display && Dx11Renderer.GpuQueries.IsDeviceLost(status) &&
                 this.backend is Dx11Win32Backend backend)
                 backend.NotifyPresentDeviceLost(swapChain, status);
+            else if (overlayOutcome == FrameTimingOutcome.Suspended && status == S.S_OK &&
+                     target == FrameTimingTarget.Display && this.backend is Dx11Win32Backend suspended)
+                suspended.NotifyPresentAfterDeviceLoss(swapChain);
 
             outcome = overlayOutcome;
             return status;

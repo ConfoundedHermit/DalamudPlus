@@ -52,6 +52,9 @@ internal readonly ref struct FrameTimingProbe
     /// <summary>Gets the ID of the staged or recording capture that can observe point events here.</summary>
     internal long CaptureObservationId => this.IsActive ? this.session.Capture?.ObservationId ?? 0 : 0;
 
+    /// <summary>Gets the optional GPU evidence for the capture that admitted this operation.</summary>
+    internal FrameTimingGpuBuffer? Gpu => this.detail.Cursor.Buffer?.Gpu;
+
     private bool IsActive => this.session is not null &&
                              this.admission.Session == this.session && this.admission.OperationId == this.operationId;
 

@@ -17,7 +17,7 @@ internal interface IImGuiBackend : IDisposable
     /// <summary>Invoked during <see cref="Step()"/> before input processing and UI construction.</summary>
     event ImGuiNewRenderFrameDelegate? NewRenderFrame;
 
-    /// <summary>Invoked after main capture and secondary presentation to retire previous-frame resources.</summary>
+    /// <summary>Retires previous-frame resources after presentation or during device-loss suspension.</summary>
     /// <remarks>Handlers hold the non-recursive snapshot write lock and must not re-enter capture, rendering, or resize.</remarks>
     event Action? PostCopy;
 
@@ -41,17 +41,20 @@ internal interface IImGuiBackend : IDisposable
     /// <remarks>This advisory flag does not establish lock ownership.</remarks>
     bool IsResizeInProgress { get; }
 
+    /// <summary>Gets a value indicating whether the backend confirmed permanent loss of its rendering device.</summary>
+    bool IsDeviceLost => false;
+
     /// <summary>Builds the ImGui frame, captures the main snapshot, and draws and presents secondary windows.</summary>
     /// <remarks>
     /// Call on the game thread before the native presentation handoff. A resize can skip the step.
     /// If resize overlaps UI construction, the step completes ImGui platform updates under write exclusion
-    /// and discards the capture.
+    /// and discards the capture. After confirmed device loss only cleanup continues.
     /// </remarks>
     void Step();
 
     /// <inheritdoc cref="Step()"/>
     /// <param name="probe">The kernel Present timing probe.</param>
-    /// <returns>Whether the step published a snapshot or was suspended by resize.</returns>
+    /// <returns>Whether the step published a snapshot or was suspended by resize or device loss.</returns>
     FrameTimingOutcome Step(FrameTimingProbe probe);
 
     /// <summary>Renders the latest main snapshot.</summary>
@@ -81,7 +84,7 @@ internal interface IImGuiBackend : IDisposable
     /// </remarks>
     /// <param name="viewportId">The live ImGui viewport ID.</param>
     /// <param name="reader">The callback that reads the borrowed texture pointer.</param>
-    /// <returns>False if resize has suspended capture; otherwise true after invoking the callback.</returns>
+    /// <returns>False during resize or after device loss, otherwise true after invoking the callback.</returns>
     bool TryReadViewportBackBuffer(uint viewportId, Action<nint> reader);
 
     /// <summary>Suspends rendering and snapshot capture for swap-chain reallocation, draining active readers.</summary>

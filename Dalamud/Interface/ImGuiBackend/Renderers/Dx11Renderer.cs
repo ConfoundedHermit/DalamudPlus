@@ -40,8 +40,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     private readonly D3D_FEATURE_LEVEL featureLevel;
     private readonly ViewportHandler viewportHandler;
     private readonly nint renderNamePtr;
-    private readonly DXGI_FORMAT rtvFormat;
     private readonly ViewportData mainViewport;
+    private DXGI_FORMAT rtvFormat;
 
     // The backend serializes graphics work. Only invalidation can race the owner.
     private volatile FrameTimingGpuPool? gpuTiming;
@@ -98,6 +98,20 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     /// <param name="device">A pointer to an instance of <see cref="ID3D11Device"/>.</param>
     /// <param name="context">A pointer to an instance of <see cref="ID3D11DeviceContext"/>.</param>
     public Dx11Renderer(IDXGISwapChain* swapChain, ID3D11Device* device, ID3D11DeviceContext* context)
+        : this(swapChain, device, context, null)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="Dx11Renderer"/> class.</summary>
+    /// <param name="swapChain">The main chain for display and secondary window queries.</param>
+    /// <param name="device">The target texture's device.</param>
+    /// <param name="context">The device's immediate context.</param>
+    /// <param name="gameTarget">The actual game texture description, absent for display replay.</param>
+    internal Dx11Renderer(
+        IDXGISwapChain* swapChain,
+        ID3D11Device* device,
+        ID3D11DeviceContext* context,
+        D3D11_TEXTURE2D_DESC? gameTarget)
     {
         try
         {
@@ -105,19 +119,22 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             if (io.Handle->BackendRendererName is not null)
                 throw new InvalidOperationException("ImGui backend renderer seems to be have been already attached.");
 
-            DXGI_SWAP_CHAIN_DESC desc;
-            swapChain->GetDesc(&desc).ThrowOnError();
-            this.rtvFormat = desc.BufferDesc.Format;
+            if (gameTarget.HasValue)
+            {
+                this.rtvFormat = gameTarget.Value.Format;
+            }
+            else
+            {
+                DXGI_SWAP_CHAIN_DESC desc;
+                swapChain->GetDesc(&desc).ThrowOnError();
+                this.rtvFormat = desc.BufferDesc.Format;
+            }
+
             this.device = new(device);
             this.context = new(context);
             this.featureLevel = device->GetFeatureLevel();
 
-            // Feature level alone doesn't tell us if the driver supports constant buffer ranges.
-            var options = default(D3D11_FEATURE_DATA_D3D11_OPTIONS);
-            var result = device->CheckFeatureSupport(
-                D3D11_FEATURE.D3D11_FEATURE_D3D11_OPTIONS, &options, (uint)sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS));
-            if (result.SUCCEEDED && options.ConstantBufferOffsetting)
-                _ = this.context.As(ref this.constantBufferContext);
+            this.constantBufferContext = D3D11GraphicsContext.GetRangeContext(device, context);
 
             io.BackendFlags |= ImGuiBackendFlags.RendererHasVtxOffset | ImGuiBackendFlags.RendererHasViewports;
 
@@ -140,7 +157,9 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                 this.viewportHandler = new(this);
             }
 
-            this.mainViewport = ViewportData.Create(this, swapChain, null, null);
+            this.mainViewport = gameTarget is { } target
+                                    ? new(this, swapChain, (int)target.Width, (int)target.Height, null, null, gameMain: true)
+                                    : ViewportData.Create(this, swapChain, null, null);
             var vp = ImGui.GetPlatformIO().Viewports[0];
             vp.RendererUserData = this.mainViewport.Handle;
         }
@@ -333,6 +352,16 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             pool.Invalidate();
     }
 
+    /// <summary>Updates the game viewport from an independently validated texture descriptor.</summary>
+    /// <param name="chain">The current game chain for window queries.</param>
+    /// <param name="desc">The actual game texture descriptor.</param>
+    internal void OnPostResize(IDXGISwapChain* chain, D3D11_TEXTURE2D_DESC desc)
+    {
+        this.mainViewport.ReplaceGameChain(chain);
+        this.rtvFormat = desc.Format;
+        this.OnPostResize((int)desc.Width, (int)desc.Height);
+    }
+
     /// <summary>Revokes pending associations before resize waits for graphics ownership.</summary>
     internal void InvalidateGpuTiming() => this.gpuTiming?.Invalidate();
 
@@ -350,13 +379,20 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     internal FrameTimingGpuScope BeginViewportCopy(ID3D11DeviceContext* context, in DetailScope copy) =>
         context == this.context.Get() ? this.BeginGpu(DetailPhase.ViewportCopy, DetailPass.Unknown, copy) : default;
 
+    /// <inheritdoc cref="RenderDrawData(ImDrawDataPtr,FrameTimingProbe,FrameTimingSnapshot,FrameTimingRecorder,ID3D11Texture2D*)"/>
+    internal void RenderDrawData(
+        ImDrawDataPtr drawData, FrameTimingProbe render, FrameTimingSnapshot snapshot, FrameTimingRecorder? captureRecorder) =>
+        this.RenderDrawData(drawData, render, snapshot, captureRecorder, null);
+
     /// <summary>Enters the renderer with the main snapshot under the backend's read lock.</summary>
     /// <param name="drawData">The stable main snapshot draw data.</param>
     /// <param name="render">The parent render probe, if one is active.</param>
     /// <param name="snapshot">The timing metadata for that snapshot.</param>
     /// <param name="captureRecorder">The recorder that can observe entry independently of the parent probe.</param>
+    /// <param name="gameTexture">The game texture retained for this draw only, or null for display replay.</param>
     internal void RenderDrawData(
-        ImDrawDataPtr drawData, FrameTimingProbe render, FrameTimingSnapshot snapshot, FrameTimingRecorder? captureRecorder)
+        ImDrawDataPtr drawData, FrameTimingProbe render, FrameTimingSnapshot snapshot, FrameTimingRecorder? captureRecorder,
+        ID3D11Texture2D* gameTexture)
     {
         // Record from inside the renderer. This point can fill the capture without implying that the
         // draw body completed, and it still records entry for an inactive or older parent probe.
@@ -382,7 +418,13 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             var pass = this.callbackLayerCount == 0 ? DetailPass.Direct :
                 this.wholeFrameLayer ? DetailPass.CompositeWhole : DetailPass.CompositeSegmented;
             using (this.BeginGpu(DetailPhase.MainReplay, pass, detail))
-                this.RenderDrawData(drawData);
+            {
+                if (gameTexture is not null)
+                    this.mainViewport.DrawGameTexture(gameTexture, drawData);
+                else
+                    this.RenderDrawData(drawData);
+            }
+
             outcome = FrameTimingOutcome.Completed;
         }
         finally

@@ -2,10 +2,9 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 using Dalamud.Utility;
-
-using Serilog;
 
 namespace Dalamud.Hooking.Internal;
 
@@ -22,6 +21,7 @@ internal unsafe class ObjectVTableHook : IDisposable
     /// with <see cref="Marshal.GetFunctionPointerForDelegate"/>.</summary>
     private readonly object?[] vtblOverridenTag;
 
+    private bool installed;
     private bool released;
 
     /// <summary>Initializes a new instance of the <see cref="ObjectVTableHook"/> class.</summary>
@@ -63,21 +63,20 @@ internal unsafe class ObjectVTableHook : IDisposable
     /// <summary>Gets the address of the overriden vtable.</summary>
     public nint OverridenVTableAddress => (nint)Unsafe.AsPointer(ref this.vtblOverriden[0]);
 
+    /// <summary>Gets a value indicating whether another owner may retain this table or copies of its detours.</summary>
+    internal bool WasDisplaced { get; private set; }
+
     /// <summary>Disables the hook.</summary>
     public void Disable()
     {
-        // already disabled
-        if (*this.ppVtbl == this.pVtblOriginal)
+        if (!this.installed)
             return;
 
-        if (*this.ppVtbl != Unsafe.AsPointer(ref this.vtblOverriden[0]))
-        {
-            Log.Warning(
-                "[{who}]: the object was hooked by something else; disabling may result in a crash.",
-                this.GetType().Name);
-        }
-
-        *this.ppVtbl = this.pVtblOriginal;
+        // A later hook may retain this table for restoration or copy its detours.
+        var previous = Interlocked.CompareExchange(ref *(nint*)this.ppVtbl, this.OriginalVTableAddress, this.OverridenVTableAddress);
+        this.installed = false;
+        if (previous != this.OverridenVTableAddress && previous != this.OriginalVTableAddress)
+            this.WasDisplaced = true;
     }
 
     /// <inheritdoc />
@@ -90,18 +89,11 @@ internal unsafe class ObjectVTableHook : IDisposable
     /// <summary>Enables the hook.</summary>
     public void Enable()
     {
-        // already enabled
-        if (*this.ppVtbl == Unsafe.AsPointer(ref this.vtblOverriden[0]))
-            return;
+        var previous = Interlocked.CompareExchange(ref *(nint*)this.ppVtbl, this.OverridenVTableAddress, this.OriginalVTableAddress);
+        if (previous != this.OriginalVTableAddress && previous != this.OverridenVTableAddress)
+            throw new InvalidOperationException("The target object's vtable changed during hook setup.");
 
-        if (*this.ppVtbl != this.pVtblOriginal)
-        {
-            Log.Warning(
-                "[{who}]: the object was hooked by something else; enabling may result in a crash.",
-                this.GetType().Name);
-        }
-
-        *this.ppVtbl = (nint*)Unsafe.AsPointer(ref this.vtblOverriden[0]);
+        this.installed = true;
     }
 
     /// <summary>Gets the original method address of the given method index.</summary>

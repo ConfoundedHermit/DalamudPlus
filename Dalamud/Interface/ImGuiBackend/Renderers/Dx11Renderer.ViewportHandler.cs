@@ -115,6 +115,7 @@ internal unsafe partial class Dx11Renderer
     private sealed class ViewportData : IDisposable
     {
         private readonly Dx11Renderer parent;
+        private readonly bool gameMain;
 
         private GCHandle selfGcHandle;
         private ComPtr<IDXGISwapChain> swapChain;
@@ -132,9 +133,11 @@ internal unsafe partial class Dx11Renderer
             int width,
             int height,
             IDCompositionVisual* dcompVisual,
-            IDCompositionTarget* dcompTarget)
+            IDCompositionTarget* dcompTarget,
+            bool gameMain = false)
         {
             this.parent = parent;
+            this.gameMain = gameMain;
             this.swapChain = new(swapChain);
             this.width = width;
             this.height = height;
@@ -324,6 +327,28 @@ internal unsafe partial class Dx11Renderer
                 secondary: !ReferenceEquals(this, this.parent.mainViewport));
         }
 
+        public void ReplaceGameChain(IDXGISwapChain* chain)
+        {
+            if (this.SwapChain == chain)
+                return;
+
+            this.swapChain.Reset();
+            this.swapChain = new(chain);
+        }
+
+        public void DrawGameTexture(ID3D11Texture2D* texture, ImDrawDataPtr drawData)
+        {
+            // The main game pass never clears. A callback-only list still needs to run.
+            if (drawData.IsNull || !drawData.Valid || drawData.CmdListsCount == 0)
+                return;
+
+            // The game releases its buffer before calling its resize routine. Neither
+            // this view nor its backing texture may survive the guarded render pass.
+            using var view = default(ComPtr<ID3D11RenderTargetView>);
+            this.parent.device.Get()->CreateRenderTargetView((ID3D11Resource*)texture, null, view.GetAddressOf()).ThrowOnError();
+            this.parent.RenderDrawDataInternal(texture, view, drawData, false, CallbackPass.Direct);
+        }
+
         public void PresentIfSwapChainAvailable(FrameTimingProbe probe = default)
         {
             if (this.width < 1 || this.height < 1)
@@ -368,6 +393,9 @@ internal unsafe partial class Dx11Renderer
 
         private void EnsureRenderTarget()
         {
+            if (this.gameMain)
+                throw new InvalidOperationException("The main game texture must be supplied for each operation.");
+
             if (!this.renderTarget.IsEmpty() && !this.renderTargetView.IsEmpty())
                 return;
 

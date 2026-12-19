@@ -395,14 +395,28 @@ internal sealed partial class TextureManager
 
     private void ReleaseUnmanagedResources() => this.device.Reset();
 
+    private void CheckRenderDevice()
+    {
+        var backend = this.interfaceManager.Backend;
+        if (backend is { IsDeviceLost: true })
+            throw new InvalidOperationException("The texture rendering device was lost.");
+        if (backend is { IsTargetIncompatible: true })
+            throw new InvalidOperationException("The current target is incompatible with the texture rendering device.");
+    }
+
     /// <summary>Runs the action inline for the presentation owner, otherwise queues it before rendering.</summary>
     /// <param name="action">The action to run.</param>
     private async Task RunDuringPresent(Action action)
     {
+        this.CheckRenderDevice();
         if (this.interfaceManager.IsCurrentThreadInPresent)
             action();
         else
-            await this.interfaceManager.RunBeforeImGuiRender(action);
+            await this.interfaceManager.RunBeforeImGuiRender(() =>
+            {
+                this.CheckRenderDevice();
+                action();
+            });
     }
 
     /// <summary>Runs the function inline for the presentation owner, otherwise queues it before rendering.</summary>
@@ -411,8 +425,13 @@ internal sealed partial class TextureManager
     /// <returns>The return value from the function.</returns>
     private async Task<T> RunDuringPresent<T>(Func<T> func)
     {
+        this.CheckRenderDevice();
         if (this.interfaceManager.IsCurrentThreadInPresent)
             return func();
-        return await this.interfaceManager.RunBeforeImGuiRender(func);
+        return await this.interfaceManager.RunBeforeImGuiRender(() =>
+        {
+            this.CheckRenderDevice();
+            return func();
+        });
     }
 }

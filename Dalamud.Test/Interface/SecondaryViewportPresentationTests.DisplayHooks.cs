@@ -1,0 +1,488 @@
+using System;
+using System.Linq;
+using System.Numerics;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+using Dalamud.Bindings.ImGui;
+using Dalamud.Hooking.Internal;
+using Dalamud.Interface.Internal;
+using Dalamud.Interface.Internal.Unwrapper;
+
+using TerraFX.Interop.DirectX;
+
+using Xunit;
+
+using DisplayHooks = Dalamud.Interface.Internal.InterfaceManager.DisplayHooks;
+
+namespace Dalamud.Test.Interface;
+
+public partial class SecondaryViewportPresentationTests
+{
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void DisplayInstallationIsForwardOnlyUntilActivatedAndDrainsIndependently(bool useVTable, bool replaceDuringSetup)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture(createBackend: false);
+            using var fixture = new InterfaceShutdownTests.ShutdownFixture();
+            using var methods = new NativeModuleFixture(["Present", "ResizeBuffers"], null, returnValue: DXGI.DXGI_ERROR_INVALID_CALL);
+            using var proxy = new SwapChainProxyFixture(target.SwapChain);
+            var present = NativeLibrary.GetExport(methods.Handle, "Present");
+            var resize = NativeLibrary.GetExport(methods.Handle, "ResizeBuffers");
+            proxy.SetSlot(8, present);
+            proxy.SetSlot(13, resize);
+            var originalTable = Marshal.ReadIntPtr(proxy.Address);
+            var mode = useVTable ? SwapChainHelper.HookMode.VTable : SwapChainHelper.HookMode.ByteCode;
+            var notifications = 0;
+            var reads = 0;
+            var resizeResult = 0;
+            var resizeEnabled = false;
+            var presentEnabled = false;
+            Delegate? lateResize = null;
+            target.ActiveChain = proxy.Address;
+            fixture.Manager.ResizeBuffers += () => notifications++;
+            fixture.SetField("getGameTarget", (Func<(nint, nint, nint)>)(() =>
+            {
+                // Simulate a chain replacement between enabling the two hooks. Exercise the
+                // installed inline resize entry and keep a caller that already read the detour.
+                if (++reads == 2 && replaceDuringSetup)
+                {
+                    if (!useVTable)
+                    {
+                        var resizeHook = HookManager.TrackedHooks.Values.Single(info => info.Address == resize);
+                        resizeEnabled = resizeHook.Hook.IsEnabled;
+                        presentEnabled = HookManager.TrackedHooks.Values.Single(info => info.Address == present).Hook.IsEnabled;
+                        lateResize = resizeHook.Delegate;
+                        resizeResult = ComMethod<ResizeChain>(proxy.Address, 13)(proxy.Address, 0, 0, 0, DXGI_FORMAT.DXGI_FORMAT_UNKNOWN, 0);
+                    }
+
+                    target.ActiveChain = target.SwapChain;
+                }
+
+                return target.GetGameTarget();
+            }));
+
+            using var inspection = proxy.Inspect();
+            Assert.Equal(SwapChainOrder.ReShadeAboveSystem, inspection.Order);
+            var previousReferences = proxy.ReferenceCount;
+            var installed = DisplayHooks.TryInstall(fixture.Manager, inspection, mode, false, 0, out var hooks, out var rollback);
+            try
+            {
+                Assert.Equal(2, reads);
+                Assert.Equal(!replaceDuringSetup, installed);
+                if (replaceDuringSetup)
+                {
+                    Assert.Null(hooks);
+                }
+                else
+                {
+                    Assert.NotNull(hooks);
+                    Assert.False(hooks.IsReady);
+                    Assert.Equal(proxy.Address, hooks.DisplayChain);
+                    Assert.Equal(proxy.Address, hooks.GameChain);
+                    Assert.Equal(useVTable, Marshal.ReadIntPtr(proxy.Address) != originalTable);
+                    Assert.Equal(!useVTable, IsTracked(present));
+                    Assert.Equal(!useVTable, IsTracked(resize));
+                    if (!useVTable)
+                    {
+                        Assert.Throws<InvalidOperationException>(() => HookManager.FollowJmp(present));
+                        Assert.Throws<InvalidOperationException>(() => HookManager.FollowJmp(resize));
+                    }
+
+                    var callPresent = BindDisplayMethod<PresentChain>(proxy.GetSlot(8));
+                    var callResize = BindDisplayMethod<ResizeChain>(proxy.GetSlot(13));
+                    CheckForwarding(proxy.Address);
+                    Assert.Equal(2, reads);
+                    hooks.Activate();
+                    Assert.True(hooks.IsReady);
+                    var afterActivation = reads;
+                    CheckForwarding(0);
+                    CheckForwarding(target.SwapChain);
+                    Assert.Equal(afterActivation, reads);
+
+                    void CheckForwarding(nint chain)
+                    {
+                        Assert.Equal(DXGI.DXGI_ERROR_INVALID_CALL, callPresent(chain, 1, 0));
+                        Assert.Equal(DXGI.DXGI_ERROR_INVALID_CALL, callResize(chain, 0, 0, 0, DXGI_FORMAT.DXGI_FORMAT_UNKNOWN, 0));
+                        Assert.Equal(0, notifications);
+                    }
+                }
+            }
+            finally
+            {
+                rollback.WaitAsync(Limit).GetAwaiter().GetResult();
+                if (hooks != null)
+                {
+                    var stop = hooks.Stop();
+                    Assert.Same(stop, hooks.Stop());
+                    stop.WaitAsync(Limit).GetAwaiter().GetResult();
+                    Assert.False(hooks.IsReady);
+                    Assert.Throws<InvalidOperationException>(hooks.Activate);
+                }
+            }
+
+            Assert.Equal(previousReferences, proxy.ReferenceCount);
+            Assert.Equal(originalTable, Marshal.ReadIntPtr(proxy.Address));
+            Assert.True(inspection.GameMethods.Verified);
+            Assert.False(IsTracked(present));
+            Assert.False(IsTracked(resize));
+            Assert.Equal(present, HookManager.FollowJmp(present));
+            Assert.Equal(resize, HookManager.FollowJmp(resize));
+            if (replaceDuringSetup && !useVTable)
+            {
+                Assert.True(resizeEnabled);
+                Assert.False(presentEnabled);
+                Assert.Equal(DXGI.DXGI_ERROR_INVALID_CALL, resizeResult);
+                Assert.NotNull(lateResize);
+                var callLate = BindDisplayMethod<ResizeChain>(Marshal.GetFunctionPointerForDelegate(lateResize));
+                Assert.Equal(DXGI.DXGI_ERROR_INVALID_CALL, callLate(proxy.Address, 0, 0, 0, DXGI_FORMAT.DXGI_FORMAT_UNKNOWN, 0));
+                Assert.Equal(0, notifications);
+                GC.KeepAlive(lateResize);
+            }
+
+            Assert.Equal(DXGI.DXGI_ERROR_INVALID_CALL, ComMethod<PresentChain>(proxy.Address, 8)(proxy.Address, 0, 0));
+            Assert.Equal(DXGI.DXGI_ERROR_INVALID_CALL, ComMethod<ResizeChain>(proxy.Address, 13)(proxy.Address, 0, 0, 0, DXGI_FORMAT.DXGI_FORMAT_UNKNOWN, 0));
+            using var independent = ((InterfaceCallbackLifetime)fixture.GetField("callbackLifetime")!).Enter();
+            Assert.True(independent.CanUseBackend);
+        });
+
+        static bool IsTracked(nint method) =>
+            HookManager.Unhookers.ContainsKey(method) || HookManager.TrackedHooks.Values.Any(info => info.Address == method);
+    }
+
+    [Fact]
+    public void LegacyByteCodeRequiresVerifiedOwnerAndLeavesDxgiPresentUntouched()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture(createBackend: false);
+            using var fixture = new InterfaceShutdownTests.ShutdownFixture();
+            using var methods = new NativeModuleFixture(["Present", "ResizeBuffers", "OnPresent"], null, returnValue: 17);
+            using var proxy = new SwapChainProxyFixture(target.SwapChain);
+            var present = NativeLibrary.GetExport(methods.Handle, "Present");
+            var resize = NativeLibrary.GetExport(methods.Handle, "ResizeBuffers");
+            var legacy = NativeLibrary.GetExport(methods.Handle, "OnPresent");
+            proxy.SetSlot(8, present);
+            proxy.SetSlot(13, resize);
+            target.ActiveChain = proxy.Address;
+            fixture.SetField("getGameTarget", (Func<(nint, nint, nint)>)target.GetGameTarget);
+            using var unowned = proxy.Inspect();
+            using var owned = SwapChainInspection.Inspect(
+                proxy.Address, SwapChainProxyFixture.Module,
+                (chain, address) => address == legacy ? proxy.Resolve(chain, present) : proxy.Resolve(chain, address));
+            Assert.True(owned.DisplayMethodsVerified, owned.Reason);
+            Assert.False(unowned.IsDirectReShadeMethod(legacy));
+            Assert.True(owned.IsDirectReShadeMethod(legacy));
+            var references = proxy.ReferenceCount;
+            CheckRefused(unowned, SwapChainHelper.HookMode.ByteCode, legacy);
+            CheckRefused(owned, SwapChainHelper.HookMode.VTable, legacy);
+            CheckRefused(owned, SwapChainHelper.HookMode.ByteCode, present);
+
+            var installed = DisplayHooks.TryInstall(fixture.Manager, owned, SwapChainHelper.HookMode.ByteCode, false, legacy, out var hooks, out var cleanup);
+            cleanup.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.True(installed);
+            Assert.NotNull(hooks);
+            try
+            {
+                Assert.Contains(HookManager.TrackedHooks.Values, info => info.Address == legacy && info.Hook.IsEnabled);
+                Assert.Contains(HookManager.TrackedHooks.Values, info => info.Address == resize && info.Hook.IsEnabled);
+                Assert.DoesNotContain(HookManager.TrackedHooks.Values, info => info.Address == present);
+                Assert.Equal(17, ComMethod<PresentChain>(proxy.Address, 8)(proxy.Address, 0, 0));
+                var onPresent = Marshal.GetDelegateForFunctionPointer<LegacyHandler>(legacy);
+                onPresent(proxy.Address, 0, 0);
+                hooks.Activate();
+                onPresent(target.SwapChain, 0, 0);
+            }
+            finally
+            {
+                hooks.Stop().WaitAsync(Limit).GetAwaiter().GetResult();
+            }
+
+            Assert.Equal(references, proxy.ReferenceCount);
+            Assert.DoesNotContain(HookManager.TrackedHooks.Values, info => info.Address == legacy || info.Address == resize);
+
+            void CheckRefused(SwapChainInspection inspection, SwapChainHelper.HookMode mode, nint address)
+            {
+                var success = DisplayHooks.TryInstall(fixture.Manager, inspection, mode, false, address, out var rejected, out var rollback);
+                (rejected?.Stop() ?? rollback).WaitAsync(Limit).GetAwaiter().GetResult();
+                Assert.False(success);
+                Assert.Equal(references, proxy.ReferenceCount);
+            }
+        });
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
+    private delegate void LegacyHandler(nint chain, uint flags, nint parameters);
+
+    [Fact]
+    public void UnwrappedDisplayRouteHooksOnlyTheSystemChainAndRejectsChangedGameIdentity()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture(createBackend: false);
+            using var fixture = new InterfaceShutdownTests.ShutdownFixture();
+            using var proxy = new SwapChainProxyFixture(target.SwapChain);
+            using var inspection = proxy.Inspect();
+            Assert.True(inspection.DisplayMethodsVerified, inspection.Reason);
+            var gameTable = Marshal.ReadIntPtr(proxy.Address);
+            var systemTable = Marshal.ReadIntPtr(target.SwapChain);
+            target.ActiveChain = proxy.Address;
+            fixture.SetField("getGameTarget", (Func<(nint, nint, nint)>)target.GetGameTarget);
+            Assert.True(DisplayHooks.TryInstall(fixture.Manager, inspection, SwapChainHelper.HookMode.VTable, true, 0, out var hooks, out var rollback));
+            try
+            {
+                Assert.True(rollback.IsCompletedSuccessfully);
+                Assert.Equal(proxy.Address, hooks.GameChain);
+                Assert.Equal(target.SwapChain, hooks.DisplayChain);
+                Assert.Equal(gameTable, Marshal.ReadIntPtr(proxy.Address));
+                Assert.NotEqual(systemTable, Marshal.ReadIntPtr(target.SwapChain));
+                target.ActiveChain = target.SwapChain;
+                Assert.Throws<InvalidOperationException>(hooks.Activate);
+                Assert.False(hooks.IsReady);
+            }
+            finally
+            {
+                hooks.Stop().WaitAsync(Limit).GetAwaiter().GetResult();
+            }
+
+            Assert.Equal(systemTable, Marshal.ReadIntPtr(target.SwapChain));
+        });
+    }
+
+    [Fact]
+    public void UnwrappedSystemPresentDrawsOneGamePublicationAndSharesKernelResize()
+    {
+        RunOnOwner(() =>
+        {
+            // The backend keeps the outer proxy for window queries and draws to the game's WARP texture.
+            using var proxy = new SwapChainProxyFixture(0);
+            using var target = new GameTargetFixture(createBackend: false);
+            proxy.Inner = target.SwapChain;
+            var describe = ComMethod<ReadChainDescription>(target.SwapChain, 12);
+            proxy.SetCallback(12, new ReadChainDescription((nint _, out DXGI_SWAP_CHAIN_DESC result) =>
+                describe(target.SwapChain, out result)));
+            proxy.SetCallback(11, new GameFullscreen((nint _, out int fullscreen, nint _) =>
+            {
+                fullscreen = 0;
+                return 0;
+            }));
+            target.ActiveChain = proxy.Address;
+            target.CreateBackend(false);
+            using var inspection = proxy.Inspect();
+            using var route = new GameRouteFixture(target);
+            var installed = DisplayHooks.TryInstall(route.Manager, inspection, SwapChainHelper.HookMode.VTable, true, 0, out var hooks, out var rollback);
+            rollback.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.True(installed, inspection.Reason);
+            Assert.NotNull(hooks);
+            SetField(route.Manager, "routeChain", proxy.Address);
+            SetField(route.Manager, "displayHooks", hooks);
+            hooks.Activate();
+            var table = Marshal.ReadIntPtr(target.SwapChain);
+            var present = BindDisplayMethod<PresentChain>(Marshal.ReadIntPtr(table, 8 * nint.Size));
+            var resize = BindDisplayMethod<ResizeChain>(Marshal.ReadIntPtr(table, 13 * nint.Size));
+            var notifications = 0;
+            var builds = 0;
+            var draws = 0;
+            var skip = false;
+            var initial = route.Manager.RunBeforeImGuiRender(() => draws);
+            Assert.False(initial.IsCompleted);
+            Assert.True(present(target.SwapChain, 0, 0) >= 0);
+            Assert.True(initial.IsCompletedSuccessfully);
+            Assert.Equal(0, initial.GetAwaiter().GetResult());
+            Assert.False(target.Backend.HasGameSnapshot);
+            DrawCallback draw = (_, _) => draws++;
+            var callback = Marshal.GetFunctionPointerForDelegate(draw);
+            target.Backend.BuildUi += () =>
+            {
+                builds++;
+                AddCallback(NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport())), callback, builds);
+            };
+            route.Manager.ResizeBuffers += () => notifications++;
+            route.BeforeNative += () =>
+            {
+                if (skip)
+                    return;
+
+                Assert.True(target.Backend.HasGameSnapshot);
+                Assert.Equal(builds - 1, draws);
+                Assert.True(present(target.SwapChain, 0, DXGI.DXGI_PRESENT_TEST) >= 0);
+                Assert.Equal(builds - 1, draws);
+                Assert.True(present(target.SwapChain, 0, 0) >= 0);
+                Assert.Equal(builds, draws);
+                Assert.False(target.Backend.HasGameSnapshot);
+                Assert.True(present(target.SwapChain, 0, 0) >= 0);
+                Assert.Equal(builds, draws);
+            };
+            route.NativeResize += () =>
+            {
+                Assert.True(target.Backend.IsResizeInProgress);
+                Assert.Equal(2, notifications);
+                Assert.Equal(0, resize(target.SwapChain, 0, 230, 110, DXGI_FORMAT.DXGI_FORMAT_UNKNOWN, 0));
+                target.AcquireTexture();
+            };
+
+            var before = route.Manager.RunBeforeImGuiRender(() => draws);
+            var after = route.Manager.RunAfterImGuiRender(() => draws);
+            route.Present();
+            Assert.True(before.IsCompletedSuccessfully && after.IsCompletedSuccessfully);
+            Assert.Equal(0, before.GetAwaiter().GetResult());
+            Assert.Equal(1, after.GetAwaiter().GetResult());
+
+            // A second display Present outside the kernel call must not consume the next frame's copies.
+            var nextBefore = route.Manager.RunBeforeImGuiRender(() => draws);
+            var nextAfter = route.Manager.RunAfterImGuiRender(() => draws);
+            Assert.True(present(target.SwapChain, 0, 0) >= 0);
+            Assert.False(nextBefore.IsCompleted);
+            Assert.False(nextAfter.IsCompleted);
+
+            // A standalone resize with the game's live reference fails. Reacquire the surviving target.
+            Assert.Equal(DXGI.DXGI_ERROR_INVALID_CALL, resize(target.SwapChain, 0, 210, 115, DXGI_FORMAT.DXGI_FORMAT_UNKNOWN, 0));
+            Assert.Equal(1, notifications);
+            route.Present();
+            Assert.True(nextBefore.IsCompletedSuccessfully && nextAfter.IsCompletedSuccessfully);
+            Assert.Equal(1, nextBefore.GetAwaiter().GetResult());
+            Assert.Equal(2, nextAfter.GetAwaiter().GetResult());
+            Assert.Equal(new Vector2(160, 100), ImGui.GetIO().DisplaySize);
+
+            target.ReleaseTexture();
+            Assert.Equal(1, route.Resize());
+            Assert.Equal(2, notifications);
+            route.Present();
+            Assert.Equal(new Vector2(230, 110), ImGui.GetIO().DisplaySize);
+            Assert.Equal(3, builds);
+            Assert.Equal(3, draws);
+            Assert.Equal(3, route.NativeCalls);
+            Assert.False(target.Backend.ObserveGameTextureReplacement());
+
+            // Successful standalone replacement, with a stale kernel texture token. Do not
+            // even AddRef that token. Resume only after the game publishes the real buffer.
+            target.ReleaseTexture();
+            Assert.Equal(0, resize(target.SwapChain, 0, 230, 110, DXGI_FORMAT.DXGI_FORMAT_UNKNOWN, 0));
+            Assert.Equal(3, notifications);
+            target.ActiveTexture = 1;
+            skip = true;
+            route.Present();
+            Assert.Equal(3, builds);
+            target.AcquireTexture();
+            skip = false;
+            route.Present();
+            Assert.Equal(4, draws);
+            Assert.True(target.Backend.ObserveGameTextureReplacement());
+            Assert.False(target.Backend.ObserveGameTextureReplacement());
+
+            // Losing a previously verified display callback must not keep starving the UI.
+            skip = true;
+            route.Present();
+            Assert.Equal(4, draws);
+            route.Present();
+            Assert.Equal(5, draws);
+            Assert.Equal(6, builds);
+            GC.KeepAlive(draw);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyDisplacedVTablesAndTheirCopiedDetoursSurviveOwnerCleanup(bool displaced)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture(createBackend: false);
+            using var fixture = new InterfaceShutdownTests.ShutdownFixture();
+            using var proxy = new SwapChainProxyFixture(target.SwapChain);
+            using var inspection = proxy.Inspect();
+            target.ActiveChain = proxy.Address;
+            fixture.SetField("getGameTarget", (Func<(nint, nint, nint)>)target.GetGameTarget);
+            var original = Marshal.ReadIntPtr(target.SwapChain);
+            using var replacement = new BackendConstructionTests.NativeComObject(41);
+            var newer = Marshal.ReadIntPtr(replacement.Address);
+            try
+            {
+                var table = Install(fixture.Manager, inspection, target.SwapChain, displaced ? newer : 0);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                Assert.Equal(displaced ? newer : original, Marshal.ReadIntPtr(target.SwapChain));
+                Assert.Equal(displaced, table.IsAlive);
+                if (displaced)
+                {
+                    // The second owner can call its copied detour even after the first owner has drained.
+                    Marshal.WriteIntPtr(target.SwapChain, original);
+                    var present = BindDisplayMethod<PresentChain>(Marshal.ReadIntPtr(newer, 8 * nint.Size));
+                    Assert.True(present(target.SwapChain, 0, DXGI.DXGI_PRESENT_TEST) >= 0);
+                }
+            }
+            finally
+            {
+                Marshal.WriteIntPtr(target.SwapChain, original);
+            }
+        });
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference Install(InterfaceManager manager, SwapChainInspection inspection, nint chain, nint newer)
+        {
+            Assert.True(DisplayHooks.TryInstall(manager, inspection, SwapChainHelper.HookMode.VTable, true, 0, out var hooks, out _));
+            try
+            {
+                hooks.Activate();
+                var table = typeof(DisplayHooks).GetField("dxgiSwapChainHook", PrivateInstance)!.GetValue(hooks);
+                if (newer != 0)
+                {
+                    // The original IUnknown slots still own the chain references released by Stop.
+                    var installed = Marshal.ReadIntPtr(chain);
+                    for (var i = 0; i < 41; i++)
+                        Marshal.WriteIntPtr(newer, i * nint.Size, Marshal.ReadIntPtr(installed, i * nint.Size));
+                    Marshal.WriteIntPtr(chain, newer);
+                }
+
+                return new WeakReference(table);
+            }
+            finally
+            {
+                hooks.Stop().WaitAsync(Limit).GetAwaiter().GetResult();
+            }
+        }
+    }
+
+    [Fact]
+    public void VTableRollbackLeavesNewerOwnersAlone()
+    {
+        using var target = new BackendConstructionTests.NativeComObject(18);
+        using var replacement = new BackendConstructionTests.NativeComObject(18);
+        var original = Marshal.ReadIntPtr(target.Address);
+        var newer = Marshal.ReadIntPtr(replacement.Address);
+        using var table = new ObjectVTableHook(target.Address, 18);
+        table.Enable();
+        Assert.Equal(table.OverridenVTableAddress, Marshal.ReadIntPtr(target.Address));
+        Marshal.WriteIntPtr(target.Address, newer);
+        table.Disable();
+        Assert.Equal(newer, Marshal.ReadIntPtr(target.Address));
+        Assert.Throws<InvalidOperationException>(table.Enable);
+        table.Dispose();
+        Assert.Equal(newer, Marshal.ReadIntPtr(target.Address));
+        Marshal.WriteIntPtr(target.Address, original);
+    }
+
+    // Enter through the native slot, even when it contains a reverse-P/Invoke stub for a private delegate.
+    private static T BindDisplayMethod<T>(nint address)
+        where T : Delegate
+    {
+        var parameters = typeof(T).GetMethod("Invoke")!.GetParameters().Select(p => p.ParameterType).ToArray();
+        var method = new DynamicMethod("InvokeDisplaySlot", typeof(int), parameters);
+        var il = method.GetILGenerator();
+        for (short index = 0; index < parameters.Length; index++)
+            il.Emit(OpCodes.Ldarg, index);
+        il.Emit(OpCodes.Ldc_I8, address.ToInt64());
+        il.Emit(OpCodes.Conv_I);
+        il.EmitCalli(OpCodes.Calli, CallingConvention.StdCall, typeof(int), parameters);
+        il.Emit(OpCodes.Ret);
+        return method.CreateDelegate<T>();
+    }
+}

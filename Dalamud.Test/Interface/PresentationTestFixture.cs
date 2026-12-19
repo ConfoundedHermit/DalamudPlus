@@ -70,7 +70,7 @@ internal sealed class PresentationTestFixture : IDisposable
             this.SetField("backend", backend);
         }
 
-        // Both chains share a minimal COM vtable; their window handles distinguish eligible targets.
+        // An unrelated swap chain can use the same vtable and output window as the main chain.
         this.vtable = Marshal.AllocHGlobal(18 * nint.Size);
         for (var i = 0; i < 18; i++)
             Marshal.WriteIntPtr(this.vtable, i * nint.Size, 0);
@@ -78,10 +78,10 @@ internal sealed class PresentationTestFixture : IDisposable
         Marshal.WriteIntPtr(this.swapChain, this.vtable);
         this.foreignSwapChain = Marshal.AllocHGlobal(nint.Size);
         Marshal.WriteIntPtr(this.foreignSwapChain, this.vtable);
-        this.getDesc = (self, desc) =>
+        this.getDesc = (_, desc) =>
         {
             Interlocked.Increment(ref this.descriptorCalls);
-            Marshal.StructureToPtr(new DXGI_SWAP_CHAIN_DESC { OutputWindow = (HWND)(self == this.foreignSwapChain ? 43 : 42) }, desc, false);
+            Marshal.StructureToPtr(new DXGI_SWAP_CHAIN_DESC { OutputWindow = (HWND)42 }, desc, false);
             return 0;
         };
         this.getDevice = (nint _, nint _, out nint device) =>
@@ -114,6 +114,7 @@ internal sealed class PresentationTestFixture : IDisposable
         this.SetSlot(12, this.getDesc);
         this.previousDisplaySwapChain = ReadDisplaySwapChain();
         WriteDisplaySwapChain(this.swapChain);
+        this.SetField<Func<(nint, nint, nint)>>("getGameTarget", () => (1, this.swapChain, 1));
 
         // Bridge native-sized handles to the private pointer-based presentation entry point.
         var method = new DynamicMethod("PresentTestSwapChain", typeof(void), [typeof(InterfaceManager), typeof(nint), typeof(uint)], typeof(PresentationTestFixture), true);

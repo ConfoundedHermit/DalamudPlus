@@ -114,7 +114,7 @@ internal abstract unsafe class ComHookUnwrapper
     /// <param name="p">Pointer to read from.</param>
     /// <param name="size">Size to read.</param>
     /// <returns>Whether the memory is readable.</returns>
-    protected static bool IsValidReadableMemoryAddress(nint p, nint size)
+    internal static bool IsValidReadableMemoryAddress(nint p, nint size)
     {
         if (size < 0)
             return false;
@@ -154,7 +154,7 @@ internal abstract unsafe class ComHookUnwrapper
     /// <param name="p">Pointer to read from.</param>
     /// <param name="size">Size to read.</param>
     /// <returns>Whether the memory is executable.</returns>
-    protected static bool IsValidExecutableMemoryAddress(nint p, nint size)
+    internal static bool IsValidExecutableMemoryAddress(nint p, nint size)
     {
         if (size < 0)
             return false;

@@ -1,214 +1,163 @@
 using System.Collections.Generic;
-using System.Collections.Immutable;
-using System.ComponentModel;
 using System.Diagnostics;
-using System.Diagnostics.CodeAnalysis;
+using System.IO;
 using System.Linq;
-using System.Runtime.CompilerServices;
-using System.Text;
+using System.Security.Cryptography;
 
+using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Support;
 
 using Serilog;
 
-using TerraFX.Interop.Windows;
-
-using static TerraFX.Interop.Windows.Windows;
-
 namespace Dalamud.Interface.Internal.ReShadeHandling;
 
-/// <summary>Provides deferred discovery of ReShade addon exports and module metadata.</summary>
-[SuppressMessage(
-    "StyleCop.CSharp.LayoutRules",
-    "SA1519:Braces should not be omitted from multi-line child statement",
-    Justification = "Multiple fixed blocks")]
-internal sealed unsafe partial class ReShadeAddonInterface
+/// <summary>A single loader-backed snapshot. Never resolve exports from a cached process module.</summary>
+internal sealed class ReShadeModule : IDisposable
 {
-    /// <summary>Gets the ReShade module selected for addon registration.</summary>
-    public static ProcessModule? ReShadeModule => ExportDiscovery.ReShadeModule;
+    private ModuleReference? owner;
 
-    /// <summary>Gets all modules exporting the required ReShade addon functions.</summary>
-    public static ImmutableArray<ProcessModule> AllReShadeModules => ExportDiscovery.AllReShadeModules;
-
-    /// <summary>Gets a value indicating whether the selected module's signing certificate names ReShade as issuer.</summary>
-    /// <remarks>The certificate's trust and signature validity are not verified.</remarks>
-    public static bool ReShadeIsSignedByReShade => ExportDiscovery.ReShadeIsSignedByReShade;
-
-    private static ExportsStruct Exports => ExportDiscovery.Exports;
-
-    /// <summary>Finds the address of <c>DXGISwapChain::on_present</c> in <see cref="ReShadeModule"/>.</summary>
-    /// <returns>Address of the function, or <c>0</c> if not found.</returns>
-    public static nint FindReShadeDxgiSwapChainOnPresent()
+    private ReShadeModule()
     {
-        if (ReShadeModule is not { } rsm)
-            return 0;
-
-        var m = new ReadOnlySpan<byte>((void*)rsm.BaseAddress, rsm.ModuleMemorySize);
-
-        // Signature validated against 5.0.0 to 6.2.0
-        var i = m.IndexOf(new byte[] { 0xCC, 0xF6, 0xC2, 0x01, 0x0F, 0x85 });
-        if (i == -1)
-            return 0;
-
-        return rsm.BaseAddress + i + 1;
     }
 
-    /// <summary>Gets an embedded signing certificate's issuer name without verifying the signature.</summary>
-    /// <param name="path">Path to the file.</param>
-    /// <returns>The signing certificate's issuer display name.</returns>
-    // https://learn.microsoft.com/en-us/previous-versions/troubleshoot/windows/win32/get-information-authenticode-signed-executables
-    private static string GetSignatureSignerNameWithoutVerification(ReadOnlySpan<char> path)
+    /// <summary>Gets the number of candidate modules, including partial export sets.</summary>
+    internal int Candidates { get; private set; }
+
+    /// <summary>Gets the retained module base, or zero for ambiguous discovery.</summary>
+    internal nint Handle => this.owner?.DangerousGetHandle() ?? 0;
+
+    /// <summary>Gets the file version for diagnostic use only.</summary>
+    internal string? Version { get; private set; }
+
+    /// <summary>Gets the binding identified by the release digest and registration exports.</summary>
+    internal ReShadeBuild? Build { get; private set; }
+
+    /// <summary>Gets the borrowed add-on registration entry point.</summary>
+    internal nint RegisterAddon { get; private set; }
+
+    /// <summary>Gets the borrowed explicit-owner event registration entry point.</summary>
+    internal nint RegisterEventForAddon { get; private set; }
+
+    /// <inheritdoc/>
+    public void Dispose()
     {
-        var hCertStore = default(HCERTSTORE);
-        var hMsg = default(HCRYPTMSG);
-        var pCertContext = default(CERT_CONTEXT*);
+        this.owner?.Dispose();
+        this.owner = null;
+        this.RegisterAddon = this.RegisterEventForAddon = 0;
+        this.Build = null;
+    }
+
+    /// <summary>Refresh independently of the shared module change notification at each setup boundary.</summary>
+    /// <returns>A fresh, independently owned module snapshot.</returns>
+    internal static ReShadeModule Discover()
+    {
         try
         {
-            fixed (void* pwszFile = path)
-            {
-                uint dwMsgAndCertEncodingType;
-                uint dwContentType;
-                uint dwFormatType;
-                void* pvContext;
-                if (!CryptQueryObject(
-                        CERT.CERT_QUERY_OBJECT_FILE,
-                        pwszFile,
-                        CERT.CERT_QUERY_CONTENT_FLAG_ALL,
-                        CERT.CERT_QUERY_FORMAT_FLAG_ALL,
-                        0,
-                        &dwMsgAndCertEncodingType,
-                        &dwContentType,
-                        &dwFormatType,
-                        &hCertStore,
-                        &hMsg,
-                        &pvContext))
-                {
-                    throw new Win32Exception("CryptQueryObject");
-                }
-            }
-
-            var pcb = 0u;
-            if (!CryptMsgGetParam(hMsg, CMSG.CMSG_SIGNER_INFO_PARAM, 0, null, &pcb))
-                throw new Win32Exception("CryptMsgGetParam(1)");
-
-            var signerInfo = GC.AllocateArray<byte>((int)pcb, true);
-            var pSignerInfo = (CMSG_SIGNER_INFO*)Unsafe.AsPointer(ref signerInfo[0]);
-            if (!CryptMsgGetParam(hMsg, CMSG.CMSG_SIGNER_INFO_PARAM, 0, pSignerInfo, &pcb))
-                throw new Win32Exception("CryptMsgGetParam(2)");
-
-            var certInfo = new CERT_INFO
-            {
-                Issuer = pSignerInfo->Issuer,
-                SerialNumber = pSignerInfo->SerialNumber,
-            };
-            pCertContext = CertFindCertificateInStore(
-                hCertStore,
-                X509.X509_ASN_ENCODING | PKCS.PKCS_7_ASN_ENCODING,
-                0,
-                CERT.CERT_FIND_SUBJECT_CERT,
-                &certInfo,
-                null);
-            if (pCertContext == default)
-                throw new Win32Exception("CertFindCertificateInStore");
-
-            pcb = CertGetNameStringW(
-                pCertContext,
-                CERT.CERT_NAME_SIMPLE_DISPLAY_TYPE,
-                CERT.CERT_NAME_ISSUER_FLAG,
-                null,
-                null,
-                pcb);
-            if (pcb == 0)
-                throw new Win32Exception("CertGetNameStringW(1)");
-
-            var issuerName = GC.AllocateArray<char>((int)pcb, true);
-            pcb = CertGetNameStringW(
-                pCertContext,
-                CERT.CERT_NAME_SIMPLE_DISPLAY_TYPE,
-                CERT.CERT_NAME_ISSUER_FLAG,
-                null,
-                (char*)Unsafe.AsPointer(ref issuerName[0]),
-                pcb);
-            if (pcb == 0)
-                throw new Win32Exception("CertGetNameStringW(2)");
-
-            // The string is null-terminated.
-            return new(issuerName.AsSpan()[..^1]);
+            using var process = Process.GetCurrentProcess();
+            return Inspect(process.Modules.Cast<ProcessModule>().Select(m => m.BaseAddress));
         }
-        finally
+        catch (Exception ex)
         {
-            if (pCertContext != default) CertFreeCertificateContext(pCertContext);
-            if (hCertStore != default) CertCloseStore(hCertStore, 0);
-            if (hMsg != default) CryptMsgClose(hMsg);
+            Log.Warning(ex, "Could not inspect ReShade modules");
+            return new();
         }
     }
 
-    private struct ExportsStruct
+    /// <summary>Looks up exports only after retaining the exact loader instance.</summary>
+    /// <param name="addresses">A fresh enumeration of process module bases.</param>
+    /// <returns>The selected module, if unique, and any binding supported by this build.</returns>
+    internal static ReShadeModule Inspect(IEnumerable<nint> addresses)
     {
-        public delegate* unmanaged<HMODULE, uint, bool> ReShadeRegisterAddon;
-        public delegate* unmanaged<HMODULE, void> ReShadeUnregisterAddon;
-        public delegate* unmanaged<AddonEvent, void*, void> ReShadeRegisterEvent;
-        public delegate* unmanaged<AddonEvent, void*, void> ReShadeUnregisterEvent;
-    }
-
-    /// <summary>Defers module scanning until native exports or module metadata are requested.</summary>
-    private static class ExportDiscovery
-    {
-        public static readonly ExportsStruct Exports;
-
-        static ExportDiscovery()
+        var result = new ReShadeModule();
+        try
         {
-            var modules = new List<ProcessModule>();
-            foreach (var m in CurrentProcessModules.ModuleCollection.Cast<ProcessModule>())
+            foreach (var address in addresses)
             {
-                ExportsStruct e;
-                if (!GetProcAddressInto(m, nameof(e.ReShadeRegisterAddon), &e.ReShadeRegisterAddon) ||
-                    !GetProcAddressInto(m, nameof(e.ReShadeUnregisterAddon), &e.ReShadeUnregisterAddon) ||
-                    !GetProcAddressInto(m, nameof(e.ReShadeRegisterEvent), &e.ReShadeRegisterEvent) ||
-                    !GetProcAddressInto(m, nameof(e.ReShadeUnregisterEvent), &e.ReShadeUnregisterEvent))
+                var reference = ModuleReference.FromAddress(address);
+                if (reference == null)
                     continue;
 
-                // Retain every compatible module; use the first for addon registration and signature metadata.
-                modules.Add(m);
-                if (modules.Count == 1)
+                try
                 {
-                    try
+                    if (reference.DangerousGetHandle() != address)
+                        continue;
+
+                    var register = reference.GetExport("ReShadeRegisterAddon\0"u8);
+                    var registerEvent = reference.GetExport("ReShadeRegisterEventForAddon\0"u8);
+                    if (register == 0 && registerEvent == 0 && reference.GetExport("ReShadeVersion\0"u8) == 0)
+                        continue;
+
+                    // Even a partial second candidate prevents attributing global add-on dispatch.
+                    if (++result.Candidates != 1)
                     {
-                        var signerName = GetSignatureSignerNameWithoutVerification(m.FileName);
-                        ReShadeIsSignedByReShade = signerName == "ReShade";
-                        Log.Information(
-                            "ReShade DLL is signed by {signerName}. {vn}={v}",
-                            signerName,
-                            nameof(ReShadeIsSignedByReShade),
-                            ReShadeIsSignedByReShade);
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Information(ex, "ReShade DLL did not had a valid signature.");
+                        result.Dispose();
+                        continue;
                     }
 
-                    ReShadeModule = m;
-                    Exports = e;
+                    result.owner = reference;
+                    reference = null;
+                    result.RegisterAddon = register;
+                    result.RegisterEventForAddon = registerEvent;
+                }
+                finally
+                {
+                    reference?.Dispose();
                 }
             }
 
-            AllReShadeModules = [.. modules];
-
-            return;
-
-            static bool GetProcAddressInto(ProcessModule m, ReadOnlySpan<char> name, void* res)
+            if (result.owner?.GetFileName() is { } path)
             {
-                Span<byte> name8 = stackalloc byte[Encoding.UTF8.GetByteCount(name) + 1];
-                name8[Encoding.UTF8.GetBytes(name, name8)] = 0;
-                *(nint*)res = (nint)GetProcAddress((HMODULE)m.BaseAddress, (sbyte*)Unsafe.AsPointer(ref name8[0]));
-                return *(nint*)res != 0;
+                using var file = File.OpenRead(path);
+                result.Version = FileVersionInfo.GetVersionInfo(path).FileVersion;
+                var build = ReShadeBuild.Identify(Convert.ToHexString(SHA256.HashData(file)));
+                if (build != null && result.RegisterAddon == result.Handle + build.RegisterRva &&
+                    result.RegisterEventForAddon == result.Handle + build.EventRva &&
+                    ComHookUnwrapper.IsValidExecutableMemoryAddress(result.RegisterAddon, 1) &&
+                    ComHookUnwrapper.IsValidExecutableMemoryAddress(result.RegisterEventForAddon, 1))
+                    result.Build = build;
             }
+
+            return result;
         }
-
-        public static ProcessModule? ReShadeModule { get; }
-
-        public static ImmutableArray<ProcessModule> AllReShadeModules { get; }
-
-        public static bool ReShadeIsSignedByReShade { get; }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
     }
+
+    /// <summary>Rechecks the common legacy entry in an identified release.</summary>
+    /// <returns>The verified entry point or zero.</returns>
+    internal unsafe nint LegacyAddress()
+    {
+        if (this.Build is not { } build)
+            return 0;
+
+        // In each pinned image the unique match is the common on_present(flags, params)
+        // called by Present and Present1. Require that location and an unchanged prologue.
+        var entry = this.Handle + build.LegacyRva;
+        ReadOnlySpan<byte> signature = [0xCC, 0xF6, 0xC2, 0x01, 0x0F, 0x85];
+        return ComHookUnwrapper.IsValidReadableMemoryAddress(entry - 1, signature.Length) &&
+               new ReadOnlySpan<byte>((void*)(entry - 1), signature.Length).SequenceEqual(signature) ? entry : 0;
+    }
+}
+
+/// <summary>Windows x64 bindings for specific official binaries. File version and signer are insufficient.</summary>
+internal sealed record ReShadeBuild(string Version, uint Api, bool Full, int RegisterRva, int EventRva, int PresentRva, int ResizeRva, int LegacyRva)
+{
+    /// <summary>Matches official full and standard x64 images to their verified bindings.</summary>
+    /// <param name="digest">Uppercase SHA-256 of the module file.</param>
+    /// <returns>The binding for this exact image, if known.</returns>
+    internal static ReShadeBuild? Identify(string digest) => digest switch
+    {
+        "059168B9D8AAA694A02A64342409FA26DFDF335035F2C0184CC61581DEFFC3BC" => new("6.7.3.2150", 18, false, 0x31e50, 0x32dc0, 0x13B360, 0x13B7A0, 0x13C970),
+        "EC9245D05C11751F2AC0D2256E6921AD8FB36BE9172EF6D587856591EB729A25" => new("6.7.3.2148", 18, true, 0x3c9d0, 0x3d790, 0x16C860, 0x16CC80, 0x16DE40),
+        "B2945C29E7095491A901746B400E58DB9B1592AB092BACF2A888CE37F02D08DA" => new("6.8.0.2158", 20, false, 0x351e0, 0x36850, 0x14C140, 0x14C840, 0x14E0D0),
+        "0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7" => new("6.8.0.2155", 20, true, 0x3fe90, 0x40cb0, 0x17F910, 0x17FFC0, 0x181820),
+        "432B6980CF601EC5C2FBFECE39DFCC8950163A1716A60642D169AB7F737CEE0C" => new("6.9.0.2245", 21, false, 0x339e0, 0x34a10, 0x139E50, 0x13A2A0, 0x13B640),
+        "3077D9683D2A567DC86C2D936D817B6E9CB7BDD31F060EB8223F6ABD6ADDC75B" => new("6.9.0.2243", 21, true, 0x3fbe0, 0x40ac0, 0x171FB0, 0x1723D0, 0x173760),
+        "6A8C5EEF0E68EDC7CBC97D5BB215A765345BF02D945D2FD16D7807F77CC4A5A5" => new("6.9.1.2253", 21, false, 0x33a20, 0x34a50, 0x139E00, 0x13A250, 0x13B5F0),
+        "DF86E94E6ED75C8CC19866A33064CA6467E6122F8BCDB595F8D234241540852B" => new("6.9.1.2251", 21, true, 0x3fbd0, 0x40ab0, 0x172350, 0x172770, 0x173B00),
+        _ => null,
+    };
 }

@@ -1,17 +1,22 @@
 using System;
 using System.Numerics;
 using System.Reflection;
-using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
 using Dalamud.Utility;
 
+using TerraFX.Interop.DirectX;
+using TerraFX.Interop.Windows;
+
 using Xunit;
+
+using NativeComObject = Dalamud.Test.Interface.BackendConstructionTests.NativeComObject;
 
 namespace Dalamud.Test.Interface;
 
@@ -171,6 +176,47 @@ public class DrawListTextureSynchronizationTests
         Assert.Equal(0, draw.ClearCalls);
     }
 
+    [Fact]
+    public void EmptyDrawClearsWhenTheDeviceHasNoMultithreadInterface()
+    {
+        using var draw = new DrawFixture(hasGate: false);
+        RunOnThread(() =>
+        {
+            draw.Draw();
+            draw.CallbackFailure?.Throw();
+            Assert.Equal(1, draw.ClearCalls);
+            Assert.Equal(0, draw.Entries);
+            Assert.Equal(0, draw.Exits);
+            Assert.False(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
+        }, mainThread: true);
+    }
+
+    [Fact]
+    public void EmptyDrawReusesTheDeviceGuardAndLeavesItOnDeviceLoss()
+    {
+        using var draw = new DrawFixture();
+        RunOnThread(() =>
+        {
+            draw.DuringClear = () =>
+            {
+                draw.DuringClear = null;
+                draw.Draw();
+            };
+            draw.Draw();
+            draw.CallbackFailure?.Throw();
+            Assert.Equal(2, draw.ClearCalls);
+            Assert.Equal(1, draw.Entries);
+            Assert.Equal(1, draw.Exits);
+
+            draw.RemovalReason = unchecked((int)0x887A0005);
+            Assert.Equal(draw.RemovalReason, Assert.Throws<COMException>(draw.Draw).HResult);
+            Assert.Equal(2, draw.ClearCalls);
+            Assert.Equal(2, draw.Entries);
+            Assert.Equal(2, draw.Exits);
+            Assert.False(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
+        }, mainThread: true);
+    }
+
     private static void RunOnThread(Action action, bool mainThread = false)
     {
         ExceptionDispatchInfo? failure = null;
@@ -195,34 +241,39 @@ public class DrawListTextureSynchronizationTests
     /// <summary>
     /// Exercises clearing and early returns through a controlled immediate context.
     /// </summary>
-    /// <remarks>Render-target handles are sentinels; the context supports only ClearRenderTargetView.</remarks>
-    private sealed class DrawFixture : IDisposable
+    private sealed class DrawFixture : IDalamudTextureWrap
     {
-        private static readonly Action<DrawListTextureWrap, nint> WriteContext = CreateFieldWriter("deviceContext");
-        private static readonly Action<DrawListTextureWrap, nint> WriteTarget = CreateFieldWriter("rtv");
-        private static readonly Action<DrawListTextureWrap, nint> WritePremultipliedTarget = CreateFieldWriter("rtvPremultiplied");
+        private readonly NativeComObject device = new(41);
+        private readonly NativeComObject context = new(51);
+        private readonly NativeComObject gate = new(5);
+        private readonly NativeComObject exposed = new(3);
+        private readonly NativeComObject intermediate = new(3);
         private readonly DrawListTextureWrap texture;
-        private readonly nint vtable;
-        private readonly nint context;
-        private readonly ClearCallback clear;
 
-        public DrawFixture(bool hasTarget = true)
+        public DrawFixture(bool hasTarget = true, bool hasGate = true)
         {
-            // Bypass device creation and COM ownership; the fixture releases its own unmanaged storage.
-            this.texture = (DrawListTextureWrap)RuntimeHelpers.GetUninitializedObject(typeof(DrawListTextureWrap));
-            GC.SuppressFinalize(this.texture);
-            this.texture.ClearColor = new Vector4(0.1f, 0.2f, 0.3f, 0.4f);
-            this.vtable = Marshal.AllocHGlobal(51 * nint.Size);
-            for (var i = 0; i < 51; i++)
-                Marshal.WriteIntPtr(this.vtable, i * nint.Size, 0);
-            this.context = Marshal.AllocHGlobal(nint.Size);
-            Marshal.WriteIntPtr(this.context, this.vtable);
-            this.clear = (_, target, color) =>
+            this.device.SetCallback(33, new CheckFeatureSupport((_, _, _, _) => unchecked((int)0x80070057)));
+            this.device.SetCallback(37, new DeviceStatus(_ => (int)D3D_FEATURE_LEVEL.D3D_FEATURE_LEVEL_11_0));
+            this.device.SetCallback(39, new DeviceStatus(_ => this.RemovalReason));
+            this.device.SetCallback(40, new GetContext((nint _, out nint value) => value = this.context.Acquire()));
+            if (hasGate)
+            {
+                this.context.SetCallback(0, new QueryInterface((nint _, nint _, out nint value) =>
+                {
+                    value = this.gate.Acquire();
+                    return 0;
+                }));
+            }
+
+            this.gate.SetCallback(3, new GuardCallback(_ => this.Entries++));
+            this.gate.SetCallback(4, new GuardCallback(_ => this.Exits++));
+            this.context.SetCallback(50, new ClearCallback((_, target, color) =>
             {
                 try
                 {
                     this.ClearCalls++;
-                    Assert.Equal((nint)42, target);
+                    Assert.Equal(this.Exits + (hasGate ? 1 : 0), this.Entries);
+                    Assert.Equal(this.exposed.Address, target);
                     this.LastClearColor = Marshal.PtrToStructure<Vector4>(color);
                     this.DuringClear?.Invoke();
                 }
@@ -231,16 +282,53 @@ public class DrawListTextureSynchronizationTests
                     // Rethrow assertions after returning across the COM boundary.
                     this.CallbackFailure = ExceptionDispatchInfo.Capture(exception);
                 }
+            }));
+
+            var device = this.device.Acquire();
+            this.texture = new DrawListTextureWrap(Unsafe.As<nint, ComPtr<ID3D11Device>>(ref device), null!, this, null, "clear")
+            {
+                ClearColor = new Vector4(0.1f, 0.2f, 0.3f, 0.4f),
             };
-            // ID3D11DeviceContext::ClearRenderTargetView occupies vtable slot 50.
-            Marshal.WriteIntPtr(this.vtable, 50 * nint.Size, Marshal.GetFunctionPointerForDelegate(this.clear));
-            WriteContext(this.texture, this.context);
-            WriteTarget(this.texture, hasTarget ? 42 : 0);
-            WritePremultipliedTarget(this.texture, hasTarget ? 42 : 0);
+            if (hasTarget)
+            {
+                SetTarget("rtv", this.exposed.Acquire());
+                SetTarget("rtvPremultiplied", this.intermediate.Acquire());
+            }
+
+            void SetTarget(string name, nint address) =>
+                typeof(DrawListTextureWrap).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(this.texture, Unsafe.As<nint, ComPtr<ID3D11RenderTargetView>>(ref address));
         }
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int QueryInterface(nint self, nint iid, out nint value);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int CheckFeatureSupport(nint self, D3D11_FEATURE feature, nint data, uint size);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void GetContext(nint self, out nint value);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void ClearCallback(nint self, nint target, nint color);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int DeviceStatus(nint self);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void GuardCallback(nint self);
+
+        public ImTextureID Handle => default;
+
+        public int Width => 0;
+
+        public int Height => 0;
+
+        public int Entries { get; private set; }
+
+        public int Exits { get; private set; }
+
+        public int RemovalReason { get; set; }
 
         public int ClearCalls { get; private set; }
 
@@ -254,26 +342,12 @@ public class DrawListTextureSynchronizationTests
 
         public void Dispose()
         {
-            // These fields borrow the fixture's storage; they never own COM references.
-            WriteContext(this.texture, 0);
-            WriteTarget(this.texture, 0);
-            WritePremultipliedTarget(this.texture, 0);
-            Marshal.FreeHGlobal(this.context);
-            Marshal.FreeHGlobal(this.vtable);
-            GC.KeepAlive(this.clear);
-        }
-
-        private static Action<DrawListTextureWrap, nint> CreateFieldWriter(string name)
-        {
-            // Write the pointer stored by ComPtr without invoking COM reference counting.
-            var method = new DynamicMethod("WriteDrawTest" + name, typeof(void), [typeof(DrawListTextureWrap), typeof(nint)], typeof(DrawFixture), true);
-            var il = method.GetILGenerator();
-            il.Emit(OpCodes.Ldarg_0);
-            il.Emit(OpCodes.Ldflda, typeof(DrawListTextureWrap).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!);
-            il.Emit(OpCodes.Ldarg_1);
-            il.Emit(OpCodes.Stind_I);
-            il.Emit(OpCodes.Ret);
-            return method.CreateDelegate<Action<DrawListTextureWrap, nint>>();
+            this.texture.RealDispose();
+            foreach (var item in new[] { this.exposed, this.intermediate, this.gate, this.context, this.device })
+            {
+                item.Dispose();
+                Assert.Equal(1, item.ReferenceCount);
+            }
         }
     }
 }

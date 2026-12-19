@@ -1,4 +1,3 @@
-using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -368,6 +367,9 @@ internal sealed partial class TextureManager
         TextureModificationArgs args)
     {
         args.ThrowOnInvalidValues();
+        this.CheckRenderDevice();
+        if (wrapAux.Desc.SampleDesc.Count != 1)
+            throw new NotSupportedException("The conversion shader requires a single-sample texture.");
 
         if (args.Format == DXGI_FORMAT.DXGI_FORMAT_UNKNOWN)
             args = args with { Format = wrapAux.Desc.Format };
@@ -403,25 +405,24 @@ internal sealed partial class TextureManager
             SimpleDrawerImpl simpleDrawer,
             ComPtr<ID3D11Texture2D> tex2DCopyTemp)
         {
+            var graphics = simpleDrawer.GetGraphicsContext(wrapAux.DevPtr, wrapAux.CtxPtr);
+            using var deviceGuard = graphics.Lock();
             using var rtvCopyTemp = default(ComPtr<ID3D11RenderTargetView>);
             var rtvCopyTempDesc = new D3D11_RENDER_TARGET_VIEW_DESC(
                 tex2DCopyTemp,
                 D3D11_RTV_DIMENSION.D3D11_RTV_DIMENSION_TEXTURE2D);
-            wrapAux.DevPtr->CreateRenderTargetView(
+            graphics.Device->CreateRenderTargetView(
                     (ID3D11Resource*)tex2DCopyTemp.Get(),
                     &rtvCopyTempDesc,
                     rtvCopyTemp.GetAddressOf())
                 .ThrowOnError();
 
-            wrapAux.CtxPtr->OMSetRenderTargets(1u, rtvCopyTemp.GetAddressOf(), null);
-            var clearColor = default(Vector4);
-            wrapAux.CtxPtr->ClearRenderTargetView(rtvCopyTemp.Get(), &clearColor.X);
-            simpleDrawer.Draw(wrapAux.CtxPtr, wrapAux.SrvPtr, args.Uv0, args.Uv1Effective);
-            if (args.MakeOpaque)
-                simpleDrawer.StripAlpha(wrapAux.CtxPtr);
-
-            var dummy = default(ID3D11RenderTargetView*);
-            wrapAux.CtxPtr->OMSetRenderTargets(1u, &dummy, null);
+            using var backup = graphics.Backup();
+            graphics.Context->OMSetRenderTargets(1u, rtvCopyTemp.GetAddressOf(), null);
+            if (!simpleDrawer.Draw(graphics.Context, wrapAux.SrvPtr, args.Uv0, args.Uv1Effective))
+                throw new InvalidOperationException("Could not draw the source texture for conversion.");
+            if (args.MakeOpaque && !simpleDrawer.StripAlpha(graphics.Context))
+                throw new InvalidOperationException("Could not make the converted texture opaque.");
         }
     }
 

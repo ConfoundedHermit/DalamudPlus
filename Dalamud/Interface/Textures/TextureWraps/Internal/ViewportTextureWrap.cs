@@ -7,6 +7,7 @@ using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.Internal;
+using Dalamud.Logging.Internal;
 using Dalamud.Plugin.Internal.Types;
 using Dalamud.Storage.Assets;
 using Dalamud.Utility;
@@ -22,19 +23,23 @@ namespace Dalamud.Interface.Textures.TextureWraps.Internal;
 /// <summary>Owns a texture containing a copy of an ImGui viewport's back buffer.</summary>
 internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDisposable
 {
+    private static readonly ModuleLog Log = ModuleLog.Create<ViewportTextureWrap>();
+
+    private readonly ImGuiViewportTextureArgs args;
     private readonly string? debugName;
     private readonly LocalPlugin? ownerPlugin;
     private readonly CancellationToken cancellationToken;
+    private readonly CancellationTokenRegistration firstUpdateCancellation;
     private readonly TaskCompletionSource<IDalamudTextureWrap> firstUpdateTaskCompletionSource =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private ImGuiViewportTextureArgs args;
     private D3D11_TEXTURE2D_DESC desc;
     private ComPtr<ID3D11Texture2D> tex;
     private ComPtr<ID3D11ShaderResourceView> srv;
     private ComPtr<ID3D11RenderTargetView> rtv;
 
-    private bool disposed;
+    private volatile bool updatesStopped;
+    private int disposed;
 
     /// <summary>Initializes a new instance of the <see cref="ViewportTextureWrap"/> class.</summary>
     /// <param name="args">The arguments for creating a texture.</param>
@@ -48,10 +53,16 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         this.debugName = debugName;
         this.ownerPlugin = ownerPlugin;
         this.cancellationToken = cancellationToken;
+
+        // A canceled tick may never run. Only settle the task here. The presentation callback
+        // owns any in-flight resources until it leaves the graphics and snapshot locks.
+        this.firstUpdateCancellation = cancellationToken.UnsafeRegister(
+            static (state, token) => ((TaskCompletionSource<IDalamudTextureWrap>)state!).TrySetCanceled(token),
+            this.firstUpdateTaskCompletionSource);
     }
 
     /// <summary>Finalizes an instance of the <see cref="ViewportTextureWrap"/> class.</summary>
-    ~ViewportTextureWrap() => this.Dispose(false);
+    ~ViewportTextureWrap() => this.Release(defer: false);
 
     /// <inheritdoc/>
     public unsafe ImTextureID Handle
@@ -72,22 +83,32 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
     /// <summary>Gets the task for the initial viewport capture.</summary>
     public Task<IDalamudTextureWrap> FirstUpdateTask => this.firstUpdateTaskCompletionSource.Task;
 
+    private bool StopRequested => this.updatesStopped || this.cancellationToken.IsCancellationRequested;
+
     /// <summary>Schedules a viewport copy before or after a subsequent render through the framework queue.</summary>
-    public void QueueUpdate() =>
+    public void QueueUpdate()
+    {
+        if (this.StopRequested)
+            return;
+
         Service<Framework>.Get().RunOnTick(
             () =>
             {
+                if (this.StopRequested)
+                    return;
+
                 if (this.args.TakeBeforeImGuiRender)
                     Service<InterfaceManager>.Get().RunBeforeImGuiRender(this.Update);
                 else
                     Service<InterfaceManager>.Get().RunAfterImGuiRender(this.Update);
             },
             cancellationToken: this.cancellationToken);
+    }
 
     /// <summary>Queues the texture for disposal through <see cref="InterfaceManager.DeferUntilFrameRetired"/>.</summary>
     public void Dispose()
     {
-        this.Dispose(true);
+        this.Release(defer: true);
         GC.SuppressFinalize(this);
     }
 
@@ -103,14 +124,8 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
     /// <summary>Copies the viewport during a serialized presentation callback.</summary>
     private void Update()
     {
-        if (this.disposed)
+        if (this.StopRequested)
             return;
-
-        if (this.cancellationToken.IsCancellationRequested || this.disposed)
-        {
-            this.firstUpdateTaskCompletionSource.TrySetCanceled();
-            return;
-        }
 
         try
         {
@@ -120,10 +135,9 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
             if (!backend.TryReadViewportBackBuffer(this.args.ViewportId, handle => textureChanged = this.UpdateFromBackBuffer(handle, backend)))
             {
                 if (backend.IsDeviceLost)
-                {
-                    this.firstUpdateTaskCompletionSource.TrySetException(new InvalidOperationException("The viewport rendering device was lost."));
-                    return;
-                }
+                    throw new InvalidOperationException("The viewport rendering device was lost.");
+                if (backend.IsTargetIncompatible)
+                    throw new InvalidOperationException("The viewport rendering device changed.");
 
                 // Retry suspended captures even when automatic updates are disabled.
                 this.QueueUpdate();
@@ -131,6 +145,7 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
             }
 
             // Keep tracking locks and task completion outside the backend graphics locks.
+            this.cancellationToken.ThrowIfCancellationRequested();
             if (textureChanged)
             {
                 Service<TextureManager>.Get().Blame(this, this.ownerPlugin);
@@ -139,15 +154,42 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
                     this.debugName ?? $"{nameof(ViewportTextureWrap)}({this.args})");
             }
 
-            this.firstUpdateTaskCompletionSource.TrySetResult(this);
+            if (!this.FirstUpdateTask.IsCompletedSuccessfully)
+            {
+                // Cancellation and publication compete for the same task. A successful handoff
+                // transfers ownership to the caller for the rest of the automatic updates.
+                this.cancellationToken.ThrowIfCancellationRequested();
+                if (!this.firstUpdateTaskCompletionSource.TrySetResult(this))
+                {
+                    this.Release(defer: false);
+                    return;
+                }
+
+                this.firstUpdateCancellation.Unregister();
+            }
+
+            if (this.args.AutoUpdate)
+                this.QueueUpdate();
         }
         catch (Exception e)
         {
-            this.firstUpdateTaskCompletionSource.TrySetException(e);
-        }
+            this.updatesStopped = true;
+            if (this.FirstUpdateTask.IsCompletedSuccessfully)
+            {
+                if (e is not OperationCanceledException || !this.cancellationToken.IsCancellationRequested)
+                    Log.Warning(e, "Stopped automatic capture of viewport {ViewportId}", this.args.ViewportId);
+                return;
+            }
 
-        if (this.args.AutoUpdate)
-            this.QueueUpdate();
+            if (this.cancellationToken.IsCancellationRequested)
+                this.firstUpdateTaskCompletionSource.TrySetCanceled(this.cancellationToken);
+            else
+                this.firstUpdateTaskCompletionSource.TrySetException(e);
+
+            // No snapshot can borrow an unpublished texture. Release it after the copy unwinds
+            // even when no further frame will be available for retirement.
+            this.Release(defer: false);
+        }
     }
 
     /// <summary>Copies a borrowed back buffer under the backend's graphics and snapshot locks.</summary>
@@ -264,22 +306,27 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
 
         if (!this.args.KeepTransparency)
         {
+            // TryReadViewportBackBuffer already owns the device guard for this context.
+            var drawer = Service<TextureManager>.Get().SimpleDrawer;
+            var graphics = drawer.GetGraphicsContext(device.Get(), context.Get());
+            using var backup = graphics.Backup();
             var rtvLocal = this.rtv.Get();
             context.Get()->OMSetRenderTargets(1u, &rtvLocal, null);
-            Service<TextureManager>.Get().SimpleDrawer.StripAlpha(context.Get());
-
-            var dummy = default(ID3D11RenderTargetView*);
-            context.Get()->OMSetRenderTargets(1u, &dummy, null);
+            if (!drawer.StripAlpha(context.Get()))
+                throw new InvalidOperationException("Could not make the viewport copy opaque.");
         }
 
         return textureChanged;
     }
 
-    private void Dispose(bool disposing)
+    private void Release(bool defer)
     {
-        this.disposed = true;
-        this.args.AutoUpdate = false;
-        if (disposing)
+        if (Interlocked.Exchange(ref this.disposed, 1) != 0)
+            return;
+
+        this.updatesStopped = true;
+        this.firstUpdateCancellation.Unregister();
+        if (defer)
             Service<InterfaceManager>.GetNullable()?.EnqueueDeferredDispose(this);
         else
             ((IDeferredDisposable)this).RealDispose();

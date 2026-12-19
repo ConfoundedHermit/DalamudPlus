@@ -42,7 +42,7 @@ public class InterfaceShutdownTests
     [InlineData("DxgiSwapChainPresentDetour", "dxgiSwapChainPresentHook", "dxgiSwapChainPresentFallback")]
     [InlineData("ReShadeDxgiSwapChainOnPresentDetour", "reShadeDxgiSwapChainPresentHook", "reShadeDxgiSwapChainPresentFallback")]
     [InlineData("AsHookDxgiSwapChainResizeBuffersDetour", "dxgiSwapChainResizeBuffersHook", "dxgiSwapChainResizeBuffersFallback")]
-    [InlineData("AsReShadeAddonDxgiSwapChainResizeBuffersDetour", "dxgiSwapChainResizeBuffersHook", "dxgiSwapChainResizeBuffersFallback")]
+    [InlineData("KernelSwapChainResizeDetour", "kernelSwapChainResizeHook", "kernelSwapChainResizeFallback")]
     [InlineData("KernelDeviceSwapChainPresentDetour", "kernelDeviceSwapchainPresentHook", "kernelDeviceSwapchainPresentFallback")]
     [InlineData("SetCursorDetour", "setCursorHook", "setCursorFallback")]
     public void ShutdownDisablesHooksWithoutBlockingAndDrainsOriginalContinuation(
@@ -133,6 +133,7 @@ public class InterfaceShutdownTests
     [Theory]
     [InlineData("DxgiSwapChainPresentDetour", "dxgiSwapChainPresentHook", "dxgiSwapChainPresentFallback")]
     [InlineData("ReShadeDxgiSwapChainOnPresentDetour", "reShadeDxgiSwapChainPresentHook", "reShadeDxgiSwapChainPresentFallback")]
+    [InlineData("KernelSwapChainResizeDetour", "kernelSwapChainResizeHook", "kernelSwapChainResizeFallback")]
     [InlineData("KernelDeviceSwapChainPresentDetour", "kernelDeviceSwapchainPresentHook", "kernelDeviceSwapchainPresentFallback")]
     public void OriginalFailureReleasesCallbackSoCleanupCanFinish(
         string detourName,
@@ -155,8 +156,10 @@ public class InterfaceShutdownTests
     [InlineData(0u, true, 7)]
     public void DxgiPresentRecordsAdmissionAndPreservesOriginalResult(uint flags, bool contended, int originalStatus)
     {
-        using var presentation = new PresentationTestFixture();
         using var fixture = new ShutdownFixture();
+        using var presentation = new PresentationTestFixture(manager: fixture.Manager);
+        // Model a call through the selected interface after the kernel has switched chains.
+        fixture.SelectDisplayRoute(presentation.ForeignSwapChain);
         var recorder = FrameTimingRecorder.Instance;
         FrameTimingSummary? duringOriginal = null;
         var originalCalls = 0;
@@ -171,11 +174,11 @@ public class InterfaceShutdownTests
             () => throw new InvalidOperationException("Unexpected DXGI Present fallback."),
             originalStatus);
         var present = fixture.BindDetour<Func<nint, uint, uint, int>>("DxgiSwapChainPresentDetour");
-        var (expectedOutcome, expectedTarget, descriptorCalls) = (contended, flags) switch
+        var (expectedOutcome, expectedTarget) = (contended, flags) switch
         {
-            (true, _) => (FrameTimingOutcome.Contended, FrameTimingTarget.Unknown, 0),
-            (false, DXGI.DXGI_PRESENT_TEST) => (FrameTimingOutcome.Test, FrameTimingTarget.Unknown, 0),
-            _ => (FrameTimingOutcome.OtherTarget, FrameTimingTarget.Other, 2),
+            (true, _) => (FrameTimingOutcome.Contended, FrameTimingTarget.Unknown),
+            (false, DXGI.DXGI_PRESENT_TEST) => (FrameTimingOutcome.Test, FrameTimingTarget.Unknown),
+            _ => (FrameTimingOutcome.OtherTarget, FrameTimingTarget.Other),
         };
 
         Assert.True(recorder.SetEnabled(true));
@@ -186,7 +189,7 @@ public class InterfaceShutdownTests
 
             Assert.Equal(originalStatus, status);
             Assert.Equal(1, originalCalls);
-            Assert.Equal(descriptorCalls, presentation.DescriptorCalls);
+            Assert.Equal(0, presentation.DescriptorCalls);
             Assert.NotNull(duringOriginal);
             var entry = Assert.Single(duringOriginal.Records, record => record.Kind == FrameTimingRecordKind.Cadence);
             Assert.Equal(FrameTimingSource.DxgiPresent, entry.Source);
@@ -214,8 +217,9 @@ public class InterfaceShutdownTests
     [Fact]
     public void ReShadeCallbacksRecordDistinctCadenceSources()
     {
-        using var presentation = new PresentationTestFixture();
         using var fixture = new ShutdownFixture();
+        using var presentation = new PresentationTestFixture(manager: fixture.Manager);
+        fixture.SelectDisplayRoute(presentation.ForeignSwapChain);
         var originalCalls = 0;
         fixture.InstallHook(
             "reShadeDxgiSwapChainPresentHook",
@@ -228,7 +232,7 @@ public class InterfaceShutdownTests
         try
         {
             legacyPresent(presentation.ForeignSwapChain, 0, 0);
-            fixture.InvokeReShadeAddonPresentation(presentation.ForeignSwapChain);
+            fixture.InvokeReShadeAddonPresentation();
 
             var summary = recorder.ReadSummary()!;
             var legacy = AssertOverlayTiming(summary, FrameTimingSource.LegacyReShadePresent, FrameTimingOutcome.OtherTarget, FrameTimingTarget.Other);
@@ -249,6 +253,34 @@ public class InterfaceShutdownTests
         {
             recorder.SetEnabled(false);
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResizeForForeignOrReplacedChainOnlyForwards(bool replaced)
+    {
+        using var fixture = new ShutdownFixture();
+        using var presentation = new PresentationTestFixture(manager: fixture.Manager);
+        // The two chains have the same vtable and HWND. Either the callback came from an
+        // unrelated chain, or it came through our old hook after the game switched targets.
+        fixture.SelectDisplayRoute(replaced ? presentation.ForeignSwapChain : presentation.SwapChain);
+        fixture.SetField("getResizingChain", (Func<nint>)(() => 1));
+        var notifications = 0;
+        fixture.Manager.ResizeBuffers += () => notifications++;
+        var originals = 0;
+        fixture.InstallHook(
+            "dxgiSwapChainResizeBuffersHook", "dxgiSwapChainResizeBuffersFallback",
+            () => originals++, () => Assert.Fail("Unexpected resize fallback."), DXGI.DXGI_ERROR_INVALID_CALL);
+        var resize = fixture.BindDetour<Func<nint, uint, uint, uint, int, uint, int>>("AsHookDxgiSwapChainResizeBuffersDetour");
+
+        Assert.Equal(DXGI.DXGI_ERROR_INVALID_CALL, resize(presentation.ForeignSwapChain, 0, 0, 0, 0, 0));
+        Assert.Equal(1, originals);
+        Assert.Equal(0, notifications);
+        Assert.Equal(0, (int)fixture.GetField("gameTargetGeneration")!);
+        Assert.Equal(0, presentation.DescriptorCalls);
+        Assert.Equal(0, presentation.ConstructorCalls);
+        await fixture.ClearHooks().WaitAsync(WorkerTimeout);
     }
 
     [Fact]
@@ -704,15 +736,6 @@ public class InterfaceShutdownTests
         return callback;
     }
 
-    private delegate void ReShadeObjectCallback(ref ReShadeAddonInterface.ApiObject value);
-
-    private delegate void ReShadePresentCallback(
-        ref ReShadeAddonInterface.ApiObject runtime,
-        ref ReShadeAddonInterface.ApiObject swapChain,
-        ReadOnlySpan<RECT> sourceRect,
-        ReadOnlySpan<RECT> destRect,
-        ReadOnlySpan<RECT> dirtyRects);
-
     internal interface IFakeHook : IDalamudHook
     {
         int DisableCalls { get; }
@@ -750,9 +773,8 @@ public class InterfaceShutdownTests
 
         private readonly InterfaceManager manager;
         private readonly Func<Task> clearHooks;
-        private readonly nint swapChain;
-        private readonly nint swapChainVTable;
-        private readonly GetDescCallback getDesc = (_, _) => unchecked((int)0x80004005);
+        private readonly BackendConstructionTests.NativeComObject swapChain = new(18);
+        private InterfaceManager.DisplayHooks? displayHooks;
 
         public ShutdownFixture()
         {
@@ -768,20 +790,9 @@ public class InterfaceShutdownTests
             this.SetField("callbackLifetime", new InterfaceCallbackLifetime());
             this.SetField("framework", Uninitialized<Framework>());
             this.SetField("wndProcHookManager", Uninitialized<WndProcHookManager>());
-            var resizeStates = typeof(InterfaceManager).GetField("reShadeResizes", PrivateInstance)!;
-            resizeStates.SetValue(this.manager, Activator.CreateInstance(resizeStates.FieldType));
             this.clearHooks = typeof(InterfaceManager).GetMethod("ClearHooks", PrivateInstance)!
                 .CreateDelegate<Func<Task>>(this.manager);
-
-            // A failing GetDesc rejects the resize target before any game-service lookup.
-            this.swapChainVTable = Marshal.AllocHGlobal(18 * nint.Size);
-            this.swapChain = Marshal.AllocHGlobal(nint.Size);
-            Marshal.WriteIntPtr(this.swapChain, this.swapChainVTable);
-            Marshal.WriteIntPtr(this.swapChainVTable, 12 * nint.Size, Marshal.GetFunctionPointerForDelegate(this.getDesc));
         }
-
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int GetDescCallback(nint swapChain, nint desc);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate nint GetNativeCallback(nint apiObject);
@@ -799,6 +810,21 @@ public class InterfaceShutdownTests
             if (drawDataLock is not null)
                 typeof(Dx11Win32Backend).GetField("drawDataLock", PrivateInstance)!.SetValue(backend, drawDataLock);
 
+            // These two tests stop in Step before accessing COM. Supply identity tokens only.
+            Func<(nint, nint, nint)> target = () => (1, 2, 3);
+            this.SetField("getGameTarget", target);
+            this.SetField("hasFullFramePresent", (Func<bool>)(() => true));
+            typeof(Dx11Win32Backend).GetField("getGameTarget", PrivateInstance)!.SetValue(backend, target);
+            typeof(Dx11Win32Backend).GetField("gameTextureId", PrivateInstance)!.SetValue(backend, (nint)3);
+            var writer = new DynamicMethod("SetTestChain", typeof(void), [typeof(Dx11Win32Backend)], typeof(ShutdownFixture), true);
+            var il = writer.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldflda, typeof(Dx11Win32Backend).GetField("swapChain", PrivateInstance)!);
+            il.Emit(OpCodes.Ldc_I4_2);
+            il.Emit(OpCodes.Conv_I);
+            il.Emit(OpCodes.Stind_I);
+            il.Emit(OpCodes.Ret);
+            writer.CreateDelegate<Action<Dx11Win32Backend>>()(backend);
             this.SetField("backend", backend);
             return backend;
         }
@@ -829,76 +855,106 @@ public class InterfaceShutdownTests
                 .ToArray();
         }
 
-        public object? GetField(string field) => typeof(InterfaceManager).GetField(field, PrivateInstance)!.GetValue(this.manager);
+        public object? GetField(string field)
+        {
+            var owner = this.FieldOwner(field);
+            return owner.GetType().GetField(field, PrivateInstance)!.GetValue(owner);
+        }
 
         public void InvokeStoppedEventCallbacks()
         {
             ((InterfaceCallbackLifetime)this.GetField("callbackLifetime")!).Stop();
 
-            // Invalid arguments expose any native or WndProc access after the lifetime has stopped.
-            var value = default(ReShadeAddonInterface.ApiObject);
-            foreach (var method in new[] { "ReShadeAddonInterfaceOnDestroySwapChain", "ReShadeAddonInterfaceOnInitSwapChain", "ReShadeAddonInterfaceOnReShadeOverlay" })
-            {
-                typeof(InterfaceManager).GetMethod(method, PrivateInstance)!
-                    .CreateDelegate<ReShadeObjectCallback>(this.manager)(ref value);
-            }
-
-            typeof(InterfaceManager).GetMethod("ReShadeAddonInterfaceOnPresent", PrivateInstance)!
-                .CreateDelegate<ReShadePresentCallback>(this.manager)(ref value, ref value, [], [], []);
+            this.InvokeReShadeAddonPresentation(stopped: true);
             typeof(InterfaceManager).GetMethod("WndProcHookManagerOnPreWndProc", PrivateInstance)!
                 .CreateDelegate<Action<WndProcEventArgs>>(this.manager)(null!);
             typeof(InterfaceManager).GetMethod("FrameworkOnUpdate", PrivateInstance)!
                 .CreateDelegate<Action<IFramework>>(this.manager)(null!);
         }
 
-        public void InvokeReShadeAddonPresentation(nint swapChain)
+        public void InvokeReShadeAddonPresentation(bool stopped = false)
         {
-            // Both addon callbacks use GetNative, the first vtable slot.
-            GetNativeCallback getNative = _ => swapChain;
-            var vtable = Marshal.AllocHGlobal(nint.Size);
+            // Neither a stopped receiver nor an event outside a game call may read a native identity.
+            using var api = new BackendConstructionTests.NativeComObject(9);
+            var accesses = 0;
+            GetNativeCallback observe = _ => ++accesses;
+            api.SetCallback(0, observe);
+            api.SetCallback(8, observe);
+            var vtable = Marshal.ReadIntPtr(api.Address);
+            var queue = Unsafe.As<nint, ReShadeAddonInterface.ApiObject>(ref vtable);
+            var chain = queue;
+            var runtime = Unsafe.As<nint, ReShadeAddonInterface.EffectRuntime>(ref vtable);
+            Bind<ReShadeAddonInterface.PresentDelegate>("Present")(ref queue, ref chain, [], [], []);
+            Bind<ReShadeAddonInterface.RuntimeDelegate>("ReShadeOverlay")(ref runtime);
+            if (stopped)
+            {
+                var commandList = queue;
+                Bind<ReShadeAddonInterface.ExecuteCommandListDelegate>("ExecuteCommandList")(ref queue, ref commandList);
+                foreach (var name in new[] { "DestroySwapChain", "InitSwapChain" })
+                {
+                    var callback = Bind<ReShadeAddonInterface.SwapChainDelegate>(name);
+                    callback(ref chain, false);
+                    callback(ref chain, true);
+                }
+
+                foreach (var name in new[] { "DestroyEffectRuntime", "InitEffectRuntime", "ReShadePresent" })
+                    Bind<ReShadeAddonInterface.RuntimeDelegate>(name)(ref runtime);
+            }
+
+            Assert.Equal(0, accesses);
+
+            T Bind<T>(string name) where T : Delegate =>
+                typeof(InterfaceManager).GetMethod("ReShadeAddonInterfaceOn" + name, PrivateInstance)!.CreateDelegate<T>(this.manager);
+        }
+
+        public void SelectDisplayRoute(nint chain)
+        {
+            // Use the real activation check, then allow the live target to be different during
+            // a callback. The fixture owns the chains and substitutes only the native hooks.
+            var liveTarget = this.GetField("getGameTarget")!;
+            this.displayHooks = (InterfaceManager.DisplayHooks)Activator.CreateInstance(
+                typeof(InterfaceManager.DisplayHooks), PrivateInstance, null, [this.manager, chain, chain], null)!;
+            this.SetField("displayHooks", this.displayHooks);
+            this.SetField("getGameTarget", (Func<(nint, nint, nint)>)(() => (1, chain, 1)));
             try
             {
-                Marshal.WriteIntPtr(vtable, Marshal.GetFunctionPointerForDelegate(getNative));
-                var target = Unsafe.As<nint, ReShadeAddonInterface.ApiObject>(ref vtable);
-                var runtime = target;
-                typeof(InterfaceManager).GetMethod("ReShadeAddonInterfaceOnPresent", PrivateInstance)!
-                    .CreateDelegate<ReShadePresentCallback>(this.manager)(ref runtime, ref target, [], [], []);
-                typeof(InterfaceManager).GetMethod("ReShadeAddonInterfaceOnReShadeOverlay", PrivateInstance)!
-                    .CreateDelegate<ReShadeObjectCallback>(this.manager)(ref runtime);
+                this.displayHooks.Activate();
             }
             finally
             {
-                Marshal.FreeHGlobal(vtable);
-                GC.KeepAlive(getNative);
+                this.SetField("getGameTarget", liveTarget);
             }
         }
 
         public IFakeHook InstallHook(string hookField, string fallbackField, Action original, Action fallback, int originalStatus = 7)
         {
-            var hookType = typeof(InterfaceManager).GetField(hookField, PrivateInstance)!.FieldType;
+            var owner = this.FieldOwner(hookField);
+            var field = owner.GetType().GetField(hookField, PrivateInstance)!;
+            var hookType = field.FieldType;
             var delegateType = hookType.GetGenericArguments()[0];
             var originalDelegate = MakeContinuation(delegateType, original, originalStatus);
             var hook = (IFakeHook)typeof(FakeHook<>).MakeGenericType(delegateType)
                 .GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)[0]
                 .Invoke([originalDelegate]);
-            this.SetField(hookField, hook);
-            this.SetField(fallbackField, MakeContinuation(delegateType, fallback));
+            field.SetValue(owner, hook);
+            owner.GetType().GetField(fallbackField, PrivateInstance)!.SetValue(owner, MakeContinuation(delegateType, fallback));
             return hook;
         }
 
         public T BindDetour<T>(string name) where T : Delegate
         {
-            var method = typeof(InterfaceManager).GetMethod(name, PrivateInstance)!;
+            object owner = typeof(InterfaceManager).GetMethod(name, PrivateInstance) != null ? this.manager : this.GetDisplayHooks();
+            var method = owner.GetType().GetMethod(name, PrivateInstance)!;
             var argumentTypes = method.GetParameters().Select(parameter => parameter.ParameterType.IsPointer
                 ? typeof(nint)
                 : parameter.ParameterType.IsEnum ? Enum.GetUnderlyingType(parameter.ParameterType) : parameter.ParameterType).ToArray();
-            var adapter = new DynamicMethod(name + "TestAdapter", method.ReturnType, [typeof(InterfaceManager), .. argumentTypes], typeof(InterfaceShutdownTests), true);
+            var adapter = new DynamicMethod(name + "TestAdapter", method.ReturnType, [owner.GetType(), .. argumentTypes], typeof(InterfaceShutdownTests), true);
             var il = adapter.GetILGenerator();
             for (var index = 0; index <= argumentTypes.Length; index++)
                 il.Emit(OpCodes.Ldarg, (short)index);
             il.Emit(OpCodes.Call, method);
             il.Emit(OpCodes.Ret);
-            return adapter.CreateDelegate<T>(this.manager);
+            return adapter.CreateDelegate<T>(owner);
         }
 
         public Action<bool> CreateDetourInvoker(string name)
@@ -907,17 +963,19 @@ public class InterfaceShutdownTests
             {
                 case "DxgiSwapChainPresentDetour":
                     var present = this.BindDetour<Func<nint, uint, uint, int>>(name);
-                    return late => Assert.Equal(7, present(0, 0, late ? 0u : 1u));
+                    return late => Assert.Equal(7, present(this.swapChain.Address, 0, late ? 0u : DXGI.DXGI_PRESENT_TEST));
                 case "ReShadeDxgiSwapChainOnPresentDetour":
                     var reShadePresent = this.BindDetour<Action<nint, uint, nint>>(name);
-                    return late => reShadePresent(0, late ? 0u : 1u, 0);
+                    return late => reShadePresent(this.swapChain.Address, late ? 0u : DXGI.DXGI_PRESENT_TEST, 0);
                 case "AsHookDxgiSwapChainResizeBuffersDetour":
-                case "AsReShadeAddonDxgiSwapChainResizeBuffersDetour":
                     var resize = this.BindDetour<Func<nint, uint, uint, uint, int, uint, int>>(name);
-                    return late => Assert.Equal(7, resize(late ? 0 : this.swapChain, 0, 0, 0, 0, 0));
+                    return _ => Assert.Equal(7, resize(this.swapChain.Address, 0, 0, 0, 0, 0));
                 case "KernelDeviceSwapChainPresentDetour":
                     var kernel = this.BindDetour<Action<nint>>(name);
-                    return _ => kernel(0);
+                    return _ => kernel(1);
+                case "KernelSwapChainResizeDetour":
+                    var gameResize = this.BindDetour<Func<nint, byte>>(name);
+                    return _ => Assert.Equal(7, gameResize(0));
                 case "SetCursorDetour":
                     var cursor = this.BindDetour<Func<nint, nint>>(name);
                     return _ => Assert.Equal((nint)7, cursor(0));
@@ -926,11 +984,25 @@ public class InterfaceShutdownTests
             }
         }
 
-        public void Dispose()
+        public void Dispose() => this.swapChain.Dispose();
+
+        private object FieldOwner(string name) =>
+            typeof(InterfaceManager).GetField(name, PrivateInstance) != null ? this.manager : this.GetDisplayHooks();
+
+        private InterfaceManager.DisplayHooks GetDisplayHooks()
         {
-            Marshal.FreeHGlobal(this.swapChain);
-            Marshal.FreeHGlobal(this.swapChainVTable);
-            GC.KeepAlive(this.getDesc);
+            if (this.displayHooks != null)
+                return this.displayHooks;
+
+            if (this.GetField("getGameTarget") is not Func<(nint, nint, nint)> getTarget)
+            {
+                getTarget = () => (1, this.swapChain.Address, 1);
+                this.SetField("getGameTarget", getTarget);
+                this.SetField("getResizingChain", (Func<nint>)(() => 0));
+            }
+
+            this.SelectDisplayRoute(getTarget().Item2);
+            return this.displayHooks!;
         }
 
         private static T Uninitialized<T>() where T : class
@@ -953,13 +1025,15 @@ public class InterfaceShutdownTests
                 il.Emit(OpCodes.Ldc_I4, returnValue);
                 if (signature.ReturnType == typeof(nint))
                     il.Emit(OpCodes.Conv_I);
+                if (signature.ReturnType == typeof(byte))
+                    il.Emit(OpCodes.Conv_U1);
             }
 
             il.Emit(OpCodes.Ret);
             return method.CreateDelegate(delegateType, action);
         }
 
-        private void SetField(string field, object value) => typeof(InterfaceManager).GetField(field, PrivateInstance)!.SetValue(this.manager, value);
+        public void SetField(string field, object value) => typeof(InterfaceManager).GetField(field, PrivateInstance)!.SetValue(this.manager, value);
     }
 
     private sealed class FrameworkDispatcher : IDisposable

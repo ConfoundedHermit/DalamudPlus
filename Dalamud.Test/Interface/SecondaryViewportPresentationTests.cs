@@ -981,9 +981,12 @@ public partial class SecondaryViewportPresentationTests
 
         public sealed class TestWindow : IDisposable
         {
-            public TestWindow()
+            public TestWindow(bool borderless = false)
             {
-                this.Handle = CreateWindowExW(0, "STATIC", "Dalamud presentation regression", 0, 0, 0, 160, 100, 0, 0, 0, 0);
+                // WindowFromPoint skips static text controls. Use a borderless popup for the desktop color check.
+                const uint popup = 0x80000000u;
+                this.Handle = CreateWindowExW(
+                    0, borderless ? "BUTTON" : "STATIC", "Dalamud presentation regression", borderless ? popup : 0, 0, 0, 160, 100, 0, 0, 0, 0);
                 Assert.NotEqual(nint.Zero, this.Handle);
             }
 
@@ -1006,13 +1009,13 @@ public partial class SecondaryViewportPresentationTests
         }
 
         [DllImport("d3d11.dll")]
-        private static extern int D3D11CreateDeviceAndSwapChain(nint adapter, int driverType, nint software, uint flags, nint featureLevels, uint featureLevelCount, uint version, ref DXGI_SWAP_CHAIN_DESC desc, out nint swapChain, out nint device, out D3D_FEATURE_LEVEL featureLevel, out nint context);
+        internal static extern int D3D11CreateDeviceAndSwapChain(nint adapter, int driverType, nint software, uint flags, nint featureLevels, uint featureLevelCount, uint version, ref DXGI_SWAP_CHAIN_DESC desc, out nint swapChain, out nint device, out D3D_FEATURE_LEVEL featureLevel, out nint context);
 
         [DllImport("ole32.dll")]
-        private static extern int CoInitializeEx(nint reserved, uint flags);
+        internal static extern int CoInitializeEx(nint reserved, uint flags);
 
         [DllImport("ole32.dll")]
-        private static extern void CoUninitialize();
+        internal static extern void CoUninitialize();
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern nint CreateWindowExW(uint exStyle, string className, string title, uint style, int x, int y, int width, int height, nint parent, nint menu, nint instance, nint parameter);

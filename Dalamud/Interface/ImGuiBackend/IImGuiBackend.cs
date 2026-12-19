@@ -44,6 +44,9 @@ internal interface IImGuiBackend : IDisposable
     /// <summary>Gets a value indicating whether the backend confirmed permanent loss of its rendering device.</summary>
     bool IsDeviceLost => false;
 
+    /// <summary>Gets a value indicating whether a replacement target requires a different renderer device.</summary>
+    bool IsTargetIncompatible => false;
+
     /// <summary>Builds the ImGui frame, captures the main snapshot, and draws and presents secondary windows.</summary>
     /// <remarks>
     /// Call on the game thread before the native presentation handoff. A resize can skip the step.

@@ -11,6 +11,7 @@ using TerraFX.Interop.Windows;
 
 namespace Dalamud.Interface.ImGuiBackend.Renderers;
 
+/// <summary>Stores and composites callback layers for display replay fixtures.</summary>
 internal unsafe partial class Dx11Renderer
 {
     // A blur must sample the current scene at its original position in the command stream.

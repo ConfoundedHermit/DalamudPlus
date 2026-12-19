@@ -43,6 +43,7 @@ add_library(Dalamud.Boot SHARED
     hooks.cpp
     ntdll.cpp
     nmd_assembly_impl.cpp
+    reshade_events.cpp
     rewrite_entrypoint.cpp
     rewrite_entrypoint_thunks.asm
     safetyhook_api.cpp

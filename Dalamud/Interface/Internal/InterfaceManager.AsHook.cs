@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.ImGuiBackend.Renderers;
@@ -16,6 +17,8 @@ namespace Dalamud.Interface.Internal;
 /// </summary>
 internal unsafe partial class InterfaceManager
 {
+    private nint pendingDisplayValidation;
+
     // NOTE: Do not use HRESULT as return value type. It appears that .NET marshaller thinks HRESULT needs to be still
     // treated as a type that does not fit into RAX.
 
@@ -76,7 +79,46 @@ internal unsafe partial class InterfaceManager
         DXGI_FORMAT newFormat,
         uint swapChainFlags);
 
-    private void ReShadeDxgiSwapChainOnPresentDetour(
+    private bool MatchesDisplayRoute(DisplayHooks route, IDXGISwapChain* chain) =>
+        route == this.displayHooks && route.IsReady && (nint)chain == route.DisplayChain &&
+        this.getGameTarget().Chain == route.GameChain;
+
+    // A standalone replacement can return before the game's texture field changes. Treat that
+    // field only as an opaque token until GetBuffer identifies it as the live display buffer.
+    private bool ValidateDisplayBuffer((nint Kernel, nint Chain, nint Texture) target, int generation)
+    {
+        if (target.Chain == 0 || target.Texture == 0 || this.displayHooks is not { IsReady: true } route ||
+            route.GameChain != target.Chain || generation != Volatile.Read(ref this.gameTargetGeneration))
+            return false;
+
+        if (!route.MatchesBuffer(target.Texture) || this.getGameTarget() != target)
+            return false;
+
+        using var guard = this.gameTargetLock.EnterScope();
+        if (generation != this.gameTargetGeneration || this.hookCleanupTask != null)
+            return false;
+
+        this.pendingDisplayValidation = 0;
+        return true;
+    }
+
+    private FrameTimingOutcome DrawDisplayPublication(Dx11Win32Backend active, FrameTimingProbe timing)
+    {
+        if (active.IsDeviceLost || active.IsTargetIncompatible)
+            return FrameTimingOutcome.Suspended;
+
+        if (nativePresentDepth != 1 || this.publicationThread != Environment.CurrentManagedThreadId ||
+            !this.pendingDisplayDraw || !this.IsGameFrameCurrent(this.publicationGeneration) ||
+            !this.HasCurrentSnapshot(active, this.publicationKernel))
+            return FrameTimingOutcome.MissingSnapshot;
+
+        this.pendingDisplayDraw = false;
+        return this.DrawPublishedFrame(active, this.publicationKernel, this.publicationGeneration, timing: timing, display: true);
+    }
+
+    private void HandleLegacyPresent(
+        DisplayHooks route,
+        ReShadeDxgiSwapChainPresentDelegate original,
         ReShadeDxgiSwapChain* swapChain,
         uint flags,
         DXGI_PRESENT_PARAMETERS* presentParams)
@@ -87,11 +129,22 @@ internal unsafe partial class InterfaceManager
         try
         {
             using var callback = this.callbackLifetime.Enter();
-            var original = callback.IsTracked ? this.reShadeDxgiSwapChainPresentHook!.Original : this.reShadeDxgiSwapChainPresentFallback!;
-
-            var overlayOutcome = callback.CanUseBackend
-                ? this.RenderTimedDalamudDraw(swapChain->AsIDxgiSwapChain(), flags, timing, ref target)
-                : FrameTimingOutcome.Shutdown;
+            var overlayOutcome = FrameTimingOutcome.Shutdown;
+            if (callback.CanUseBackend)
+            {
+                try
+                {
+                    // The verified game path uses ordinary Present. Forward other regions untouched.
+                    overlayOutcome = presentParams == null
+                                         ? this.RenderTimedDalamudDraw(swapChain->AsIDxgiSwapChain(), flags, timing, ref target, route)
+                                         : FrameTimingOutcome.Skipped;
+                }
+                catch (Exception ex)
+                {
+                    overlayOutcome = FrameTimingOutcome.Failed;
+                    Log.Error(ex, "Failed to draw before ReShade effects");
+                }
+            }
 
             // ReShade owns the system Present call. Time its handler as a separate boundary.
             using var continuation = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.LegacyReShadeContinuation), target);
@@ -106,7 +159,8 @@ internal unsafe partial class InterfaceManager
         }
     }
 
-    private int DxgiSwapChainPresentDetour(IDXGISwapChain* swapChain, uint syncInterval, uint flags)
+    private int HandleDisplayPresent(
+        DisplayHooks route, DxgiSwapChainPresentDelegate original, IDXGISwapChain* swapChain, uint syncInterval, uint flags)
     {
         var timing = FrameTimingRecorder.Instance.Begin(FrameTimingSource.DxgiPresent, FrameTimingSpan.OverlayCallback, out _);
         var target = FrameTimingTarget.Unknown;
@@ -114,11 +168,21 @@ internal unsafe partial class InterfaceManager
         try
         {
             using var callback = this.callbackLifetime.Enter();
-            var original = callback.IsTracked ? this.dxgiSwapChainPresentHook!.Original : this.dxgiSwapChainPresentFallback!;
 
-            var overlayOutcome = callback.CanUseBackend
-                ? this.RenderTimedDalamudDraw(swapChain, flags, timing, ref target)
-                : FrameTimingOutcome.Shutdown;
+            var overlayOutcome = FrameTimingOutcome.Shutdown;
+            if (callback.CanUseBackend)
+            {
+                try
+                {
+                    overlayOutcome = this.RenderTimedDalamudDraw(swapChain, flags, timing, ref target, route);
+                }
+                catch (Exception ex)
+                {
+                    // A failed first acquisition must still forward this call and allow a later retry.
+                    overlayOutcome = FrameTimingOutcome.Failed;
+                    Log.Error(ex, "Failed to draw before DXGI Present");
+                }
+            }
 
             using var continuation = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.DxgiNativePresent), target);
             var status = original(swapChain, syncInterval, flags);
@@ -142,7 +206,9 @@ internal unsafe partial class InterfaceManager
         }
     }
 
-    private int AsHookDxgiSwapChainResizeBuffersDetour(
+    private int HandleDisplayResize(
+        DisplayHooks route,
+        ResizeBuffersDelegate original,
         IDXGISwapChain* swapChain,
         uint bufferCount,
         uint width,
@@ -151,29 +217,79 @@ internal unsafe partial class InterfaceManager
         uint swapChainFlags)
     {
         using var callback = this.callbackLifetime.Enter();
-        var original = callback.IsTracked ? this.dxgiSwapChainResizeBuffersHook!.Original : this.dxgiSwapChainResizeBuffersFallback!;
-        if (!callback.CanUseBackend || !SwapChainHelper.IsGameDeviceSwapChain(swapChain))
+        // Kernel resize normally owns this transaction, including the one plugin notification.
+        // A standalone resize can also reach us, for example from middleware on the same interface.
+        if (!callback.CanUseBackend || Volatile.Read(ref this.gameResizeCount) != 0 ||
+            !this.MatchesDisplayRoute(route, swapChain))
             return original(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
 
-#if DEBUG
-        Log.Verbose(
-            $"Calling resizebuffers swap@{(nint)swapChain:X}{bufferCount} {width} {height} {newFormat} {swapChainFlags}");
-#endif
+        var active = this.backend as Dx11Win32Backend;
+        IDisposable? scope = null;
+        int generation;
+        using (this.gameTargetLock.EnterScope())
+        {
+            Interlocked.Increment(ref this.gameResizeCount);
+            generation = Interlocked.Increment(ref this.gameTargetGeneration);
+            this.pendingDisplayValidation = route.GameChain;
+        }
 
-        // Keep resize exclusion active through native reallocation and nested middleware callbacks.
-        var activeBackend = this.backend;
-        using var resize = activeBackend?.BeginResize();
-        this.ResizeBuffers?.InvokeSafely();
+        try
+        {
+            try
+            {
+                if (active?.IsSnapshotLockHeld == true)
+                {
+                    active.InvalidateGameTarget();
+                }
+                else
+                {
+                    using (this.gameAcquisitionLock.EnterScope())
+                        active = this.backend as Dx11Win32Backend;
+                    scope = active?.BeginResize();
+                    this.ResizeBuffers?.InvokeSafely();
+                    active?.OnPreResize();
+                }
+            }
+            catch (Exception ex)
+            {
+                active?.InvalidateGameTarget();
+                Log.Error(ex, "Failed to prepare for display resize");
+            }
 
-        activeBackend?.OnPreResize();
+            var result = original(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
+            if (scope != null && active != null && generation == Volatile.Read(ref this.gameTargetGeneration))
+            {
+                try
+                {
+                    // Even a failed call can leave a valid buffer. Never use requested dimensions or
+                    // dereference an old kernel field while the game has yet to publish its replacement.
+                    using var acquisition = this.gameAcquisitionLock.EnterScope();
+                    var live = this.getGameTarget();
+                    if (this.ValidateDisplayBuffer(live, generation))
+                        active.TryUpdateGameTarget((IDXGISwapChain*)live.Chain, (ID3D11Texture2D*)live.Texture);
+                }
+                catch (Exception ex)
+                {
+                    active.InvalidateGameTarget();
+                    Log.Error(ex, "Failed to validate the display target after resize");
+                }
+            }
 
-        var ret = original(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
-        if (ret == DXGI.DXGI_ERROR_INVALID_CALL)
-            Log.Error("invalid call to resizeBuffers");
+            return result;
+        }
+        finally
+        {
+            try
+            {
+                scope?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Failed to close the display resize scope");
+            }
 
-        activeBackend?.OnPostResize((int)width, (int)height);
-
-        return ret;
+            Interlocked.Decrement(ref this.gameResizeCount);
+        }
     }
 
     /// <summary>Represents <c>DXGISwapChain</c> in ReShade.</summary>

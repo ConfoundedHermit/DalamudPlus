@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Internal;
@@ -19,8 +20,9 @@ internal sealed unsafe partial class DrawListTextureWrap
 {
     /// <summary>The renderer.</summary>
     [ServiceManager.EarlyLoadedService]
-    internal sealed class Renderer : IInternalDisposableService
+    internal sealed class Renderer : IInternalAsyncDisposableService
     {
+        private readonly DrawLifetime lifetime;
         private ComPtr<ID3D11Device> device;
         private ComPtr<ID3D11DeviceContext> deviceContext;
 
@@ -44,15 +46,19 @@ internal sealed unsafe partial class DrawListTextureWrap
         private int vertexBufferSize;
         private int indexBufferSize;
 
-        [ServiceManager.ServiceConstructor]
-        private Renderer(InterfaceManager.InterfaceManagerWithScene iwms)
+        /// <summary>Initializes a new instance of the <see cref="Renderer"/> class.</summary>
+        /// <param name="device">The device that owns offscreen render targets.</param>
+        internal Renderer(nint device)
         {
+            ArgumentNullException.ThrowIfNull((void*)device);
+            this.lifetime = new(this.ReleaseUnmanagedResources);
             try
             {
-                this.device = new((ID3D11Device*)iwms.Manager.Backend!.DeviceHandle);
+                this.device = new((ID3D11Device*)device);
                 fixed (ID3D11DeviceContext** p = &this.deviceContext.GetPinnableReference())
                     this.device.Get()->GetImmediateContext(p);
-                this.deviceContext.Get()->AddRef();
+                if (this.deviceContext.IsEmpty())
+                    throw new InvalidOperationException("The offscreen renderer requires an immediate context.");
 
                 this.Setup();
             }
@@ -63,22 +69,50 @@ internal sealed unsafe partial class DrawListTextureWrap
             }
         }
 
+        [ServiceManager.ServiceConstructor]
+        private Renderer(InterfaceManager.InterfaceManagerWithScene iwms)
+            : this(iwms.Manager.Backend!.DeviceHandle)
+        {
+        }
+
         /// <summary>Finalizes an instance of the <see cref="Renderer"/> class.</summary>
         ~Renderer() => this.ReleaseUnmanagedResources();
 
         /// <inheritdoc/>
-        public void DisposeService() => this.ReleaseUnmanagedResources();
+        public Task DisposeServiceAsync()
+        {
+            var stopped = this.lifetime.Stop();
+            GC.SuppressFinalize(this);
+            return stopped;
+        }
 
-        /// <summary>Renders draw data.</summary>
-        /// <param name="prtv">The render target.</param>
-        /// <param name="drawData">Pointer to the draw data.</param>
-        public void RenderDrawData(ID3D11RenderTargetView* prtv, ImDrawDataPtr drawData)
+        /// <summary>Composites in premultiplied alpha and converts to the exposed straight-alpha texture.</summary>
+        /// <param name="target">The admitted draw target.</param>
+        /// <param name="drawData">The draw data to render.</param>
+        /// <param name="clearColor">The requested straight-alpha clear color.</param>
+        public void Draw(DrawListTextureWrap target, ImDrawDataPtr drawData, Vector4 clearColor)
         {
             ThreadSafety.AssertMainThread();
-
-            if (drawData.DisplaySize.X <= 0 || drawData.DisplaySize.Y <= 0
-                || !drawData.Valid || drawData.CmdListsCount < 1)
+            using var draw = this.lifetime.Enter();
+            if (!draw.Admitted)
                 return;
+
+            var graphics = target.graphics;
+            graphics.CheckDevice(this.device.Get());
+            if (graphics.Context != this.deviceContext.Get())
+                throw new InvalidOperationException("The renderer and draw target use different immediate contexts.");
+
+            using var guard = graphics.Lock();
+            graphics.Device->GetDeviceRemovedReason().ThrowOnError();
+            var premultiplied = clearColor * new Vector4(clearColor.W, clearColor.W, clearColor.W, 1);
+            graphics.Context->ClearRenderTargetView(target.rtvPremultiplied.Get(), (float*)&premultiplied);
+            using var state = graphics.Backup();
+            this.RenderDrawData(target.rtvPremultiplied.Get(), drawData);
+            this.MakeStraight(target.srvPremultiplied.Get(), target.rtv.Get());
+        }
+
+        private void RenderDrawData(ID3D11RenderTargetView* prtv, ImDrawDataPtr drawData)
+        {
             var cmdLists = new Span<ImDrawListPtr>(drawData.CmdLists, drawData.CmdListsCount);
 
             // Create and grow vertex/index buffers if needed
@@ -113,22 +147,24 @@ internal sealed unsafe partial class DrawListTextureWrap
             }
 
             // Upload vertex/index data into a single contiguous GPU buffer
+            var vertexData = default(D3D11_MAPPED_SUBRESOURCE);
+            var indexData = default(D3D11_MAPPED_SUBRESOURCE);
+            var indexMapped = false;
+            this.deviceContext.Get()->Map(
+                (ID3D11Resource*)this.drawToPremulVertexBuffer.Get(),
+                0,
+                D3D11_MAP.D3D11_MAP_WRITE_DISCARD,
+                0,
+                &vertexData).ThrowOnError();
             try
             {
-                var vertexData = default(D3D11_MAPPED_SUBRESOURCE);
-                var indexData = default(D3D11_MAPPED_SUBRESOURCE);
-                this.deviceContext.Get()->Map(
-                    (ID3D11Resource*)this.drawToPremulVertexBuffer.Get(),
-                    0,
-                    D3D11_MAP.D3D11_MAP_WRITE_DISCARD,
-                    0,
-                    &vertexData).ThrowOnError();
                 this.deviceContext.Get()->Map(
                     (ID3D11Resource*)this.drawToPremulIndexBuffer.Get(),
                     0,
                     D3D11_MAP.D3D11_MAP_WRITE_DISCARD,
                     0,
                     &indexData).ThrowOnError();
+                indexMapped = true;
 
                 var targetVertices = new Span<ImDrawVert>(vertexData.pData, this.vertexBufferSize);
                 var targetIndices = new Span<ushort>(indexData.pData, this.indexBufferSize);
@@ -147,21 +183,22 @@ internal sealed unsafe partial class DrawListTextureWrap
             finally
             {
                 this.deviceContext.Get()->Unmap((ID3D11Resource*)this.drawToPremulVertexBuffer.Get(), 0);
-                this.deviceContext.Get()->Unmap((ID3D11Resource*)this.drawToPremulIndexBuffer.Get(), 0);
+                if (indexMapped)
+                    this.deviceContext.Get()->Unmap((ID3D11Resource*)this.drawToPremulIndexBuffer.Get(), 0);
             }
 
             // Setup orthographic projection matrix into our constant buffer.
             // Our visible imgui space lies from DisplayPos (LT) to DisplayPos+DisplaySize (RB).
             // DisplayPos is (0,0) for single viewport apps.
+            var data = default(D3D11_MAPPED_SUBRESOURCE);
+            this.deviceContext.Get()->Map(
+                (ID3D11Resource*)this.drawToPremulVertexConstantBuffer.Get(),
+                0,
+                D3D11_MAP.D3D11_MAP_WRITE_DISCARD,
+                0,
+                &data).ThrowOnError();
             try
             {
-                var data = default(D3D11_MAPPED_SUBRESOURCE);
-                this.deviceContext.Get()->Map(
-                    (ID3D11Resource*)this.drawToPremulVertexConstantBuffer.Get(),
-                    0,
-                    D3D11_MAP.D3D11_MAP_WRITE_DISCARD,
-                    0,
-                    &data).ThrowOnError();
                 ref var xform = ref *(TransformationBuffer*)data.pData;
                 xform.View =
                     Matrix4x4.CreateOrthographicOffCenter(
@@ -260,7 +297,7 @@ internal sealed unsafe partial class DrawListTextureWrap
         /// <summary>Renders draw data.</summary>
         /// <param name="psrv">The pointer to a Texture2D SRV to read premultiplied data from.</param>
         /// <param name="prtv">The pointer to a Texture2D RTV to write straightened data.</param>
-        public void MakeStraight(ID3D11ShaderResourceView* psrv, ID3D11RenderTargetView* prtv)
+        private void MakeStraight(ID3D11ShaderResourceView* psrv, ID3D11RenderTargetView* prtv)
         {
             ThreadSafety.AssertMainThread();
 
@@ -319,13 +356,13 @@ internal sealed unsafe partial class DrawListTextureWrap
             if (this.drawToPremulVertexShader.IsEmpty() || this.drawToPremulInputLayout.IsEmpty())
             {
                 using var stream = assembly.GetManifestResourceStream($"{rendererName}.DrawToPremul.vs.bin")!;
-                var array = ArrayPool<byte>.Shared.Rent((int)stream.Length);
-                stream.ReadExactly(array, 0, (int)stream.Length);
+                using var array = MemoryPool<byte>.Shared.Rent((int)stream.Length);
+                stream.ReadExactly(array.Memory.Span[..(int)stream.Length]);
 
                 using var tempShader = default(ComPtr<ID3D11VertexShader>);
                 using var tempInputLayout = default(ComPtr<ID3D11InputLayout>);
 
-                fixed (byte* pArray = array)
+                fixed (byte* pArray = array.Memory.Span)
                 fixed (void* pszPosition = "POSITION"u8)
                 fixed (void* pszTexCoord = "TEXCOORD"u8)
                 fixed (void* pszColor = "COLOR"u8)
@@ -366,8 +403,6 @@ internal sealed unsafe partial class DrawListTextureWrap
                         .ThrowOnError();
                 }
 
-                ArrayPool<byte>.Shared.Return(array);
-
                 tempShader.Swap(ref this.drawToPremulVertexShader);
                 tempInputLayout.Swap(ref this.drawToPremulInputLayout);
             }
@@ -375,17 +410,15 @@ internal sealed unsafe partial class DrawListTextureWrap
             if (this.drawToPremulPixelShader.IsEmpty())
             {
                 using var stream = assembly.GetManifestResourceStream($"{rendererName}.DrawToPremul.ps.bin")!;
-                var array = ArrayPool<byte>.Shared.Rent((int)stream.Length);
-                stream.ReadExactly(array, 0, (int)stream.Length);
+                using var array = MemoryPool<byte>.Shared.Rent((int)stream.Length);
+                stream.ReadExactly(array.Memory.Span[..(int)stream.Length]);
 
                 using var tmp = default(ComPtr<ID3D11PixelShader>);
-                fixed (byte* pArray = array)
+                fixed (byte* pArray = array.Memory.Span)
                 {
                     this.device.Get()->CreatePixelShader(pArray, (nuint)stream.Length, null, tmp.GetAddressOf())
                         .ThrowOnError();
                 }
-
-                ArrayPool<byte>.Shared.Return(array);
 
                 tmp.Swap(ref this.drawToPremulPixelShader);
             }
@@ -393,13 +426,13 @@ internal sealed unsafe partial class DrawListTextureWrap
             if (this.makeStraightVertexShader.IsEmpty() || this.makeStraightInputLayout.IsEmpty())
             {
                 using var stream = assembly.GetManifestResourceStream($"{rendererName}.MakeStraight.vs.bin")!;
-                var array = ArrayPool<byte>.Shared.Rent((int)stream.Length);
-                stream.ReadExactly(array, 0, (int)stream.Length);
+                using var array = MemoryPool<byte>.Shared.Rent((int)stream.Length);
+                stream.ReadExactly(array.Memory.Span[..(int)stream.Length]);
 
                 using var tempShader = default(ComPtr<ID3D11VertexShader>);
                 using var tempInputLayout = default(ComPtr<ID3D11InputLayout>);
 
-                fixed (byte* pArray = array)
+                fixed (byte* pArray = array.Memory.Span)
                 fixed (void* pszPosition = "POSITION"u8)
                 {
                     this.device.Get()->CreateVertexShader(
@@ -426,8 +459,6 @@ internal sealed unsafe partial class DrawListTextureWrap
                         .ThrowOnError();
                 }
 
-                ArrayPool<byte>.Shared.Return(array);
-
                 tempShader.Swap(ref this.makeStraightVertexShader);
                 tempInputLayout.Swap(ref this.makeStraightInputLayout);
             }
@@ -435,17 +466,15 @@ internal sealed unsafe partial class DrawListTextureWrap
             if (this.makeStraightPixelShader.IsEmpty())
             {
                 using var stream = assembly.GetManifestResourceStream($"{rendererName}.MakeStraight.ps.bin")!;
-                var array = ArrayPool<byte>.Shared.Rent((int)stream.Length);
-                stream.ReadExactly(array, 0, (int)stream.Length);
+                using var array = MemoryPool<byte>.Shared.Rent((int)stream.Length);
+                stream.ReadExactly(array.Memory.Span[..(int)stream.Length]);
 
                 using var tmp = default(ComPtr<ID3D11PixelShader>);
-                fixed (byte* pArray = array)
+                fixed (byte* pArray = array.Memory.Span)
                 {
                     this.device.Get()->CreatePixelShader(pArray, (nuint)stream.Length, null, tmp.GetAddressOf())
                         .ThrowOnError();
                 }
-
-                ArrayPool<byte>.Shared.Return(array);
 
                 tmp.Swap(ref this.makeStraightPixelShader);
             }
@@ -568,14 +597,14 @@ internal sealed unsafe partial class DrawListTextureWrap
 
         private void ReleaseUnmanagedResources()
         {
-            this.device.Reset();
-            this.deviceContext.Reset();
             this.drawToPremulVertexShader.Reset();
             this.drawToPremulPixelShader.Reset();
             this.drawToPremulInputLayout.Reset();
             this.makeStraightVertexShader.Reset();
             this.makeStraightPixelShader.Reset();
             this.makeStraightInputLayout.Reset();
+            this.makeStraightVertexBuffer.Reset();
+            this.makeStraightIndexBuffer.Reset();
             this.samplerState.Reset();
             this.drawToPremulVertexConstantBuffer.Reset();
             this.blendState.Reset();
@@ -583,6 +612,8 @@ internal sealed unsafe partial class DrawListTextureWrap
             this.depthStencilState.Reset();
             this.drawToPremulVertexBuffer.Reset();
             this.drawToPremulIndexBuffer.Reset();
+            this.deviceContext.Reset();
+            this.device.Reset();
         }
 
         [StructLayout(LayoutKind.Sequential)]

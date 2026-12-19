@@ -47,6 +47,10 @@ internal class HookManager : IInternalDisposableService
     /// </summary>
     internal static ConcurrentDictionary<IntPtr, Unhooker> Unhookers { get; } = new();
 
+    /// <summary>Gets temporary native targets whose trampolines cannot outlive their owner.</summary>
+    /// <remarks>Access only under <see cref="HookEnableSyncRoot"/>.</remarks>
+    internal static HashSet<nint> TemporaryTargets { get; } = [];
+
     /// <summary>
     /// Gets a static dictionary of the number of hooks on a given address.
     /// </summary>
@@ -104,6 +108,9 @@ internal class HookManager : IInternalDisposableService
     /// </remarks>
     internal static void ThrowIfDuplicateDetour(IntPtr address, Delegate detour)
     {
+        if (TemporaryTargets.Contains(address))
+            throw new InvalidOperationException("Cannot chain a hook to a temporary presentation target.");
+
         var callbacks = detour.GetInvocationList();
         foreach (var existing in TrackedHooks.Values)
         {
@@ -150,8 +157,14 @@ internal class HookManager : IInternalDisposableService
     /// <returns>The address referenced by the jmp.</returns>
     internal static IntPtr FollowJmp(IntPtr address)
     {
+        using var guard = HookEnableSyncRoot.EnterScope();
         while (true)
         {
+            // A temporary target deliberately has no global byte backup. Following its jump
+            // would let a later hook retain a trampoline past the lifetime of its module.
+            if (TemporaryTargets.Contains(address))
+                throw new InvalidOperationException("Cannot resolve a jump through a temporary presentation target.");
+
             var hasOtherHooks = HookManager.Unhookers.ContainsKey(address);
             if (hasOtherHooks)
             {

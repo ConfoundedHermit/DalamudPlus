@@ -213,6 +213,9 @@ public sealed class FrameTimingPluginTests : IDisposable
             worker.Start();
             Assert.True(entered.Wait(Limit, TestContext.Current.CancellationToken));
             progress();
+            // Freeze has an exclusive cutoff. A return stamped on the stop tick would still appear open.
+            var completed = Recorder.CaptureNow;
+            Assert.True(SpinWait.SpinUntil(() => Recorder.CaptureNow > completed, Limit));
             var frozen = Stop();
             Assert.Null(Recorder.AutomaticExport?.Error);
             var saved = FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken).Capture.Details!;

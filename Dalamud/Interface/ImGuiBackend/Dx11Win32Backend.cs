@@ -7,9 +7,11 @@ using Dalamud.Bindings.ImGuizmo;
 using Dalamud.Bindings.ImPlot;
 using Dalamud.Interface.ImGuiBackend.Delegates;
 using Dalamud.Interface.ImGuiBackend.Helpers;
+using Dalamud.Interface.ImGuiBackend.Helpers.D3D11;
 using Dalamud.Interface.ImGuiBackend.InputHandler;
 using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Interface.Internal;
+using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Utility;
 using Dalamud.Utility.Timing;
 
@@ -27,7 +29,7 @@ namespace Dalamud.Interface.ImGuiBackend;
     "StyleCop.CSharp.LayoutRules",
     "SA1519:Braces should not be omitted from multi-line child statement",
     Justification = "Multiple fixed/using scopes")]
-internal sealed unsafe class Dx11Win32Backend : IWin32Backend
+internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
 {
     private static int nextGuardId;
     private readonly uint guardId = unchecked((uint)Interlocked.Increment(ref nextGuardId));
@@ -35,7 +37,6 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private readonly Win32InputHandler imguiInput;
     private readonly bool enableMultithreadProtection;
 #if DEBUG
-    // Reproduce the game-thread capture path without changing D3D11 context protection.
     private readonly bool forceGameThreadCallbackCapture =
         Environment.GetEnvironmentVariable("DALAMUD_FORCE_GAME_THREAD_CALLBACK_CAPTURE") == "1";
 #endif
@@ -51,6 +52,8 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private readonly Lock renderLock = new();
     private readonly ReaderWriterLockSlim drawDataLock = new(LockRecursionPolicy.NoRecursion);
     private readonly DrawDataSnapshot snapshot = new();
+    private readonly ImGuiContextPtr previousImGuiContext;
+    private readonly ImPlotContextPtr previousImPlotContext;
     private int renderDepth;
 
     // Owned native contexts and initialized companion bindings.
@@ -61,7 +64,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private bool disposed;
 
     // Protected by drawDataLock. Timing metadata belongs to the same published draw data.
-    private bool hasSnapshot;
+    private volatile bool hasSnapshot;
     private bool checkFirstReplay;
     private FrameTimingSnapshot snapshotTiming;
     private long capturePublicationId;
@@ -79,7 +82,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
     // Retain the input interface for presentation-target identity checks, even when drawing uses a peeled chain.
     private ComPtr<IDXGISwapChain> swapChainPossiblyWrapped;
-    // Separately retained and ReShade-peeled interface used to acquire drawing resources.
+    // The game route keeps only the unmodified chain for window/description queries.
     private ComPtr<IDXGISwapChain> swapChain;
     private ComPtr<ID3D11Device> device;
     private ComPtr<ID3D11DeviceContext> deviceContext;
@@ -98,20 +101,59 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     /// <param name="swapChain">The pointer to an instance of <see cref="IDXGISwapChain"/>. The reference is copied.</param>
     /// <param name="enableMultithreadProtection">Whether NvPresent participation requires automatic context protection.</param>
     public Dx11Win32Backend(IDXGISwapChain* swapChain, bool enableMultithreadProtection)
+        : this(swapChain, enableMultithreadProtection, null, null)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="Dx11Win32Backend"/> class.</summary>
+    /// <param name="swapChain">The current game chain, retained for window queries.</param>
+    /// <param name="enableMultithreadProtection">Whether to request automatic protection.</param>
+    /// <param name="gameTexture">The current game back buffer. Only legacy display fixtures omit it.</param>
+    /// <param name="getGameTarget">Reads live game pointers under target lifetime protection.</param>
+    internal Dx11Win32Backend(
+        IDXGISwapChain* swapChain,
+        bool enableMultithreadProtection,
+        ID3D11Texture2D* gameTexture,
+        Func<(nint Kernel, nint Chain, nint Texture)>? getGameTarget = null)
     {
         this.enableMultithreadProtection = enableMultithreadProtection;
-        var previousImGuiContext = default(ImGuiContextPtr);
-        var previousImPlotContext = default(ImPlotContextPtr);
         try
         {
-            this.swapChainPossiblyWrapped = new(swapChain);
-            this.swapChain = new(swapChain);
-            fixed (ComPtr<IDXGISwapChain>* ppSwapChain = &this.swapChain)
-                ReShadePeeler.PeelSwapChain(ppSwapChain);
+            if (swapChain is null || (gameTexture is null && getGameTarget != null))
+                throw new InvalidOperationException("The game presentation target is unavailable.");
 
-            fixed (Guid* guid = &IID.IID_ID3D11Device)
-            fixed (ID3D11Device** pp = &this.device.GetPinnableReference())
-                this.swapChain.Get()->GetDevice(guid, (void**)pp).ThrowOnError();
+            this.swapChain = new(swapChain);
+            var gameTargetDescriptor = default(D3D11_TEXTURE2D_DESC);
+            if (gameTexture is not null)
+            {
+                this.getGameTarget = getGameTarget ?? SwapChainHelper.GetGameTarget;
+                var live = this.getGameTarget();
+                if (live.Chain != (nint)swapChain || live.Texture != (nint)gameTexture)
+                    throw new OperationCanceledException("The game presentation target changed during acquisition.");
+
+                using var texture = new ComPtr<ID3D11Texture2D>((ID3D11Texture2D*)live.Texture);
+                if (!TryDescribeGameTexture(texture, out gameTargetDescriptor))
+                    throw new InvalidOperationException("The game back buffer is not a drawable 2D texture.");
+
+                fixed (ID3D11Device** pp = &this.device.GetPinnableReference())
+                    texture.Get()->GetDevice(pp);
+                if (this.device.IsEmpty())
+                    throw new InvalidOperationException("The game texture has no D3D11 device.");
+
+                CreateGameView(this.Device, texture).ThrowOnError();
+                this.gameTextureId = (nint)gameTexture;
+                this.gameFormat = gameTargetDescriptor.Format;
+            }
+            else
+            {
+                this.swapChainPossiblyWrapped = new(swapChain);
+                fixed (ComPtr<IDXGISwapChain>* ppSwapChain = &this.swapChain)
+                    ReShadePeeler.PeelSwapChain(ppSwapChain);
+
+                fixed (Guid* guid = &IID.IID_ID3D11Device)
+                fixed (ID3D11Device** pp = &this.device.GetPinnableReference())
+                    this.swapChain.Get()->GetDevice(guid, (void**)pp).ThrowOnError();
+            }
 
             fixed (ID3D11DeviceContext** pp = &this.deviceContext.GetPinnableReference())
                 this.device.Get()->GetImmediateContext(pp);
@@ -140,53 +182,47 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             }
 
             using var buffer = default(ComPtr<ID3D11Resource>);
-            fixed (Guid* guid = &IID.IID_ID3D11Resource)
-                this.swapChain.Get()->GetBuffer(0, guid, (void**)buffer.GetAddressOf()).ThrowOnError();
+            if (!this.IsGameBackend)
+            {
+                fixed (Guid* guid = &IID.IID_ID3D11Resource)
+                    this.swapChain.Get()->GetBuffer(0, guid, (void**)buffer.GetAddressOf()).ThrowOnError();
+            }
 
             var desc = default(DXGI_SWAP_CHAIN_DESC);
             this.swapChain.Get()->GetDesc(&desc).ThrowOnError();
-            this.targetWidth = (int)desc.BufferDesc.Width;
-            this.targetHeight = (int)desc.BufferDesc.Height;
+            this.targetWidth = (int)(this.IsGameBackend ? gameTargetDescriptor.Width : desc.BufferDesc.Width);
+            this.targetHeight = (int)(this.IsGameBackend ? gameTargetDescriptor.Height : desc.BufferDesc.Height);
             this.WindowHandle = desc.OutputWindow;
+            if (this.IsGameBackend && this.WindowHandle == nint.Zero)
+                throw new InvalidOperationException("The game chain has no output window.");
 
             // Successful construction leaves these contexts current; rollback restores the previous ones.
-            previousImGuiContext = ImGui.GetCurrentContext();
+            this.previousImGuiContext = ImGui.GetCurrentContext();
             this.imguiContext = ImGui.CreateContext();
             ImGui.SetCurrentContext(this.imguiContext);
             ImGuizmo.SetImGuiContext(this.imguiContext);
             this.imguizmoContextSet = true;
             ImPlot.SetImGuiContext(this.imguiContext);
             this.implotImGuiContextSet = true;
-            previousImPlotContext = ImPlot.GetCurrentContext();
+            this.previousImPlotContext = ImPlot.GetCurrentContext();
             this.implotContext = ImPlot.CreateContext();
             ImPlot.SetCurrentContext(this.implotContext);
 
             ImGui.GetIO().ConfigFlags |= ImGuiConfigFlags.DockingEnable | ImGuiConfigFlags.ViewportsEnable;
 
-            this.imguiRenderer = new(this.SwapChain, this.Device, this.DeviceContext);
+            this.imguiRenderer = new(this.SwapChain, this.Device, this.DeviceContext, this.IsGameBackend ? gameTargetDescriptor : null);
             this.imguiInput = new(this.WindowHandle);
         }
         catch
         {
-            var restoreImGuiContext = this.imguiContext.Handle is not null;
-            var restoreImPlotContext = this.implotContext.Handle is not null;
             try
             {
-                this.Dispose();
+                this.DisposeUnpublished();
             }
             catch (Exception exception)
             {
                 // Preserve the initialization exception if rollback also fails.
                 Log.Error(exception, "Error cleaning up a partially initialized ImGui backend.");
-            }
-            finally
-            {
-                // Suppress finalizer retries even if synchronous rollback failed.
-                GC.SuppressFinalize(this);
-                if (restoreImPlotContext)
-                    ImPlot.SetCurrentContext(previousImPlotContext);
-                if (restoreImGuiContext)
-                    this.SetCurrentImGuiContext(previousImGuiContext);
             }
 
             throw;
@@ -212,6 +248,9 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
     /// <summary>Raised once on the game thread before retiring frames on a lost device.</summary>
     internal event Action<int>? RendererDeviceLost;
+
+    /// <summary>Raised on the game thread if a replacement requires a different renderer device.</summary>
+    internal event Action? TargetIncompatible;
 
     /// <inheritdoc/>
     public bool UpdateCursor
@@ -282,7 +321,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     public FrameTimingOutcome Step(FrameTimingProbe probe) => this.MeasureStep(probe.Begin(FrameTimingSpan.Step));
 
     /// <inheritdoc/>
-    public void Render() => this.MeasureRender(FrameTimingRecorder.Instance.Begin(FrameTimingSpan.MainRender, out _));
+    public void Render() => this.RenderGameFrame();
 
     /// <inheritdoc/>
     public FrameTimingOutcome Render(FrameTimingProbe probe) => this.MeasureRender(probe.Begin(FrameTimingSpan.MainRender));
@@ -332,6 +371,8 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     {
         using var deviceLock = new DeviceLock(this);
         using var writer = new SnapshotLock(this, write: true);
+        if (this.IsGameBackend)
+            this.InvalidateGameTarget();
         this.imguiRenderer.OnPreResize();
     }
 
@@ -353,15 +394,45 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
     /// <inheritdoc/>
     public bool IsAttachedToPresentationTarget(nint targetHandle) =>
-        AreIUnknownEqual(this.swapChain.Get(), (IUnknown*)targetHandle) == true
-        || AreIUnknownEqual(this.swapChainPossiblyWrapped.Get(), (IUnknown*)targetHandle) == true;
+        this.IsGameBackend
+            ? targetHandle != 0 && (nint)this.SwapChain == targetHandle
+            : AreIUnknownEqual(this.swapChain.Get(), (IUnknown*)targetHandle) == true
+              || AreIUnknownEqual(this.swapChainPossiblyWrapped.Get(), (IUnknown*)targetHandle) == true;
 
     /// <inheritdoc/>
     public bool IsMainViewportFullScreen()
     {
-        BOOL fullscreen;
-        this.swapChain.Get()->GetFullscreenState(&fullscreen, null);
-        return fullscreen;
+        // Step queries the window before it owns the snapshot writer. Keep the old
+        // chain alive through this query even if replacement publishes a new one.
+        using var chain = this.AcquireWindowChain();
+        BOOL fullscreen = default;
+        return chain.IsEmpty() || chain.Get()->GetFullscreenState(&fullscreen, null).FAILED || fullscreen;
+    }
+
+    /// <summary>Draws once with an independent timing span and returns the outcome to the game route.</summary>
+    /// <param name="admission">Optional event reservation to consume inside the snapshot reader.</param>
+    /// <param name="generation">Game generation assigned to this publication.</param>
+    /// <returns>The outcome of this draw attempt.</returns>
+    internal FrameTimingOutcome RenderGameFrame(ReShadeEventAdmission? admission = null, int generation = 0) =>
+        this.MeasureRender(FrameTimingRecorder.Instance.Begin(FrameTimingSpan.MainRender, out _), admission, generation);
+
+    /// <summary>Releases an unpublished backend and restores the caller's current contexts on the owner thread.</summary>
+    internal void DisposeUnpublished()
+    {
+        var restoreImGuiContext = this.imguiContext.Handle is not null;
+        var restoreImPlotContext = this.implotContext.Handle is not null;
+        try
+        {
+            this.Dispose();
+        }
+        finally
+        {
+            GC.SuppressFinalize(this);
+            if (restoreImPlotContext)
+                ImPlot.SetCurrentContext(this.previousImPlotContext);
+            if (restoreImGuiContext)
+                this.SetCurrentImGuiContext(this.previousImGuiContext);
+        }
     }
 
     /// <summary>Records the first device-loss return from display Present for this backend.</summary>
@@ -507,14 +578,14 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
     private bool TryReadViewportBackBufferCore(uint viewportId, Action<nint> reader)
     {
-        if (this.IsDeviceLost || this.IsResizeInProgress)
+        if (this.RenderingSuspended)
             return false;
 
         using (new DeviceLock(this))
         using (new FrameTimingRenderLock(this.renderLock, ref this.renderDepth, this.guardId))
         using (new SnapshotLock(this, write: false))
         {
-            if (this.IsDeviceLost || this.IsResizeInProgress)
+            if (this.RenderingSuspended)
                 return false;
 
             // The surrounding presentation/framework transaction excludes live ImGui platform mutations.
@@ -525,9 +596,11 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
                 if (viewport.ID != viewportId)
                     continue;
 
-                using var texture = i == 0
-                                        ? GetMainViewportBackBuffer()
-                                        : this.imguiRenderer.GetViewportBackBuffer((nint)viewport.RendererUserData);
+                using var texture = i != 0
+                                        ? this.imguiRenderer.GetViewportBackBuffer((nint)viewport.RendererUserData)
+                                        : this.IsGameBackend ? this.AcquireGameTexture() : GetMainViewportBackBuffer();
+                if (texture.IsEmpty())
+                    return false;
                 reader((nint)texture.Get());
                 return true;
             }
@@ -580,12 +653,20 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     {
         ThreadSafety.AssertMainThread();
 
-        if (this.IsDeviceLost)
+        if (this.IsGameBackend)
+            this.hasSnapshot = false;
+
+        if (this.IsDeviceLost || this.IsTargetIncompatible)
         {
             // Leave ImGui and window operations on the game thread. Stop generating plugin
             // draw packets, but keep retiring deferred releases under writer exclusion.
             if (this.imguiInput.SuspendForDeviceLoss())
-                this.RendererDeviceLost?.Invoke(this.rendererRemovalReason);
+            {
+                if (this.IsDeviceLost)
+                    this.RendererDeviceLost?.Invoke(this.rendererRemovalReason);
+                else
+                    this.TargetIncompatible?.Invoke();
+            }
 
             using var device = new DeviceLock(this);
             using var snapshotWriter = new SnapshotLock(this, write: true);
@@ -597,7 +678,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         // Sample before callbacks to detect resize even if it finishes during UI construction.
         var generation = Volatile.Read(ref this.resizeGeneration);
 
-        if (this.IsResizeInProgress)
+        if (this.IsResizeInProgress || (this.IsGameBackend && Volatile.Read(ref this.gameTextureId) == 0))
             return FrameTimingOutcome.Suspended;
 
         var captureId = step.CaptureObservationId;
@@ -662,7 +743,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             }
 
             // Discard construction overlapping resize without publishing or advancing resource retirement.
-            if (this.IsDeviceLost || this.IsResizeInProgress || generation != Volatile.Read(ref this.resizeGeneration))
+            if (this.RenderingSuspended || generation != Volatile.Read(ref this.resizeGeneration))
                 return FrameTimingOutcome.Suspended;
 
             using (var copy = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.SnapshotCopy)))
@@ -673,12 +754,12 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
             this.imguiRenderer.PollGpuTiming(this);
 
-            // NvPresent may present a single game frame more than once, including on worker threads.
+            // Only display replay fixtures exercise capture. The game route always draws directly.
             var captureCallbacks = this.enableMultithreadProtection;
 #if DEBUG
             captureCallbacks |= this.forceGameThreadCallbackCapture;
 #endif
-            if (captureCallbacks)
+            if (!this.IsGameBackend && captureCallbacks)
             {
                 this.imguiRenderer.CaptureCallbacks(new ImDrawDataPtr(this.snapshot.Handle));
                 if (this.DetectDeviceLoss(step.Gpu, RendererDeviceCheck.CaptureComplete))
@@ -730,11 +811,16 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
                 secondaryWork.End();
             }
 
+            // A native resize can reenter from a secondary submission while this writer is held.
+            if (this.IsGameBackend && (this.RenderingSuspended || generation != Volatile.Read(ref this.resizeGeneration)))
+                return FrameTimingOutcome.Suspended;
+
             // Retire previous-frame resources after replay readers drain and live secondary drawing completes.
             this.RetireFrame(step);
 
             // Publish only after main capture, secondary presentation, and retirement succeed.
-            if (this.DetectDeviceLoss(step.Gpu, RendererDeviceCheck.BeforePublication))
+            if (this.DetectDeviceLoss(step.Gpu, RendererDeviceCheck.BeforePublication) ||
+                (this.IsGameBackend && generation != Volatile.Read(ref this.resizeGeneration)))
                 return FrameTimingOutcome.Suspended;
 
             this.snapshotTiming = step.CreateSnapshot(finalizedTick) with { HasCaptureControls = controlsWereVisible };
@@ -761,12 +847,12 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         retirement.End();
     }
 
-    private FrameTimingOutcome MeasureRender(FrameTimingProbe render)
+    private FrameTimingOutcome MeasureRender(FrameTimingProbe render, ReShadeEventAdmission? admission = null, int generation = 0)
     {
         using var span = new FrameTimingSpanScope(render, FrameTimingTarget.Display);
         try
         {
-            var outcome = this.RenderCore(render);
+            var outcome = this.RenderCore(render, admission, generation);
             span.End(outcome);
             return outcome;
         }
@@ -780,10 +866,10 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         }
     }
 
-    private FrameTimingOutcome RenderCore(FrameTimingProbe render)
+    private FrameTimingOutcome RenderCore(FrameTimingProbe render, ReShadeEventAdmission? admission, int generation)
     {
         // Skip work on a lost device or while resize is announced.
-        if (this.IsDeviceLost || this.IsResizeInProgress)
+        if (this.RenderingSuspended)
             return FrameTimingOutcome.Suspended;
 
         const FrameTimingTarget target = FrameTimingTarget.Display;
@@ -793,7 +879,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         renderGuard.End();
 
         // Resize may have been announced while waiting for the graphics locks.
-        if (this.IsDeviceLost || this.IsResizeInProgress)
+        if (this.RenderingSuspended)
             return FrameTimingOutcome.Suspended;
 
         // Hold the main snapshot stable for the complete render pass.
@@ -803,7 +889,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             reader.End();
 
             // Resize invalidates the captured presentation target; wait for a complete, fresh capture.
-            if (this.IsDeviceLost || this.IsResizeInProgress)
+            if (this.RenderingSuspended)
                 return FrameTimingOutcome.Suspended;
 
             // Replay readers are serialized by renderLock. Only the first reader of a
@@ -819,8 +905,19 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             if (!this.hasSnapshot)
                 return FrameTimingOutcome.MissingSnapshot;
 
+            if (admission != null && !admission.CanDraw(generation))
+                return FrameTimingOutcome.Suspended;
+
+            // Consume before acquisition or any custom command can fail.
+            if (this.IsGameBackend)
+                this.hasSnapshot = false;
+
+            using var texture = this.IsGameBackend ? this.AcquireGameTexture() : default;
+            if (this.IsGameBackend && (texture.IsEmpty() || this.RenderingSuspended))
+                return FrameTimingOutcome.Suspended;
+
             this.imguiRenderer.RenderDrawData(
-                new ImDrawDataPtr(this.snapshot.Handle), render, this.snapshotTiming, FrameTimingRecorder.Instance);
+                new ImDrawDataPtr(this.snapshot.Handle), render, this.snapshotTiming, FrameTimingRecorder.Instance, texture.Get());
             return FrameTimingOutcome.Completed;
         }
     }
@@ -948,6 +1045,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private readonly ref struct DeviceLock
     {
         private readonly ID3D11Multithread* multithread;
+        private readonly D3D11GraphicsContext.DeviceGuard guard;
         private readonly DetailScope hold;
 
         public DeviceLock(
@@ -967,7 +1065,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
                 return;
             }
 
-            this.multithread->Enter();
+            this.guard = new(this.multithread);
             wait.End();
             this.hold = FrameTimingDetail.Begin(DetailPhase.DeviceHold, DetailGroup.Synchronization, target: backend.guardId);
 
@@ -994,7 +1092,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         {
             if (this.multithread is not null)
             {
-                this.multithread->Leave();
+                this.guard.Dispose();
                 this.hold.End();
             }
         }

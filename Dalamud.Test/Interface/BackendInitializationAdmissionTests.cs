@@ -157,12 +157,11 @@ public class BackendInitializationAdmissionTests
         try
         {
             var before = recorder.ReadSummary();
-            var failure = Assert.ThrowsAny<Exception>(() => Present());
-            Assert.Equal(PresentationTestFixture.InitializationError, failure.HResult);
+            Assert.Equal(originalStatus, Present());
             fixture.CallbackFailure?.Throw();
             Assert.Equal(1, fixture.ConstructorCalls);
             Assert.Equal(1, fixture.ReferenceCount);
-            Assert.Equal(1, originalCalls);
+            Assert.Equal(2, originalCalls);
             Assert.Equal(0, fixture.Manager.CumulativePresentCalls);
             Assert.Null(fixture.Manager.Backend);
             Assert.False(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
@@ -203,13 +202,23 @@ public class BackendInitializationAdmissionTests
                 Assert.Equal(callback.Outcome, admission.Outcome);
             }
 
-            var native = Assert.Single(after.Records, record => record.Span == FrameTimingSpan.DxgiNativePresent);
-            Assert.Equal(inner.OperationId, native.OperationId);
-            Assert.Equal(FrameTimingSource.DxgiPresent, native.Source);
-            Assert.Equal(FrameTimingRecordKind.Elapsed, native.Kind);
-            Assert.Equal(FrameTimingOutcome.Completed, native.Outcome);
-            Assert.Equal(originalStatus, native.NativeStatus);
-            Assert.True(inner.StartTick <= native.StartTick && native.EndTick <= inner.EndTick);
+            var continuations = after.Records.Where(record => record.Span == FrameTimingSpan.DxgiNativePresent).ToArray();
+            Assert.Equal(2, continuations.Length);
+            foreach (var callback in callbacks)
+            {
+                var native = Assert.Single(continuations, record => record.OperationId == callback.OperationId);
+                Assert.Equal(FrameTimingSource.DxgiPresent, native.Source);
+                Assert.Equal(FrameTimingRecordKind.Elapsed, native.Kind);
+                Assert.Equal(FrameTimingOutcome.Completed, native.Outcome);
+                Assert.Equal(originalStatus, native.NativeStatus);
+                Assert.True(callback.StartTick <= native.StartTick && native.EndTick <= callback.EndTick);
+            }
+
+            fixture.DuringConstruction = null;
+            Assert.Equal(originalStatus, Present());
+            Assert.Equal(2, fixture.ConstructorCalls);
+            Assert.Equal(3, originalCalls);
+            Assert.Equal(1, fixture.ReferenceCount);
         }
         finally
         {
@@ -263,6 +272,7 @@ public class BackendInitializationAdmissionTests
         Assert.Equal(0, fixture.DescriptorCalls);
         fixture.PresentForeignTarget();
 
+        Assert.Equal(0, fixture.DescriptorCalls);
         Assert.Equal(0, fixture.ConstructorCalls);
         Assert.Null(fixture.Manager.Backend);
         Assert.Equal(0, fixture.Manager.CumulativePresentCalls);

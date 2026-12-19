@@ -36,9 +36,6 @@ public partial class SecondaryViewportPresentationTests
         RunOnOwner(() =>
         {
             using var target = new GameTargetFixture(protection: protection);
-#if DEBUG
-            SetField(target.Backend, "forceGameThreadCallbackCapture", true);
-#endif
             using var route = new GameRouteFixture(target);
             using var textures = new ViewportTextureFixture(target.Device, route.Manager);
             var dispatch = typeof(TextureManager).GetMethods(PrivateInstance)

@@ -11,7 +11,7 @@ using TerraFX.Interop.Windows;
 
 namespace Dalamud.Interface.ImGuiBackend.Renderers;
 
-/// <summary>Stores and composites callback layers for display replay fixtures.</summary>
+/// <summary>Stores and composites callback layers for Debug comparisons and renderer tests.</summary>
 internal unsafe partial class Dx11Renderer
 {
     // A blur must sample the current scene at its original position in the command stream.
@@ -30,6 +30,8 @@ internal unsafe partial class Dx11Renderer
         Capture,
         Composite,
     }
+
+    private CallbackPass MainCallbackPass => this.callbackLayerCount == 0 ? CallbackPass.Direct : CallbackPass.Composite;
 
     /// <summary>
     /// Runs potentially single-use callbacks once on the game thread while the main snapshot is write-locked.

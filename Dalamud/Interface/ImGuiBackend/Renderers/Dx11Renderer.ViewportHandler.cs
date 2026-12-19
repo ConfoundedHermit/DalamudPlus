@@ -349,7 +349,7 @@ internal unsafe partial class Dx11Renderer
             if (view.IsEmpty())
                 throw new InvalidOperationException("The game texture has no render target view.");
 
-            this.parent.RenderDrawDataInternal(texture, view, drawData, false, CallbackPass.Direct);
+            this.parent.RenderDrawDataInternal(texture, view, drawData, false, this.parent.MainCallbackPass);
         }
 
         public void PresentIfSwapChainAvailable(FrameTimingProbe probe = default)

@@ -206,10 +206,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
     /// <inheritdoc/>
     public void RenderDrawData(ImDrawDataPtr drawData) =>
-        this.mainViewport.Draw(
-            drawData,
-            this.mainViewport.SwapChain == null,
-            this.callbackLayerCount == 0 ? CallbackPass.Direct : CallbackPass.Composite);
+        this.mainViewport.Draw(drawData, this.mainViewport.SwapChain == null, this.MainCallbackPass);
 
     /// <inheritdoc/>
     public void RenderViewport(nint rendererUserData, ImDrawDataPtr drawData) =>

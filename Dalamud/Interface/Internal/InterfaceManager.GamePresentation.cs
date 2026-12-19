@@ -102,6 +102,7 @@ internal unsafe partial class InterfaceManager
 
             // A replacement may install an entirely different chain without resizing the old one.
             this.eventAdmission?.Invalidate();
+            backend.SetMultithreadProtectionRequest(this.RequestProtectionForChain(target.Chain));
             using var replacement = backend.BeginResize();
             backend.OnPreResize();
             if (this.IsGameFrameCurrent(generation) && this.getGameTarget() == target &&
@@ -273,6 +274,12 @@ internal unsafe partial class InterfaceManager
         var drawAtEvent = admissionState?.BeginFrame(this.nativeChain, generation) == true;
         var drawAtDisplay = currentRoute && !this.displayUnavailable && this.displayHooks is { IsReady: true };
 
+#if DEBUG
+        // Measure on the game side for every route, even when DXGI supplied the previous result.
+        if (nativePresentDepth == 0)
+            active.ObserveProtectionBeforeStep();
+#endif
+
         // Texture dispatch uses render-lock ownership as permission to execute inline. Never hold it in BuildUi.
         var step = active.Step(timing);
         var terminal = active.IsDeviceLost || active.IsTargetIncompatible;
@@ -387,6 +394,7 @@ internal unsafe partial class InterfaceManager
                         active = this.backend as Dx11Win32Backend;
 
                     resize = active?.BeginResize();
+                    active?.SetMultithreadProtectionRequest(this.RequestProtectionForChain(this.getGameTarget().Chain));
                     this.ResizeBuffers?.InvokeSafely();
                     active?.OnPreResize();
                 }
@@ -411,7 +419,10 @@ internal unsafe partial class InterfaceManager
                         var target = this.getGameTarget();
                         if (target.Kernel == thisPtr &&
                             (target.Chain != this.pendingDisplayValidation || this.ValidateDisplayBuffer(target, generation)))
+                        {
+                            active.SetMultithreadProtectionRequest(this.RequestProtectionForChain(target.Chain));
                             active.TryUpdateGameTarget((IDXGISwapChain*)target.Chain, (ID3D11Texture2D*)target.Texture);
+                        }
                     }
                 }
                 catch (Exception ex)

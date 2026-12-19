@@ -30,7 +30,7 @@ public partial class SecondaryViewportPresentationTests
         {
             using var fixture = new BackendFixture();
             var backend = fixture.Backend;
-            SetField(backend, "enableMultithreadProtection", true);
+            SetField(backend, "forceGameThreadCallbackCapture", true);
             var calls = 0;
             var retired = 0;
             DrawCallback draw = (_, _) => calls++;

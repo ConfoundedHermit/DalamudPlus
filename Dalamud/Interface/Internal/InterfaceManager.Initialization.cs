@@ -32,9 +32,10 @@ internal partial class InterfaceManager
         {
             using (Timings.Start("IM Scene Init"))
             {
+                var protection = this.RequestProtectionForChain((nint)swapChain);
                 candidate = gameTexture is null
-                                ? new Dx11Win32Backend(swapChain, this.isSmoothMotionDetected)
-                                : new Dx11Win32Backend(swapChain, this.isSmoothMotionDetected, gameTexture, this.getGameTarget);
+                                ? new Dx11Win32Backend(swapChain, protection)
+                                : new Dx11Win32Backend(swapChain, protection, gameTexture, this.getGameTarget);
                 var kernel = KernelDevice.StaticAddressPointers.ppInstance == null ? null : KernelDevice.Instance();
                 forwarderIdentity = candidate.CompareForwarderIdentity(kernel == null ? 0 : (nint)kernel->D3D11Forwarder);
                 this.assertHandler.Setup();

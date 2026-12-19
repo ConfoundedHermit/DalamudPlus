@@ -56,7 +56,7 @@ public partial class SecondaryViewportPresentationTests
             using var fixture = new BackendFixture();
             using var pipeline = fixture.BindPipelineState();
             var backend = fixture.Backend;
-            SetField(backend, "enableMultithreadProtection", captureCallbacks);
+            SetField(backend, "forceGameThreadCallbackCapture", captureCallbacks);
             var calls = 0;
             DrawCallback draw = (_, _) => calls++;
             var address = Marshal.GetFunctionPointerForDelegate(draw);
@@ -239,7 +239,7 @@ public partial class SecondaryViewportPresentationTests
         {
             using var fixture = new BackendFixture();
             var backend = fixture.Backend;
-            SetField(backend, "enableMultithreadProtection", true);
+            SetField(backend, "forceGameThreadCallbackCapture", true);
             // Prime the main render target before substituting the texture allocator.
             backend.Step();
             backend.Render();

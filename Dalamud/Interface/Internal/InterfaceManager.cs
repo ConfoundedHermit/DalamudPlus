@@ -105,9 +105,6 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     // Recursive presentation locks allow reentry, so construction needs a separate guard.
     private bool isInitializingBackend;
 
-    // NvPresent participation controls automatic D3D11 protection; it does not report the driver setting.
-    private bool isSmoothMotionDetected;
-
     private Hook<SetCursorDelegate>? setCursorHook;
     private Hook<PresentDelegate>? kernelDeviceSwapchainPresentHook;
     private ReShadeAddonInterface? reShadeAddonInterface;

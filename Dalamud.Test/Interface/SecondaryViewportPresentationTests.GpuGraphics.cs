@@ -27,7 +27,7 @@ public partial class SecondaryViewportPresentationTests
         {
             using var fixture = new BackendFixture();
             var backend = fixture.Backend;
-            SetField(backend, "enableMultithreadProtection", true);
+            SetField(backend, "forceGameThreadCallbackCapture", true);
             using var pipeline = fixture.BindPipelineState();
             var owner = Environment.CurrentManagedThreadId;
             var wrongThread = false;

@@ -474,12 +474,12 @@ public partial class SecondaryViewportPresentationTests
     [InlineData(1, 2)]
     [InlineData(15, 1)]
     [InlineData(16, 16)]
-    public void SmoothMotionReplaysOneShotCallbackPixelsOnFreshBackBuffers(int viewportCount, int scissorCount)
+    public void CaptureReplaysOneShotCallbackPixelsOnFreshBackBuffers(int viewportCount, int scissorCount)
     {
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", true);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", true);
             using var pipeline = fixture.BindPipelineState(viewportCount, scissorCount);
             var calls = 0;
             var thread = 0;
@@ -528,7 +528,7 @@ public partial class SecondaryViewportPresentationTests
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", true);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", true);
             using var pipeline = fixture.BindPipelineState();
             pipeline.BindOutputs(bindTarget: true, bindUav: false);
             pipeline.AssertRestored(expectUav: false);
@@ -559,7 +559,7 @@ public partial class SecondaryViewportPresentationTests
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", true);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", true);
             using var pipeline = fixture.BindPipelineState();
             var calls = 0;
             DrawCallback draw = (_, _) => fixture.ClearBoundTarget(
@@ -614,7 +614,7 @@ public partial class SecondaryViewportPresentationTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void CallbacksRemainDirectWithoutNvPresentOrIfLayerAllocationFails(bool failAllocation)
+    public void CallbacksRemainDirectByDefaultOrIfLayerAllocationFails(bool failAllocation)
     {
         RunOnOwner(() =>
         {
@@ -622,7 +622,7 @@ public partial class SecondaryViewportPresentationTests
             if (failAllocation)
             {
                 // A positive subpixel viewport reaches capture but cannot produce a nonzero texture width.
-                SetField(fixture.Backend, "enableMultithreadProtection", true);
+                SetField(fixture.Backend, "forceGameThreadCallbackCapture", true);
                 fixture.Backend.NewInputFrame += SetSubpixelWidth;
             }
 

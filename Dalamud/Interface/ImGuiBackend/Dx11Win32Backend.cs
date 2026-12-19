@@ -35,10 +35,10 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     private readonly uint guardId = unchecked((uint)Interlocked.Increment(ref nextGuardId));
     private readonly Dx11Renderer imguiRenderer;
     private readonly Win32InputHandler imguiInput;
-    private readonly bool enableMultithreadProtection;
+    private readonly bool forceGameThreadCallbackCapture;
 #if DEBUG
-    private readonly bool forceGameThreadCallbackCapture =
-        Environment.GetEnvironmentVariable("DALAMUD_FORCE_GAME_THREAD_CALLBACK_CAPTURE") == "1";
+    private readonly bool bypassMultithreadProtection =
+        Environment.GetEnvironmentVariable("DALAMUD_BYPASS_D3D11_MULTITHREAD_PROTECTION") == "1";
 #endif
 
     // Snapshot synchronization: presentation threads may replay the main snapshot multiple times per Step.
@@ -87,7 +87,12 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     private ComPtr<ID3D11Device> device;
     private ComPtr<ID3D11DeviceContext> deviceContext;
     private ComPtr<ID3D11Multithread> deviceMultithread;
+    private volatile bool enableMultithreadProtection;
     private bool restoreMultithreadProtection;
+#if DEBUG
+    private int protectionSamples;
+    private int protectedSamples;
+#endif
     private int presentLossReported;
     private int presentSuccessAfterLossReported;
 
@@ -98,7 +103,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     /// Initializes a new instance of the <see cref="Dx11Win32Backend"/> class.
     /// </summary>
     /// <param name="swapChain">The pointer to an instance of <see cref="IDXGISwapChain"/>. The reference is copied.</param>
-    /// <param name="enableMultithreadProtection">Whether NvPresent participation requires automatic context protection.</param>
+    /// <param name="enableMultithreadProtection">Whether to request automatic context protection.</param>
     public Dx11Win32Backend(IDXGISwapChain* swapChain, bool enableMultithreadProtection)
         : this(swapChain, enableMultithreadProtection, null, null)
     {
@@ -115,7 +120,15 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
         ID3D11Texture2D* gameTexture,
         Func<(nint Kernel, nint Chain, nint Texture)>? getGameTarget = null)
     {
-        this.enableMultithreadProtection = enableMultithreadProtection;
+#if DEBUG
+        this.forceGameThreadCallbackCapture = Environment.GetEnvironmentVariable("DALAMUD_FORCE_GAME_THREAD_CALLBACK_CAPTURE") == "1";
+        if (this.bypassMultithreadProtection)
+            Log.Information("Debug bypass of automatic D3D11 multithread protection is active. Device locking remains enabled.");
+#else
+        this.forceGameThreadCallbackCapture = false;
+#endif
+        this.SetMultithreadProtectionRequest(enableMultithreadProtection);
+
         try
         {
             if (swapChain is null || (gameTexture is null && getGameTarget != null))
@@ -170,19 +183,21 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
                     this.deviceMultithread.Reset();
             }
 
-            if (enableMultithreadProtection && !this.deviceMultithread.IsEmpty())
+            if (this.MultithreadProtected is { } initial)
             {
+                bool? effective;
                 using (new DeviceLock(this))
-                {
-                    Log.Information(
-                        "D3D11 multithread protection enabled for NvPresent (was already protected: {Already}).",
-                        !this.restoreMultithreadProtection);
-                }
+                    effective = this.MultithreadProtected;
+
+                Log.Information(
+                    "D3D11 multithread protection requested {Requested}, before {Initial}, after {Effective}. Callback capture {Capture}.",
+                    this.enableMultithreadProtection, initial, effective, this.forceGameThreadCallbackCapture);
             }
-            else if (enableMultithreadProtection)
+            else
             {
                 Log.Warning(
-                    "D3D11 multithread protection NOT enabled for NvPresent: ID3D11Multithread unavailable.");
+                    "ID3D11Multithread unavailable. Protection requested {Requested}. Callback capture {Capture}.",
+                    this.enableMultithreadProtection, this.forceGameThreadCallbackCapture);
             }
 
             using var buffer = default(ComPtr<ID3D11Resource>);
@@ -307,6 +322,10 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     /// </summary>
     public HWND WindowHandle { get; }
 
+    /// <summary>Gets the current shared protection state without changing it, or null if unavailable.</summary>
+    internal bool? MultithreadProtected =>
+        this.deviceMultithread.IsEmpty() ? null : (bool)this.deviceMultithread.Get()->GetMultithreadProtected();
+
     // The renderer also observes the device inside callbacks, before returning to the backend.
     private int RemovalReason => this.imguiRenderer?.RemovalReason ?? 0;
 
@@ -415,6 +434,40 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
         BOOL fullscreen = default;
         return chain.IsEmpty() || chain.Get()->GetFullscreenState(&fullscreen, null).FAILED || fullscreen;
     }
+
+    /// <summary>Updates future device entries without toggling the shared setting or losing restoration history.</summary>
+    /// <param name="requested">Whether the current chain requests automatic protection.</param>
+    internal void SetMultithreadProtectionRequest(bool requested)
+    {
+#if DEBUG
+        requested &= !this.bypassMultithreadProtection;
+
+        // A replacement starts a new measurement window even when its policy is unchanged.
+        this.protectionSamples = this.protectedSamples = 0;
+#endif
+        this.enableMultithreadProtection = requested;
+    }
+
+#if DEBUG
+    /// <summary>Samples outside native presentation, before Step can reassert protection.</summary>
+    internal void ObserveProtectionBeforeStep()
+    {
+        if (this.IsDeviceLost || this.IsTargetIncompatible || this.MultithreadProtected is not { } enabled)
+            return;
+
+        if (enabled)
+            this.protectedSamples++;
+
+        // Keep steady-state comparisons separate from initialization and temporary middleware scopes.
+        if (++this.protectionSamples == 1024)
+        {
+            Log.Information(
+                "D3D11 multithread protection requested {Requested}, protected before Step on {Protected} of {Samples} game frames.",
+                this.enableMultithreadProtection, this.protectedSamples, this.protectionSamples);
+            this.protectionSamples = this.protectedSamples = 0;
+        }
+    }
+#endif
 
     /// <summary>Draws once with an independent timing span and returns the outcome to the game route.</summary>
     /// <param name="admission">Optional event reservation to consume inside the snapshot reader.</param>
@@ -778,12 +831,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
 
             this.imguiRenderer.PollGpuTiming(this);
 
-            // Only display replay fixtures exercise capture. The game route always draws directly.
-            var captureCallbacks = this.enableMultithreadProtection;
-#if DEBUG
-            captureCallbacks |= this.forceGameThreadCallbackCapture;
-#endif
-            if (!this.IsGameBackend && captureCallbacks)
+            if (this.forceGameThreadCallbackCapture)
             {
                 this.imguiRenderer.CaptureCallbacks(new ImDrawDataPtr(this.snapshot.Handle));
                 if (this.DetectDeviceLoss(step.Gpu, RendererDeviceCheck.CaptureComplete))
@@ -980,8 +1028,9 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             // The snapshot may be unassigned if a field initializer threw.
             this.snapshot?.Dispose();
 
-            // Disable protection only if this backend enabled it from a previously disabled state.
-            if (this.enableMultithreadProtection && this.restoreMultithreadProtection && !this.deviceMultithread.IsEmpty())
+            // A shared Boolean cannot tell us which other components now rely on protection.
+            // Restore only after Set(TRUE) actually reported a disabled-to-enabled transition.
+            if (this.restoreMultithreadProtection && !this.deviceMultithread.IsEmpty())
                 this.deviceMultithread.Get()->SetMultithreadProtected(BOOL.FALSE);
             this.deviceMultithread.Dispose();
 
@@ -1102,7 +1151,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             wait.End();
             this.hold = FrameTimingDetail.Begin(DetailPhase.DeviceHold, DetailGroup.Synchronization, target: backend.guardId);
 
-            // ReShade may restore temporary protection after backend initialization. Reassert the NvPresent
+            // ReShade may restore temporary protection after backend initialization. Reassert the requested
             // policy before context use and remember disabled-to-enabled transitions for disposal.
             using var protection = FrameTimingDetail.Begin(
                 DetailPhase.DeviceProtection, DetailGroup.Synchronization, target: backend.guardId);

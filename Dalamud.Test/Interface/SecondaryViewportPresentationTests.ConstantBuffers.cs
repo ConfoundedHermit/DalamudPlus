@@ -32,7 +32,7 @@ public partial class SecondaryViewportPresentationTests
         {
             using var fixture = new BackendFixture();
             var backend = fixture.Backend;
-            SetField(backend, "enableMultithreadProtection", true);
+            SetField(backend, "forceGameThreadCallbackCapture", true);
             var renderer = backend.Renderer;
             var device = ReadComPointer(renderer, "device");
             var context = ReadComPointer(renderer, "context");

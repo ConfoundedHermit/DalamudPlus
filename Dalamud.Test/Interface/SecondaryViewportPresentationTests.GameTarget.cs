@@ -201,9 +201,6 @@ public partial class SecondaryViewportPresentationTests
             target.ActiveChain = proxy.Address;
             target.CreateBackend(protection);
             var backend = target.Backend;
-#if DEBUG
-            SetField(backend, "forceGameThreadCallbackCapture", true);
-#endif
             Assert.True(backend.IsMainViewportFullScreen());
             Assert.True(backend.IsAttachedToPresentationTarget(proxy.Address));
             Assert.Equal(target.Device, backend.DeviceHandle);

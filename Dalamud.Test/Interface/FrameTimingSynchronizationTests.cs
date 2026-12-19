@@ -3,7 +3,6 @@ using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
-using System.Runtime.InteropServices;
 using System.Threading;
 
 using Dalamud.Utility;
@@ -22,12 +21,6 @@ public sealed class FrameTimingSynchronizationTests : IDisposable
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(15);
     private static readonly FrameTimingRecorder Recorder = FrameTimingRecorder.Instance;
     private readonly string destination = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.frametime");
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate void GateCallback(nint self);
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int ProtectionCallback(nint self, int enabled);
 
     [Fact]
     public void NativePresentSplitsTheObservedHoldAndAdmitsTheWorkerOnlyWhileReleased()
@@ -132,28 +125,35 @@ public sealed class FrameTimingSynchronizationTests : IDisposable
         var leaves = 0;
         var changes = 0;
         var block = false;
-        gate.SetCallback(3, new GateCallback(_ =>
-        {
-            if (block && blockEnter)
-                Wait();
-        }));
-        gate.SetCallback(4, new GateCallback(_ => leaves++));
-        gate.SetCallback(5, new ProtectionCallback((_, enabled) =>
-        {
-            changes += enabled;
-            if (!blockEnter)
-                Wait();
-            return 1;
-        }));
-        var address = gate.Address;
+        var current = true;
+        gate.SetMultithreadCallbacks(
+            enter: () =>
+            {
+                if (block && blockEnter)
+                    Wait();
+            },
+            leave: () => leaves++,
+            set: enabled =>
+            {
+                if (block && !blockEnter)
+                    Wait();
+                changes++;
+                var previous = current;
+                current = enabled;
+                return previous;
+            },
+            get: () => current);
+        Assert.Null(fixture.Backend.MultithreadProtected);
+        var address = gate.Acquire();
         fixture.SetField("deviceMultithread", Unsafe.As<nint, ComPtr<ID3D11Multithread>>(ref address));
         fixture.SetField("guardId", 9u);
         this.Start();
         fixture.Render();
+        Assert.True(fixture.Backend.MultithreadProtected);
         Assert.Equal(0, changes);
         Assert.Equal(1, leaves);
 
-        fixture.SetField("enableMultithreadProtection", true);
+        fixture.Backend.SetMultithreadProtectionRequest(true);
         block = true;
         var worker = new Worker(fixture.Render);
         try
@@ -193,8 +193,31 @@ public sealed class FrameTimingSynchronizationTests : IDisposable
 
         Assert.False(timedOut);
         Assert.Equal(2, leaves);
+        Assert.True(fixture.Backend.MultithreadProtected);
         Assert.Equal(1, changes);
+
+        // ReShade restores its temporary setting after Present. A read must not enable protection.
+        block = false;
+        current = false;
+        Assert.False(fixture.Backend.MultithreadProtected);
+        Assert.Equal(1, changes);
+        fixture.Render();
+        Assert.True(fixture.Backend.MultithreadProtected);
+        Assert.Equal(2, changes);
+        Assert.Equal(3, leaves);
+        fixture.Backend.SetMultithreadProtectionRequest(false);
+        Assert.True(fixture.Backend.MultithreadProtected);
+        fixture.Render();
+        Assert.Equal(2, changes);
+        Assert.Equal(4, leaves);
         fixture.AssertLocksReleased();
+
+        // The resize fixture owns and frees its snapshot separately from the mock backend.
+        fixture.SetField<object?>("snapshot", null);
+        fixture.Backend.Dispose();
+        Assert.False(current);
+        Assert.Equal(3, changes);
+        Assert.Equal(1, gate.ReferenceCount);
 
         void Wait()
         {

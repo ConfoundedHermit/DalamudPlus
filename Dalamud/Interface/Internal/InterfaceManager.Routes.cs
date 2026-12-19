@@ -1,6 +1,7 @@
 using System.Threading;
 using System.Threading.Tasks;
 
+using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Plugin.Services;
@@ -14,6 +15,9 @@ namespace Dalamud.Interface.Internal;
 /// <summary>Resolves and publishes presentation routes outside the frame callbacks.</summary>
 internal partial class InterfaceManager
 {
+    // Keep the all-route rollout independently reversible without changing capture or lock ownership.
+    private const bool ProtectAllRoutes = false;
+
     private DisplayHooks? displayHooks;
     private ReShadeModule? routeModule;
     private SwapChainInspection? routeInspection;
@@ -23,12 +27,32 @@ internal partial class InterfaceManager
     private volatile bool displayUnavailable;
     private bool displayDelivered;
     private nint routeChain;
+    private NvPresentDetector.DetectionResult nvPresent = NvPresentDetector.DetectionResult.Unknown;
     private nint nativeChain;
     private ReShadeRoute? selectedRoute;
     private volatile ReShadeRoute? routeStatus;
 
     /// <summary>Gets the current decision, separate from any pending configuration edits.</summary>
     internal ReShadeRoute? RouteStatus => this.routeStatus;
+
+    /// <summary>Decides whether to request automatic protection independently of route and callback selection.</summary>
+    /// <param name="participation">Ownership evidence from the live game chain.</param>
+    /// <returns>Whether the backend should request protection when available.</returns>
+    internal static bool ShouldRequestMultithreadProtection(NvPresentDetector.DetectionResult participation) =>
+        ProtectAllRoutes || participation == NvPresentDetector.DetectionResult.Detected;
+
+    /// <summary>Applies current chain ownership evidence to initial setup and a retained renderer.</summary>
+    /// <param name="participation">The current inspection result, or unknown while changing chains.</param>
+    internal void SetNvPresentParticipation(NvPresentDetector.DetectionResult participation)
+    {
+        this.nvPresent = participation;
+        if (this.backend is Dx11Win32Backend retained)
+            retained.SetMultithreadProtectionRequest(ShouldRequestMultithreadProtection(participation));
+    }
+
+    // Resize or Present can see a new game chain before the next framework inspection.
+    private bool RequestProtectionForChain(nint chain) =>
+        ShouldRequestMultithreadProtection(chain != 0 && chain == this.routeChain ? this.nvPresent : NvPresentDetector.DetectionResult.Unknown);
 
     // Module enumeration, file inspection and hook construction belong on the framework thread.
     // A changed game interface immediately disqualifies the previous route during presentation.
@@ -63,6 +87,8 @@ internal partial class InterfaceManager
                 return;
             }
 
+            // Old evidence expires before draining hooks, even if the next inspection fails.
+            this.SetNvPresentParticipation(NvPresentDetector.DetectionResult.Unknown);
             this.ReportRoute(SwapChainOrder.Unknown, PresentationRoute.Game, RouteReason.Changed);
         }
 
@@ -82,7 +108,9 @@ internal partial class InterfaceManager
             var module = this.routeModule = ReShadeModule.Discover();
             var build = module.Build;
             var inspection = this.routeInspection = SwapChainInspection.Inspect(chain, build != null ? module.Handle : 0);
-            this.isSmoothMotionDetected = inspection.NvPresent == NvPresentDetector.DetectionResult.Detected;
+            if (this.getGameTarget().Chain == this.routeChain)
+                this.SetNvPresentParticipation(inspection.NvPresent);
+
             var methods = inspection.GameMethods;
             var verified = build != null && inspection.TraversalDepth == 1 && methods.Verified &&
                            methods.Present == module.Handle + build.PresentRva &&
@@ -209,7 +237,7 @@ internal partial class InterfaceManager
             _ => FrameTimingSource.None,
         };
         this.routeStatus = new(order, route, reason, strikes);
-        Log.Information("Direct UI route {Route}, reason {Reason}, order {Order}, strikes {Strikes}, last cause {Cause}",
+        Log.Information("UI route {Route}, reason {Reason}, order {Order}, strikes {Strikes}, last cause {Cause}",
                         route, reason, order, strikes, lastStrike);
     }
 }

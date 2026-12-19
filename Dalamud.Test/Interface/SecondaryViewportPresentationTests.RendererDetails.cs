@@ -27,7 +27,7 @@ public partial class SecondaryViewportPresentationTests
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", capture);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", capture);
             // Ensure the secondary window has a drawable native renderer before registration.
             fixture.Backend.Step();
             fixture.Backend.Step();
@@ -140,7 +140,7 @@ public partial class SecondaryViewportPresentationTests
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", capture);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", capture);
             var saved = InspectWhileBlocked(stall =>
             {
                 DrawCallback callback = (_, _) => stall();
@@ -190,7 +190,7 @@ public partial class SecondaryViewportPresentationTests
             DrawCallback callback = (_, _) => calls++;
             if (preparing)
             {
-                SetField(backend, "enableMultithreadProtection", true);
+                SetField(backend, "forceGameThreadCallbackCapture", true);
                 // Restrict this fixture to the main viewport and prime the real shader before arming.
                 SetField<object?>(backend, "BuildUi", null);
                 backend.BuildUi += () => AddCallback(
@@ -246,7 +246,7 @@ public partial class SecondaryViewportPresentationTests
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", true);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", true);
             var calls = 0;
             DrawCallback callback = (_, _) => calls++;
             var blur = GC.AllocateArray<BlurCallbackData>(1, pinned: true);
@@ -284,7 +284,7 @@ public partial class SecondaryViewportPresentationTests
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", true);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", true);
             var calls = 0;
             DrawCallback callback = (_, _) => calls++;
             fixture.Backend.BuildUi += () => AddCallback(

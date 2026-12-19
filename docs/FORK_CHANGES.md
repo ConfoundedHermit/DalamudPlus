@@ -9,17 +9,17 @@ Last reviewed against `main` at **`db256cf5c368f0181f38417c9329c68a67cafafe`** (
 [Dx11Win32Backend](../Dalamud/Interface/ImGuiBackend/Dx11Win32Backend.cs) and [InterfaceManager](../Dalamud/Interface/Internal/InterfaceManager.cs) separate UI construction from presentation in every presentation mode:
 
 - Game-thread `Step` processes input, builds plugin/Dalamud UI, completes ImGui platform-window updates, captures the main viewport, and renders/presents secondary viewports.
-- Presentation callbacks call `Render` to replay the main viewport snapshot, including repeated calls and calls from worker threads.
+- The game call admits at most one main draw per published snapshot, either before native Present or at the selected synchronous presentation callback.
 - The game kernel `SwapChain::Present` hook is required for scene setup in default DXGI, legacy ReShade, addon Present, and addon overlay modes. Missing the signature faults setup and cleans up partial hooks.
 - Successful, skipped, and failed Steps converge on one original kernel Present call.
 
 New [DrawDataSnapshot](../Dalamud/Interface/ImGuiBackend/DrawDataSnapshot.cs) copies main-viewport draw commands, vertices, indices, and supporting headers into owned unmanaged buffers. Copied draw-list headers expose only the three copied vectors. Texture IDs and callback payloads are borrowed. Buffer/header growth preserves allocation ownership on failure. Replay is disabled before capture and published only after copying, callback processing, secondary submission, and `PostCopy` succeed.
 
-When the backend recognizes NvPresent, [Dx11Renderer](../Dalamud/Interface/ImGuiBackend/Renderers/Dx11Renderer.Callbacks.cs) captures custom draw callbacks from the main snapshot once per game frame during Step. Repeated presentations blend the captured pixels over each new scene. This keeps overlays visible when a plugin consumes its drawing data on the first call.
+Custom draw callbacks run directly during the main draw by default on every route. Neither NvPresent detection nor automatic device protection selects callback capture.
 
-Blur commands split the draw stream so each blur samples the current scene in order. The renderer captures up to four full-resolution layers containing custom callbacks. It uses direct replay if NvPresent is absent, the frame needs more than four layers, or the renderer cannot prepare the layers or allocate geometry buffers. Direct replay can invoke callbacks repeatedly on presentation workers.
+For a Debug comparison on the same route, set `DALAMUD_FORCE_GAME_THREAD_CALLBACK_CAPTURE=1` before launch. [Dx11Renderer](../Dalamud/Interface/ImGuiBackend/Renderers/Dx11Renderer.Callbacks.cs) then runs eligible callbacks during Step and composites the captured pixels during the main draw. Live blur commands split the stream in order. Capture falls back to direct drawing if the frame needs more than four layers, layer preparation fails or geometry upload fails. Release ignores the variable. Renderer tests can select capture in either build.
 
-Eligible secondary viewports draw and present once per Step on their game/window-owning thread. Worker replay only submits the main snapshot, avoiding secondary Present calls that can block on window messages while the game thread waits in native Present.
+Eligible secondary viewports draw and present once per Step on their game/window-owning thread, before the native presentation handoff.
 
 `RunBeforeImGuiRender` and `RunAfterImGuiRender` now bracket main snapshot replay on the presentation thread, after secondary presentation. `CumulativePresentCalls` counts admitted attempts after readiness checks and before queued work.
 
@@ -44,7 +44,11 @@ Open the [Frame Timing Monitor](../Dalamud/Interface/Internal/Windows/FrameTimin
 - Original kernel Present temporarily releases every recursive level of framework ownership on the calling thread, then restores the exact depth, including exceptional paths.
 - Test presents, unrelated output windows, unavailable backends, and unbuilt font atlases leave presentation queues and bookkeeping untouched.
 
-Recognized NvPresent participation enables automatic `SetMultithreadProtected(true)` in every presentation mode. The backend reasserts protection after native device entry and disables it during disposal only if it observed a disabled-to-enabled transition. A false policy makes no protection-setting calls; explicit device-gate use is independent of that policy.
+The backend requests automatic D3D11 multithread protection only after positive NvPresent detection. When the game replaces its chain, the retained backend stops reasserting protection until a new inspection detects NvPresent. Withdrawing a request leaves the shared setting untouched.
+
+The backend logs the request and reads the effective state before and after initial device entry. A missing `ID3D11Multithread` produces a warning. When requested, each backend device lock reasserts `SetMultithreadProtected(TRUE)` after entry because middleware can restore temporary settings. Disposal and construction rollback disable protection only if a setter reported a disabled-to-enabled transition. This shared Boolean cannot identify other components that have since come to rely on protection.
+
+In Debug, `DALAMUD_BYPASS_D3D11_MULTITHREAD_PROTECTION=1` skips all protection changes, including reassertion and disposal. Explicit locking remains in place. Release ignores this variable. Debug logs the number of protected observations per 1,024 game frames at Information level. The read occurs before Step, outside native Present, independently of the previous DXGI result. Discard windows that include runtime creation, teardown, resize or route changes. Identical observed states or an unavailable interface make a comparison inconclusive.
 
 `BeginResize()` introduces independent, idempotent scopes that can finish on another thread. Pending/active scopes revoke replay and advance a generation under short writer transactions. Native `ResizeBuffers` calls and ReShade destroy/init gaps execute without retaining a thread-owned device or snapshot writer lock.
 
@@ -80,23 +84,13 @@ Callback capture and overlay replay now restore the exact viewport and scissor r
 
 ## Swap-chain discovery and ownership
 
-The ReShade-only internal unwrapper is replaced by [separate COM, ReShade, and NvPresent helpers](../Dalamud/Interface/Internal/Unwrapper/). Selected paths repeatedly peel ReShade/NvPresent in either nesting order, sharing cycle detection and a limit of 64 recognized wrappers.
+[SwapChainInspection](../Dalamud/Interface/Internal/Unwrapper/SwapChainInspection.cs) inspects an owned reference to the live game chain during route setup. It checks the three IUnknown method owners and follows verified ReShade proxies with cycle detection and a 64-step limit. Inspection stops at NvPresent without unwrapping it or hooking its methods. The result describes chain participation and cannot establish the driver's Smooth Motion setting.
 
-COM checks cover mapped ranges, vtables/function pointers, exact `S_OK` with non-null query results, self-reference, and forward progress. Memory traversal uses actual region ends. The backend's separate ReShade/GShade peeler receives matching bounds and progress fixes.
-
-`SwapChainForwardingResolver` derives NvPresent's wrapped chain from its `GetDesc` forwarding code. The decoder requires receiver/descriptor forwarding to vtable slot 12 and limits analysis to 128 bytes, 64 instructions, four aligned pointer fields, and field displacement `0x10000`. Unsupported instructions, control flow, argument clobbering, or forwarding layouts fail the selected strict unwrap path.
-
-`NvPresentDetector.Inspect()` examines an owned local reference before hook-mode selection and global unwrapping:
-
-| Result | Behavior |
+| Result | Evidence |
 | --- | --- |
-| `Detected` | NvPresent module ownership enables device protection and main-viewport callback capture in every presentation mode. |
-| `NotDetected` | Discovery reaches a system-directory DXGI/D3D11 terminal without NvPresent. |
-| `Unknown` | Opaque, invalid, cyclic, or unresolved discovery logs a warning and retains the conditional fallback. |
-
-Detection is independent of private forwarding decoding. Successful addon/legacy ReShade selection bypasses strict NvPresent unwrapping while using detection for protection policy.
-
-[SwapChainHelper](../Dalamud/Interface/Internal/SwapChainHelper.cs) retains the acquired unwrapped COM reference until hooks/backend resources are disposed, replacing a cache whose pointer could outlive its temporary owner. Reset explicitly releases that reference.
+| `Detected` | The IUnknown methods belong to NvPresent. |
+| `NotDetected` | Discovery reached a verified system DXGI or D3D11 terminal without NvPresent. |
+| `Unknown` | Inspection could not establish either result. |
 
 ## Asynchronous shutdown and native callbacks
 

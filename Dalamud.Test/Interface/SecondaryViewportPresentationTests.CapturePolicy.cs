@@ -68,8 +68,8 @@ public partial class SecondaryViewportPresentationTests
 
     [Theory]
     [InlineData("Detected", true)]
-    [InlineData("NotDetected", false)]
-    [InlineData("Unknown", false)]
+    [InlineData("NotDetected", true)]
+    [InlineData("Unknown", true)]
     public void ProtectionPolicyCoversEachInspectionResult(string detection, bool expected)
     {
         var participation = Enum.Parse<NvPresentDetector.DetectionResult>(detection);

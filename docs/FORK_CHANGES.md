@@ -44,7 +44,7 @@ Open the [Frame Timing Monitor](../Dalamud/Interface/Internal/Windows/FrameTimin
 - Original kernel Present temporarily releases every recursive level of framework ownership on the calling thread, then restores the exact depth, including exceptional paths.
 - Test presents, unrelated output windows, unavailable backends, and unbuilt font atlases leave presentation queues and bookkeeping untouched.
 
-The backend requests automatic D3D11 multithread protection only after positive NvPresent detection. When the game replaces its chain, the retained backend stops reasserting protection until a new inspection detects NvPresent. Withdrawing a request leaves the shared setting untouched.
+The backend requests automatic D3D11 multithread protection wherever available on every route, including when Smooth Motion is off or NvPresent participation is unknown. Reverting the all-route policy commit and rebuilding restores detection-only requests while preserving device locking, direct drawing and both Debug comparisons.
 
 The backend logs the request and reads the effective state before and after initial device entry. A missing `ID3D11Multithread` produces a warning. When requested, each backend device lock reasserts `SetMultithreadProtected(TRUE)` after entry because middleware can restore temporary settings. Disposal and construction rollback disable protection only if a setter reported a disabled-to-enabled transition. This shared Boolean cannot identify other components that have since come to rely on protection.
 

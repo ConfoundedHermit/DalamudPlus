@@ -16,7 +16,7 @@ namespace Dalamud.Interface.Internal;
 internal partial class InterfaceManager
 {
     // Keep the all-route rollout independently reversible without changing capture or lock ownership.
-    private const bool ProtectAllRoutes = false;
+    private const bool ProtectAllRoutes = true;
 
     private DisplayHooks? displayHooks;
     private ReShadeModule? routeModule;

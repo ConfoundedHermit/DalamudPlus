@@ -4,20 +4,24 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 
+using Dalamud.Logging.Internal;
+
 namespace Dalamud.Utility;
 
 /// <summary>Base class for loading resources in dynamic order.</summary>
 internal class DynamicPriorityQueueLoader : IDisposable
 {
+    private static readonly ModuleLog Log = ModuleLog.Create<DynamicPriorityQueueLoader>();
+
     private readonly CancellationTokenSource disposeCancellationTokenSource = new();
     private readonly Task adderTask;
     private readonly Task[] workerTasks;
 
     private readonly Channel<WorkItem> newItemChannel;
     private readonly Channel<object?> workTokenChannel;
-    private readonly List<WorkItem> workItemPending = [];
     private readonly Lock workItemPendingLock = new();
 
+    private List<WorkItem> workItemPending = [];
     private bool disposing;
 
     /// <summary>Initializes a new instance of the <see cref="DynamicPriorityQueueLoader"/> class.</summary>
@@ -49,20 +53,39 @@ internal class DynamicPriorityQueueLoader : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
-        if (this.disposing)
-            return;
+        using (this.workItemPendingLock.EnterScope())
+        {
+            if (this.disposing)
+                return;
 
-        this.disposing = true;
-        this.newItemChannel.Writer.Complete();
+            this.newItemChannel.Writer.Complete();
+            this.disposing = true;
+        }
+
+        try
+        {
+            this.disposeCancellationTokenSource.Cancel();
+        }
+        catch (AggregateException ex)
+        {
+            Log.Error(ex, "A loader cancellation callback failed");
+        }
+
+        // An accepted batch can still be in transit, even after the last worker has exited.
+        this.adderTask.GetAwaiter().GetResult();
         this.workTokenChannel.Writer.Complete();
-        this.disposeCancellationTokenSource.Cancel();
+        List<WorkItem> pending;
+        using (this.workItemPendingLock.EnterScope())
+        {
+            pending = this.workItemPending;
+            this.workItemPending = [];
+        }
 
-        this.adderTask.Wait();
+        foreach (var work in pending)
+            work.Cancel(this.disposeCancellationTokenSource.Token);
+
         Task.WaitAll(this.workerTasks);
-
-        _ = this.adderTask.Exception;
-        foreach (var t in this.workerTasks)
-            _ = t.Exception;
+        this.disposeCancellationTokenSource.Dispose();
     }
 
     /// <summary>Loads a resource according to some order.</summary>
@@ -89,7 +112,7 @@ internal class DynamicPriorityQueueLoader : IDisposable
         if (this.newItemChannel.Writer.TryWrite(work))
             return work.Task;
 
-        work.Dispose();
+        work.Reject();
         return Task.FromException<T>(new ObjectDisposedException(this.GetType().Name));
     }
 
@@ -115,12 +138,11 @@ internal class DynamicPriorityQueueLoader : IDisposable
         }
     }
 
-    /// <summary>Continuously processes work items in <see cref="workItemPending"/>, until all items are processed and
-    /// <see cref="Dispose"/> is called.</summary>
+    /// <summary>Claims pending items until shutdown takes ownership of the remaining queue.</summary>
     private async Task LoopProcessWorkItemAsync()
     {
         var reader = this.workTokenChannel.Reader;
-        while (await reader.WaitToReadAsync())
+        while (!this.disposeCancellationTokenSource.IsCancellationRequested && await reader.WaitToReadAsync())
         {
             if (!reader.TryRead(out _))
                 continue;
@@ -129,7 +151,6 @@ internal class DynamicPriorityQueueLoader : IDisposable
                 continue;
 
             await work.Process(this.disposeCancellationTokenSource.Token);
-            work.Dispose();
         }
     }
 
@@ -138,17 +159,25 @@ internal class DynamicPriorityQueueLoader : IDisposable
     /// <remarks>The order of items of <see cref="workItemPending"/> is undefined after this function.</remarks>
     private WorkItem? ExtractHighestPriorityWorkItem()
     {
+        List<WorkItem>? canceled = null;
+        WorkItem? selected = null;
         using (this.workItemPendingLock.EnterScope())
         {
+            if (this.disposing)
+                return null;
+
             for (var startIndex = 0; startIndex < this.workItemPending.Count - 1;)
             {
                 var span = CollectionsMarshal.AsSpan(this.workItemPending)[startIndex..];
                 ref var lastRef = ref span[^1];
                 foreach (ref var itemRef in span[..^1])
                 {
-                    if (itemRef.CancelAsRequested())
+                    // Cancellation callbacks for a shared token may still be releasing earlier inputs.
+                    // Remove the whole canceled batch on this pass even if the tasks are still pending.
+                    if (itemRef.CancellationToken.IsCancellationRequested)
                     {
-                        itemRef.Dispose();
+                        if (!itemRef.IsCanceled)
+                            (canceled ??= []).Add(itemRef);
                         itemRef = lastRef;
                         this.workItemPending.RemoveAt(this.workItemPending.Count - 1);
                         break;
@@ -160,19 +189,24 @@ internal class DynamicPriorityQueueLoader : IDisposable
                 }
             }
 
-            if (this.workItemPending.Count == 0)
-                return null;
-
-            var last = this.workItemPending[^1];
-            this.workItemPending.RemoveAt(this.workItemPending.Count - 1);
-            if (last.CancelAsRequested())
+            if (this.workItemPending.Count > 0)
             {
-                last.Dispose();
-                return null;
+                selected = this.workItemPending[^1];
+                this.workItemPending.RemoveAt(this.workItemPending.Count - 1);
             }
-
-            return last;
         }
+
+        if (canceled is not null)
+        {
+            foreach (var work in canceled)
+                work.Cancel(work.CancellationToken);
+        }
+
+        if (selected is null || !selected.CancellationToken.IsCancellationRequested)
+            return selected;
+
+        selected.Cancel(selected.CancellationToken);
+        return null;
     }
 
     /// <summary>A read-only implementation of <see cref="IThrottleBasisProvider"/>.</summary>
@@ -189,7 +223,7 @@ internal class DynamicPriorityQueueLoader : IDisposable
     }
 
     /// <summary>Represents a work item added from <see cref="LoadAsync{T}"/>.</summary>
-    private abstract class WorkItem : IComparable<WorkItem>, IDisposable
+    private abstract class WorkItem : IComparable<WorkItem>
     {
         private readonly IThrottleBasisProvider basis;
         private readonly IDisposable?[] disposables;
@@ -204,13 +238,9 @@ internal class DynamicPriorityQueueLoader : IDisposable
             this.disposables = disposables;
         }
 
-        protected CancellationToken CancellationToken { get; }
+        public abstract bool IsCanceled { get; }
 
-        public void Dispose()
-        {
-            foreach (ref var d in this.disposables.AsSpan())
-                Interlocked.Exchange(ref d, null)?.Dispose();
-        }
+        public CancellationToken CancellationToken { get; }
 
         public int CompareTo(WorkItem other)
         {
@@ -221,16 +251,32 @@ internal class DynamicPriorityQueueLoader : IDisposable
             return this.basis.FirstRequestedTick.CompareTo(other.basis.FirstRequestedTick);
         }
 
-        public abstract bool CancelAsRequested();
+        public abstract void Cancel(CancellationToken token);
 
         public abstract ValueTask Process(CancellationToken serviceDisposeToken);
+
+        protected void ReleaseInputs()
+        {
+            foreach (ref var d in this.disposables.AsSpan())
+            {
+                try
+                {
+                    Interlocked.Exchange(ref d, null)?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    Log.Error(ex, "Failed to dispose a loader input");
+                }
+            }
+        }
     }
 
     /// <summary>Typed version of <see cref="WorkItem"/>.</summary>
     private sealed class WorkItem<T> : WorkItem
     {
         private readonly TaskCompletionSource<T> taskCompletionSource;
-        private readonly Func<CancellationToken, Task<T>> immediateLoadFunction;
+        private readonly CancellationTokenRegistration cancellationRegistration;
+        private Func<CancellationToken, Task<T>>? immediateLoadFunction;
 
         public WorkItem(
             IThrottleBasisProvider basis,
@@ -241,49 +287,71 @@ internal class DynamicPriorityQueueLoader : IDisposable
         {
             this.taskCompletionSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
             this.immediateLoadFunction = immediateLoadFunction;
+
+            // Every worker may be awaiting presentation. A queued caller can cancel independently.
+            this.cancellationRegistration = cancellationToken.UnsafeRegister(
+                static (state, token) => ((WorkItem<T>)state!).CompleteCancellation(token), this);
         }
 
         public Task<T> Task => this.taskCompletionSource.Task;
 
-        public override bool CancelAsRequested()
+        public override bool IsCanceled => this.Task.IsCanceled;
+
+        public void Reject()
         {
-            if (!this.CancellationToken.IsCancellationRequested)
-                return false;
+            this.cancellationRegistration.Dispose();
+            this.ReleaseInputs();
+        }
 
-            // Cancel the load task and move on.
-            this.taskCompletionSource.TrySetCanceled(this.CancellationToken);
-
-            // Suppress the OperationCanceledException caused from the above.
-            _ = this.taskCompletionSource.Task.Exception;
-
-            return true;
+        public override void Cancel(CancellationToken token)
+        {
+            this.cancellationRegistration.Dispose();
+            this.CompleteCancellation(token);
         }
 
         public override async ValueTask Process(CancellationToken serviceDisposeToken)
         {
+            // From here until the delegate returns, only this worker can release the inputs.
+            this.cancellationRegistration.Dispose();
+            if (this.immediateLoadFunction is not { } load)
+                return;
+
             try
             {
                 T wrap;
-                if (this.CancellationToken.CanBeCanceled)
+                try
                 {
-                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(
-                        serviceDisposeToken,
-                        this.CancellationToken);
-                    wrap = await this.immediateLoadFunction(cts.Token);
+                    using var cts = this.CancellationToken.CanBeCanceled
+                                        ? CancellationTokenSource.CreateLinkedTokenSource(serviceDisposeToken, this.CancellationToken)
+                                        : null;
+                    var token = cts?.Token ?? serviceDisposeToken;
+                    token.ThrowIfCancellationRequested();
+                    wrap = await load(token);
                 }
-                else
+                finally
                 {
-                    wrap = await this.immediateLoadFunction(serviceDisposeToken);
+                    this.ReleaseInputs();
                 }
 
-                if (!this.taskCompletionSource.TrySetResult(wrap))
-                    (wrap as IDisposable)?.Dispose();
+                this.taskCompletionSource.TrySetResult(wrap);
+            }
+            catch (OperationCanceledException e)
+            {
+                this.taskCompletionSource.TrySetCanceled(e.CancellationToken);
             }
             catch (Exception e)
             {
                 this.taskCompletionSource.TrySetException(e);
                 _ = this.taskCompletionSource.Task.Exception;
             }
+        }
+
+        private void CompleteCancellation(CancellationToken token)
+        {
+            // The channel may hold this shell until another worker is available.
+            this.immediateLoadFunction = null;
+            this.ReleaseInputs();
+            this.taskCompletionSource.TrySetCanceled(token);
         }
     }
 }

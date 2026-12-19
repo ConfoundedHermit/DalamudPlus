@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game;
 using Dalamud.Interface.ImGuiBackend;
+using Dalamud.Interface.ImGuiBackend.Helpers.D3D11;
 using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.Internal;
@@ -29,10 +30,13 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
     private readonly string? debugName;
     private readonly LocalPlugin? ownerPlugin;
     private readonly CancellationToken cancellationToken;
+    private readonly CancellationToken renderQueueShutdown;
     private readonly CancellationTokenRegistration firstUpdateCancellation;
+    private readonly CancellationTokenRegistration firstUpdateShutdown;
     private readonly TaskCompletionSource<IDalamudTextureWrap> firstUpdateTaskCompletionSource =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private readonly Lock viewLock = new();
     private D3D11_TEXTURE2D_DESC desc;
     private ComPtr<ID3D11Texture2D> tex;
     private ComPtr<ID3D11ShaderResourceView> srv;
@@ -46,19 +50,24 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
     /// <param name="debugName">Name for debug display purposes.</param>
     /// <param name="ownerPlugin">The owner plugin.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
+    /// <param name="renderQueueShutdown">Cancels pending captures even when there are no further framework ticks.</param>
     public ViewportTextureWrap(
-        ImGuiViewportTextureArgs args, string? debugName, LocalPlugin? ownerPlugin, CancellationToken cancellationToken)
+        ImGuiViewportTextureArgs args, string? debugName, LocalPlugin? ownerPlugin, CancellationToken cancellationToken,
+        CancellationToken renderQueueShutdown = default)
     {
         this.args = args;
         this.debugName = debugName;
         this.ownerPlugin = ownerPlugin;
         this.cancellationToken = cancellationToken;
+        this.renderQueueShutdown = renderQueueShutdown;
 
         // A canceled tick may never run. Only settle the task here. The presentation callback
         // owns any in-flight resources until it leaves the graphics and snapshot locks.
-        this.firstUpdateCancellation = cancellationToken.UnsafeRegister(
-            static (state, token) => ((TaskCompletionSource<IDalamudTextureWrap>)state!).TrySetCanceled(token),
-            this.firstUpdateTaskCompletionSource);
+        this.firstUpdateCancellation = cancellationToken.UnsafeRegister(Cancel, this.firstUpdateTaskCompletionSource);
+        this.firstUpdateShutdown = renderQueueShutdown.UnsafeRegister(Cancel, this.firstUpdateTaskCompletionSource);
+
+        static void Cancel(object? state, CancellationToken token) =>
+            ((TaskCompletionSource<IDalamudTextureWrap>)state!).TrySetCanceled(token);
     }
 
     /// <summary>Finalizes an instance of the <see cref="ViewportTextureWrap"/> class.</summary>
@@ -70,7 +79,7 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         get
         {
             var t = (nint)this.srv.Get();
-            return t == nint.Zero ? Service<DalamudAssetManager>.Get().Empty4X4.Handle : new ImTextureID(this.srv.Get());
+            return t == nint.Zero ? Service<DalamudAssetManager>.Get().Empty4X4.Handle : new ImTextureID(t);
         }
     }
 
@@ -83,7 +92,15 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
     /// <summary>Gets the task for the initial viewport capture.</summary>
     public Task<IDalamudTextureWrap> FirstUpdateTask => this.firstUpdateTaskCompletionSource.Task;
 
-    private bool StopRequested => this.updatesStopped || this.cancellationToken.IsCancellationRequested;
+    private bool StopRequested => this.updatesStopped || this.cancellationToken.IsCancellationRequested ||
+                                  this.renderQueueShutdown.IsCancellationRequested;
+
+    /// <inheritdoc/>
+    public unsafe IDalamudTextureWrap CreateWrapSharingLowLevelResource()
+    {
+        lock (this.viewLock)
+            return new UnknownTextureWrap((IUnknown*)this.srv.Get(), this.Width, this.Height, true);
+    }
 
     /// <summary>Schedules a viewport copy before or after a subsequent render through the framework queue.</summary>
     public void QueueUpdate()
@@ -91,21 +108,14 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         if (this.StopRequested)
             return;
 
-        Service<Framework>.Get().RunOnTick(
-            () =>
-            {
-                if (this.StopRequested)
-                    return;
-
-                var manager = Service<InterfaceManager>.Get();
-                if (TextureManager.GetRenderDeviceError(manager.Backend) is { } error)
-                    this.StopUpdates(error);
-                else if (this.args.TakeBeforeImGuiRender)
-                    manager.RunBeforeImGuiRender(this.Update);
-                else
-                    manager.RunAfterImGuiRender(this.Update);
-            },
-            cancellationToken: this.cancellationToken);
+        try
+        {
+            Service<Framework>.Get().RunOnTick(this.QueueCopy, cancellationToken: this.cancellationToken);
+        }
+        catch (Exception e)
+        {
+            this.StopUpdates(e);
+        }
     }
 
     /// <summary>Queues the texture for disposal through <see cref="InterfaceManager.DeferUntilFrameRetired"/>.</summary>
@@ -119,9 +129,36 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
     void IDeferredDisposable.RealDispose()
     {
         _ = this.FirstUpdateTask.Exception;
-        this.tex.Reset();
-        this.srv.Reset();
-        this.rtv.Reset();
+        using var oldSrv = default(ComPtr<ID3D11ShaderResourceView>);
+        using var oldRtv = default(ComPtr<ID3D11RenderTargetView>);
+        using var oldTex = default(ComPtr<ID3D11Texture2D>);
+        lock (this.viewLock)
+        {
+            oldSrv.Swap(ref this.srv);
+            oldRtv.Swap(ref this.rtv);
+            oldTex.Swap(ref this.tex);
+        }
+    }
+
+    private void QueueCopy()
+    {
+        if (this.StopRequested)
+            return;
+
+        try
+        {
+            var manager = Service<InterfaceManager>.Get();
+            if (TextureManager.GetRenderDeviceError(manager.Backend) is { } error)
+                this.StopUpdates(error);
+            else if (this.args.TakeBeforeImGuiRender)
+                manager.RunBeforeImGuiRender(this.Update, this.cancellationToken);
+            else
+                manager.RunAfterImGuiRender(this.Update, this.cancellationToken);
+        }
+        catch (Exception e)
+        {
+            this.StopUpdates(e);
+        }
     }
 
     /// <summary>Copies the viewport during a serialized presentation callback.</summary>
@@ -134,6 +171,9 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         {
             var backend = Service<InterfaceManager>.Get().Backend
                           ?? throw new InvalidOperationException("The ImGui backend is not available.");
+            var manager = Service<TextureManager>.GetNullable()
+                          ?? throw new InvalidOperationException("The texture manager is not available.");
+            using var operation = manager.EnterRenderOperation(this.cancellationToken);
             var textureChanged = false;
             if (!backend.TryReadViewportBackBuffer(this.args.ViewportId, handle => textureChanged = this.UpdateFromBackBuffer(handle, backend)))
             {
@@ -147,10 +187,11 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
 
             // Keep tracking locks and task completion outside the backend graphics locks.
             this.cancellationToken.ThrowIfCancellationRequested();
+            this.renderQueueShutdown.ThrowIfCancellationRequested();
             if (textureChanged)
             {
-                Service<TextureManager>.Get().Blame(this, this.ownerPlugin);
-                Service<TextureManager>.Get().BlameSetName(
+                manager.Blame(this, this.ownerPlugin);
+                manager.BlameSetName(
                     this,
                     this.debugName ?? $"{nameof(ViewportTextureWrap)}({this.args})");
             }
@@ -160,6 +201,7 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
                 // Cancellation and publication compete for the same task. A successful handoff
                 // transfers ownership to the caller for the rest of the automatic updates.
                 this.cancellationToken.ThrowIfCancellationRequested();
+                this.renderQueueShutdown.ThrowIfCancellationRequested();
                 if (!this.firstUpdateTaskCompletionSource.TrySetResult(this))
                 {
                     this.Release(defer: false);
@@ -167,6 +209,7 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
                 }
 
                 this.firstUpdateCancellation.Unregister();
+                this.firstUpdateShutdown.Unregister();
             }
 
             if (this.args.AutoUpdate)
@@ -183,13 +226,16 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         this.updatesStopped = true;
         if (this.FirstUpdateTask.IsCompletedSuccessfully)
         {
-            if (error is not OperationCanceledException || !this.cancellationToken.IsCancellationRequested)
+            if (!this.renderQueueShutdown.IsCancellationRequested &&
+                (error is not OperationCanceledException || !this.cancellationToken.IsCancellationRequested))
                 Log.Warning(error, "Stopped automatic capture of viewport {ViewportId}", this.args.ViewportId);
             return;
         }
 
         if (this.cancellationToken.IsCancellationRequested)
             this.firstUpdateTaskCompletionSource.TrySetCanceled(this.cancellationToken);
+        else if (this.renderQueueShutdown.IsCancellationRequested)
+            this.firstUpdateTaskCompletionSource.TrySetCanceled(this.renderQueueShutdown);
         else
             this.firstUpdateTaskCompletionSource.TrySetException(error);
 
@@ -276,32 +322,35 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
                     srvTemp.GetAddressOf())
                 .ThrowOnError();
 
-            if (this.srv.Get() is not null)
+            lock (this.viewLock)
+            {
+                this.desc = texDesc;
+                srvTemp.Swap(ref this.srv);
+                rtvTemp.Swap(ref this.rtv);
+                texTemp.Swap(ref this.tex);
+            }
+
+            if (!srvTemp.IsEmpty() && Service<InterfaceManager>.GetNullable(ExceptionPropagationMode.None) is { } manager)
             {
                 // Retain replaced resources until snapshots stop borrowing the old SRV.
-                // Detach the fields to transfer their COM references to the retirement callback.
-                var retiredSrv = this.srv;
-                var retiredRtv = this.rtv;
-                var retiredTex = this.tex;
-                Service<InterfaceManager>.Get().DeferUntilFrameRetired(
+                var retiredSrv = srvTemp;
+                var retiredRtv = rtvTemp;
+                var retiredTex = texTemp;
+                srvTemp.Detach();
+                rtvTemp.Detach();
+                texTemp.Detach();
+                manager.DeferUntilFrameRetired(
                     () =>
                     {
                         retiredSrv.Dispose();
                         retiredRtv.Dispose();
                         retiredTex.Dispose();
                     });
-                this.srv.Detach();
-                this.rtv.Detach();
-                this.tex.Detach();
             }
-
-            this.desc = texDesc;
-            srvTemp.Swap(ref this.srv);
-            rtvTemp.Swap(ref this.rtv);
-            texTemp.Swap(ref this.tex);
         }
 
         using var copy = FrameTimingDetail.Begin(DetailPhase.ViewportCopy, DetailGroup.Readback, target: this.args.ViewportId);
+        using (new D3D11PredicationScope(context.Get()))
         using (copy.Id != 0 && backend.Renderer is Dx11Renderer renderer ? renderer.BeginViewportCopy(context.Get(), copy) : default)
         {
             context.Get()->CopySubresourceRegion(
@@ -339,8 +388,9 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
 
         this.updatesStopped = true;
         this.firstUpdateCancellation.Unregister();
-        if (defer)
-            Service<InterfaceManager>.GetNullable()?.EnqueueDeferredDispose(this);
+        this.firstUpdateShutdown.Unregister();
+        if (defer && Service<InterfaceManager>.GetNullable(ExceptionPropagationMode.None) is { } manager)
+            manager.EnqueueDeferredDispose(this);
         else
             ((IDeferredDisposable)this).RealDispose();
     }

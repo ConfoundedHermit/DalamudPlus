@@ -3,9 +3,6 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.Textures.TextureWraps.Internal;
-
-using TerraFX.Interop.Windows;
 
 namespace Dalamud.Interface.Textures.TextureWraps;
 
@@ -52,12 +49,8 @@ public abstract class ForwardingTextureWrap : IDalamudTextureWrap
     }
 
     /// <inheritdoc/>
-    public virtual unsafe IDalamudTextureWrap CreateWrapSharingLowLevelResource()
-    {
-        // Dalamud specific: IDalamudTextureWrap always points to an ID3D11ShaderResourceView.
-        var handle = (IUnknown*)this.Handle.Handle;
-        return new UnknownTextureWrap(handle, this.Width, this.Height, true);
-    }
+    public virtual IDalamudTextureWrap CreateWrapSharingLowLevelResource() =>
+        this.GetWrap().CreateWrapSharingLowLevelResource();
 
     /// <inheritdoc/>
     public override string ToString() => $"{this.GetType()}({(this.TryGetWrap(out var wrap) ? wrap : null)})";

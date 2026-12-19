@@ -1,0 +1,392 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Internal;
+using Dalamud.Interface.Textures;
+using Dalamud.Interface.Textures.Internal;
+using Dalamud.Interface.Textures.TextureWraps;
+using Dalamud.Utility;
+using Dalamud.Utility.Timing;
+
+using TerraFX.Interop.DirectX;
+
+using Xunit;
+
+using NativeComObject = Dalamud.Test.Interface.BackendConstructionTests.NativeComObject;
+
+namespace Dalamud.Test.Interface;
+
+public partial class SecondaryViewportPresentationTests
+{
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void UploadImage(nint context, nint resource, uint index, nint box, nint data, uint pitch, uint depth);
+
+    [Fact]
+    public void ArrayReadbackUsesOnlyTheFirstImageForDirectAndModifiedReadsAndMapsAllImagesInOrder()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var device = ReadComPointer(fixture.Backend.Renderer, "device");
+            var context = ReadComPointer(fixture.Backend.Renderer, "context");
+            var manager = CreateReadbackManager(out var renderLock, out _);
+            using var textures = new ViewportTextureFixture(device, manager);
+            var provider = textures.Textures;
+            using var source = CreateArraySource(device, context);
+            using var scope = renderLock.EnterScope();
+            using var pipeline = fixture.BindPipelineState(1, 2);
+
+            // A direct read needs no conversion resources, including when Uv1 is omitted.
+            var drawer = provider.SimpleDrawer;
+            SetField<TextureManager.SimpleDrawerImpl?>(provider, "simpleDrawer", null);
+            CheckFirstImage(provider.GetRawImageAsync(source, leaveWrapOpen: true).GetAwaiter().GetResult());
+            CheckFirstImage(provider.GetRawImageAsync(source, default, true).GetAwaiter().GetResult());
+            CheckFirstImage(provider.GetRawImageAsync(source, new() { Uv1 = Vector2.One }, true).GetAwaiter().GetResult());
+            SetField(provider, "simpleDrawer", drawer);
+
+            foreach (var opaque in new[] { false, true })
+            {
+                var args = new TextureModificationArgs { Uv0 = new(0.5f, 0), MakeOpaque = opaque };
+                var pixel = provider.GetRawImageAsync(source, args, true).GetAwaiter().GetResult();
+                Assert.Equal(1, pixel.Specification.Width);
+                Assert.Equal(opaque ? 0xFF98BADCu : 0x0098BADCu, BitConverter.ToUInt32(pixel.RawData));
+                pipeline.AssertRestored();
+            }
+
+            var records = CaptureOptionalWork(DetailGroup.Readback, () =>
+            {
+                var all = provider.GetAllRawImagesAsync(source, leaveWrapOpen: true).GetAwaiter().GetResult();
+                Assert.Equal(2, all.MipLevels);
+                Assert.Equal(new[] { 2, 1, 2, 1 }, all.Images.Select(x => x.Specification.Width));
+                Assert.All(all.Images, image => Assert.Equal(1, image.Specification.Height));
+                Assert.Equal(new[] { 0x80634221u, 0xFF010203u, 0xFF040506u, 0xFF070809u },
+                             all.Images.Select(image => BitConverter.ToUInt32(image.RawData)));
+                CheckFirstImage(all.Images[0]);
+            });
+            foreach (var phase in new[] { DetailPhase.ReadbackMap, DetailPhase.ReadbackCopy, DetailPhase.ReadbackUnmap })
+                Assert.Equal(new[] { 0, 1, 2, 3 }, records.Where(r => r.Phase == phase).OrderBy(r => r.Id).Select(r => r.Ordinal));
+            pipeline.AssertRestored();
+        });
+
+        static void CheckFirstImage((RawImageSpecification Specification, byte[] RawData) image)
+        {
+            Assert.Equal((2, 1), (image.Specification.Width, image.Specification.Height));
+            Assert.Equal(0x80634221u, BitConverter.ToUInt32(image.RawData));
+            Assert.Equal(0x0098BADCu, BitConverter.ToUInt32(image.RawData, 4));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReadbackUnmapsExactlyTheSuccessfulSubresourcesOnFailureOrCancellation(bool cancel)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var manager = CreateReadbackManager(out var renderLock, out _);
+        var textures = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
+        GC.SuppressFinalize(textures);
+        using var lifetime = new CancellationTokenSource();
+        SetField(textures, "disposeCts", lifetime);
+        SetField(textures, "interfaceManager", manager);
+        using var scope = renderLock.EnterScope();
+        using var view = new NativeComObject(8);
+        using var texture = new NativeComObject(11);
+        using var device = new NativeComObject(41);
+        using var context = new NativeComObject(16);
+        using var gate = new NativeComObject(7);
+        using var cancellation = new CancellationTokenSource();
+        var samples = 4u;
+        var attempts = new List<uint>();
+        var unmaps = new List<uint>();
+        var entered = 0;
+        var left = 0;
+        var invalid = false;
+        var interrupt = true;
+        var data = GC.AllocateArray<byte>(8, pinned: true);
+        view.SetCallback(0, Query(view));
+        view.SetCallback(7, new GetOffscreenResource((nint _, out nint value) => value = texture.Acquire()));
+        texture.SetCallback(0, Query(texture));
+        texture.SetCallback(3, new GetPulseDevice((nint _, out nint value) => value = device.Acquire()));
+        texture.SetCallback(10, new GetPulseDescription((nint _, out D3D11_TEXTURE2D_DESC desc) => desc = new()
+        {
+            Width = 2,
+            Height = 1,
+            MipLevels = 2,
+            ArraySize = 2,
+            SampleDesc = new(samples, 0),
+            Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
+            CPUAccessFlags = (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ,
+        }));
+        device.SetCallback(40, new GetOffscreenResource((nint _, out nint value) => value = context.Acquire()));
+        context.SetCallback(0, Query(gate));
+        gate.SetMultithreadCallbacks(() => entered++, () => left++, _ => true, () => true);
+        context.SetCallback(14, new MapTexel((nint _, nint resource, uint index, D3D11_MAP type, uint _, out D3D11_MAPPED_SUBRESOURCE mapped) =>
+        {
+            invalid |= entered != left + 1 || resource != texture.Address || type != D3D11_MAP.D3D11_MAP_READ;
+            attempts.Add(index);
+            mapped = new() { RowPitch = 8, DepthPitch = 8 };
+            if (interrupt && index == 2)
+            {
+                if (!cancel)
+                    return unchecked((int)0x80004005);
+                cancellation.Cancel();
+            }
+
+            Unsafe.As<D3D11_MAPPED_SUBRESOURCE, nint>(ref mapped) = Marshal.UnsafeAddrOfPinnedArrayElement(data, 0);
+            return 0;
+        }));
+        context.SetCallback(15, new UnmapTexel((_, resource, index) =>
+        {
+            invalid |= entered != left + 1 || resource != texture.Address;
+            unmaps.Add(index);
+        }));
+
+        using (var source = new ReadbackSource(view.Acquire()))
+        {
+            Assert.Throws<NotSupportedException>(() => textures.GetRawImageAsync(source, default, true, token).GetAwaiter().GetResult());
+            Assert.Throws<NotSupportedException>(() => textures.GetRawImageAsync(source, new() { MakeOpaque = true }, true, token).GetAwaiter().GetResult());
+            Assert.Throws<NotSupportedException>(() => textures.GetAllRawImagesAsync(source, true, token).GetAwaiter().GetResult());
+            Assert.Equal(0, entered);
+
+            samples = 1;
+            var read = textures.GetAllRawImagesAsync(source, true, cancellation.Token);
+            if (cancel)
+                Assert.ThrowsAny<OperationCanceledException>(() => read.GetAwaiter().GetResult());
+            else
+                Assert.Throws<COMException>(() => read.GetAwaiter().GetResult());
+            Assert.Equal(new uint[] { 0, 1, 2 }, attempts);
+            Assert.Equal(cancel ? new uint[] { 0, 1, 2 } : new uint[] { 0, 1 }, unmaps);
+            Assert.Equal((1, 1), (entered, left));
+            interrupt = false;
+            attempts.Clear();
+            unmaps.Clear();
+            var retry = textures.GetAllRawImagesAsync(source, true, token);
+            Assert.True(retry.IsCompletedSuccessfully, retry.Exception?.ToString());
+            Assert.Equal(new uint[] { 0, 1, 2, 3 }, attempts);
+            Assert.Equal(attempts, unmaps);
+            Assert.Equal((2, 2), (entered, left));
+            Assert.False(invalid);
+        }
+
+        Assert.All(new[] { view, texture, device, context, gate }, resource => Assert.Equal(1, resource.ReferenceCount));
+        GC.KeepAlive(data);
+
+        static GetDeviceCallback Query(NativeComObject resource) => (nint _, nint _, out nint value) =>
+        {
+            value = resource.Acquire();
+            return 0;
+        };
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public void ConversionOwnsOneIndependentSourceBeforeTheLoaderCanRun(bool cancel, bool leaveOpen)
+    {
+        var token = TestContext.Current.CancellationToken;
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var device = ReadComPointer(fixture.Backend.Renderer, "device");
+            var context = ReadComPointer(fixture.Backend.Renderer, "context");
+            var manager = CreateReadbackManager(out var renderLock, out var queue);
+            using var textures = new ViewportTextureFixture(device, manager);
+            using var loader = new DynamicPriorityQueueLoader(1);
+            SetField(textures.Textures, "dynamicPriorityTextureLoader", loader);
+            using var cancellation = new CancellationTokenSource();
+            using var started = new ManualResetEventSlim();
+            var release = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var busy = loader.LoadAsync(null, ct =>
+            {
+                started.Set();
+                return release.Task.WaitAsync(Limit, ct);
+            }, default);
+            Assert.True(started.Wait(Limit));
+
+            var source = CreateArraySource(device, context);
+            source.ThrowOnDispose = !leaveOpen;
+            var converted = textures.Textures.CreateFromExistingTextureAsync(
+                source, new() { MakeOpaque = true }, leaveWrapOpen: leaveOpen, cancellationToken: cancellation.Token);
+            var retained = Assert.Single(source.Shares);
+            Assert.Equal(0, source.Disposals);
+            if (leaveOpen)
+                source.Dispose();
+            if (cancel)
+                cancellation.Cancel();
+            release.SetResult(1);
+            Assert.Equal(1, busy.WaitAsync(Limit).GetAwaiter().GetResult());
+
+            if (cancel)
+            {
+                Assert.ThrowsAny<OperationCanceledException>(() => converted.WaitAsync(Limit, token).GetAwaiter().GetResult());
+            }
+            else
+            {
+                Assert.True(SpinWait.SpinUntil(() => !queue.IsEmpty || converted.IsCompleted, Limit));
+                Assert.Single(queue);
+                using var scope = renderLock.EnterScope();
+                var drain = typeof(InterfaceManager).GetMethod("PreImGuiRender", PrivateInstance)!.CreateDelegate<Action>(manager);
+                drain();
+                using var result = converted.WaitAsync(Limit).GetAwaiter().GetResult();
+                Assert.Equal(0xFF634221u, textures.ReadPixel(result));
+            }
+
+            Assert.Empty(queue);
+            Assert.Equal(1, source.Disposals);
+            Assert.True(SpinWait.SpinUntil(() => retained.Disposals == 1, Limit));
+            Assert.Empty(retained.Shares);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConversionRejectedAfterLoaderRemovalReleasesItsShareAndHonorsOriginalOwnership(bool leaveOpen)
+    {
+        var textures = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
+        GC.SuppressFinalize(textures);
+        using var view = new NativeComObject(3);
+        var source = new ReadbackSource(view.Acquire()) { ThrowOnDispose = !leaveOpen };
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => textures.CreateFromExistingTextureAsync(
+            source, leaveWrapOpen: leaveOpen, cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(1, Assert.Single(source.Shares).Disposals);
+        Assert.Equal(leaveOpen ? 0 : 1, source.Disposals);
+        if (leaveOpen)
+            source.Dispose();
+        Assert.Equal(1, view.ReferenceCount);
+    }
+
+    [Fact]
+    public void ModifiedReadResumingAfterShutdownCannotAllocateOrQueueConversion()
+    {
+        var token = TestContext.Current.CancellationToken;
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var device = ReadComPointer(fixture.Backend.Renderer, "device");
+            var context = ReadComPointer(fixture.Backend.Renderer, "context");
+            var manager = CreateReadbackManager(out _, out var queue);
+            using var textures = new ViewportTextureFixture(device, manager);
+            using var source = CreateArraySource(device, context);
+            using var acquired = new ManualResetEventSlim();
+            using var resume = new ManualResetEventSlim();
+            var resumed = false;
+            source.OnShare = () =>
+            {
+                acquired.Set();
+                resumed = resume.Wait(Limit);
+            };
+
+            var read = Task.Run(() => textures.Textures.GetRawImageAsync(source, new() { MakeOpaque = true }, true, token), token);
+            try
+            {
+                Assert.True(acquired.Wait(Limit));
+                // The fixture normally borrows the device. Give the service its own reference for shutdown.
+                Marshal.AddRef(device);
+                var shutdown = ((IInternalAsyncDisposableService)textures.Textures).DisposeServiceAsync();
+                shutdown.WaitAsync(Limit).GetAwaiter().GetResult();
+                Assert.Equal(nint.Zero, ReadComPointer(textures.Textures, "device"));
+                Assert.Throws<ObjectDisposedException>(() => textures.Textures.SimpleDrawer);
+            }
+            finally
+            {
+                resume.Set();
+            }
+
+            Assert.ThrowsAny<OperationCanceledException>(() => read.WaitAsync(Limit, token).GetAwaiter().GetResult());
+            Assert.True(resumed);
+            Assert.Empty(queue);
+            Assert.Equal(1, Assert.Single(source.Shares).Disposals);
+            Assert.Equal(0, source.Disposals);
+        });
+    }
+
+    private static InterfaceManager CreateReadbackManager(out Lock renderLock, out ConcurrentQueue<Action> queue)
+    {
+        var manager = (InterfaceManager)RuntimeHelpers.GetUninitializedObject(typeof(InterfaceManager));
+        GC.SuppressFinalize(manager);
+        SetField(manager, "renderDalamudLock", renderLock = new Lock());
+        SetField(manager, "runBeforeImGuiRender", queue = new ConcurrentQueue<Action>());
+        return manager;
+    }
+
+    private static ReadbackSource CreateArraySource(nint device, nint context)
+    {
+        var desc = new D3D11_TEXTURE2D_DESC
+        {
+            Width = 2,
+            Height = 1,
+            ArraySize = 2,
+            MipLevels = 2,
+            Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc = new(1, 0),
+            BindFlags = (uint)D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE,
+        };
+        Marshal.ThrowExceptionForHR(ComMethod<PipelineState.CreateTextureCallback>(device, 5)(device, ref desc, 0, out var texture));
+        try
+        {
+            var upload = ComMethod<UploadImage>(context, 48);
+            uint[] pixels = [0x80634221u, 0x0098BADCu, 0xFF010203u, 0xFF040506u, 0xFF070809u, 0xFF070809u];
+            using var pin = pixels.AsMemory().Pin();
+            upload(context, texture, 0, 0, Marshal.UnsafeAddrOfPinnedArrayElement(pixels, 0), 8, 8);
+            upload(context, texture, 1, 0, Marshal.UnsafeAddrOfPinnedArrayElement(pixels, 2), 4, 4);
+            upload(context, texture, 2, 0, Marshal.UnsafeAddrOfPinnedArrayElement(pixels, 3), 8, 8);
+            upload(context, texture, 3, 0, Marshal.UnsafeAddrOfPinnedArrayElement(pixels, 5), 4, 4);
+            Marshal.ThrowExceptionForHR(ComMethod<PipelineState.CreateViewCallback>(device, 7)(device, texture, 0, out var view));
+            return new(view);
+        }
+        finally
+        {
+            Marshal.Release(texture);
+        }
+    }
+
+    /// <summary>Releases immediately so any access to an expired source is observable.</summary>
+    private sealed class ReadbackSource(nint view) : IDalamudTextureWrap
+    {
+        private int disposals;
+
+        public int Width => 2;
+
+        public int Height => 1;
+
+        public ImTextureID Handle => this.Disposals == 0 ? new(view) : throw new ObjectDisposedException(nameof(ReadbackSource));
+
+        public List<ReadbackSource> Shares { get; } = [];
+
+        public Action? OnShare { get; set; }
+
+        public bool ThrowOnDispose { get; set; }
+
+        public int Disposals => Volatile.Read(ref this.disposals);
+
+        public IDalamudTextureWrap CreateWrapSharingLowLevelResource()
+        {
+            Marshal.AddRef((nint)this.Handle.Handle);
+            var shared = new ReadbackSource(view);
+            this.Shares.Add(shared);
+            this.OnShare?.Invoke();
+            return shared;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Increment(ref this.disposals) == 1)
+                Marshal.Release(view);
+            if (this.ThrowOnDispose)
+                throw new InvalidOperationException("Conversion input disposal failed.");
+        }
+
+        public override string ToString() => this.Handle.Handle.ToString("X");
+    }
+}

@@ -1,0 +1,473 @@
+using System;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.ImGuiBackend.Renderers;
+using Dalamud.Interface.Textures.TextureWraps;
+
+using TerraFX.Interop.DirectX;
+
+using Xunit;
+
+namespace Dalamud.Test.Interface;
+
+public partial class SecondaryViewportPresentationTests
+{
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    public void CallbackResetResumesTheCurrentPassOnItsOwnTarget(bool capture, bool secondary, bool reset)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var backend = fixture.Backend;
+            SetField(backend, "forceGameThreadCallbackCapture", capture);
+            backend.Step();
+            backend.Step();
+            var device = ReadComPointer(backend.Renderer, "device");
+            var context = ReadComPointer(backend.Renderer, "context");
+            using var predicate = new RenderingPredicate(device, context);
+            using var source = new SampledOutput(device, context);
+            var calls = 0;
+            nint texture = 0;
+            Exception? failure = null;
+            DrawCallback change = (_, _) => failure = Record.Exception(() =>
+            {
+                calls++;
+                predicate.AssertBound(false);
+                texture = AcquireBoundTexture(context);
+                fixture.ClearBoundTarget(Vector4.Zero);
+                ComMethod<RemoveTargets>(context, 33)(context, 0, 0, 0);
+                source.BindOutput();
+                predicate.Bind();
+            });
+            DrawCallback inspect = (_, _) => failure ??= Record.Exception(() =>
+            {
+                calls++;
+                predicate.AssertBound(!reset);
+                source.AssertOutput(!reset);
+                predicate.Unbind();
+                // Observe the actual target before the secondary Present or layer composite.
+                Assert.Equal(reset ? 0xff0000ffu : 0u, ReadRgbaPixel(device, context, texture, 2, 2));
+                predicate.Bind();
+            });
+            backend.BuildUi += () =>
+            {
+                var viewport = secondary ? ImGui.GetPlatformIO().Viewports[1] : ImGui.GetMainViewport();
+                var list = ImGui.GetForegroundDrawList(viewport);
+                AddCallback(NativeAddress(list), Marshal.GetFunctionPointerForDelegate(change), 1);
+                if (reset)
+                    AddCallback(NativeAddress(list), (nint)ImDrawCallbackEnum.ResetRenderState, 0);
+                list.AddImage(source.Handle, viewport.Pos, viewport.Pos + new Vector2(16));
+                AddCallback(NativeAddress(list), Marshal.GetFunctionPointerForDelegate(inspect), 2);
+            };
+
+            try
+            {
+                backend.Step();
+                backend.Render();
+                Assert.Null(failure);
+                Assert.Equal(2, calls);
+                predicate.AssertBound(false);
+                source.AssertOutput(false);
+            }
+            finally
+            {
+                if (texture != 0)
+                    Marshal.Release(texture);
+                GC.KeepAlive(change);
+                GC.KeepAlive(inspect);
+            }
+        });
+    }
+
+    [Fact]
+    public void SecondCaptureLayerClearsEvenWhenTheFirstLeavesAPredicate()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var backend = fixture.Backend;
+            SetField(backend, "forceGameThreadCallbackCapture", true);
+            var device = ReadComPointer(backend.Renderer, "device");
+            var context = ReadComPointer(backend.Renderer, "context");
+            using var predicate = new RenderingPredicate(device, context);
+            var blur = GC.AllocateArray<BlurCallbackData>(1, pinned: true);
+            var calls = 0;
+            Exception? failure = null;
+            DrawCallback suppress = (_, _) => predicate.Bind();
+            DrawCallback inspect = (_, _) => failure ??= Record.Exception(() =>
+            {
+                calls++;
+                predicate.AssertBound(false);
+                var texture = AcquireBoundTexture(context);
+                try
+                {
+                    Assert.Equal(0u, ReadRgbaPixel(device, context, texture, 2, 2));
+                }
+                finally
+                {
+                    Marshal.Release(texture);
+                }
+
+                // Prime the layer with opaque pixels that a suppressed clear would leave behind.
+                fixture.ClearBoundTarget(Vector4.One);
+            });
+            backend.BuildUi += () =>
+            {
+                var list = NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport()));
+                AddCallback(list, Marshal.GetFunctionPointerForDelegate(suppress), 1);
+                AddCallback(list, (nint)CustomImDrawCallbackEnum.Blur, Marshal.UnsafeAddrOfPinnedArrayElement(blur, 0));
+                AddCallback(list, Marshal.GetFunctionPointerForDelegate(inspect), 2);
+            };
+            backend.Step();
+            backend.Step();
+            Assert.Null(failure);
+            Assert.Equal(2, calls);
+            predicate.AssertBound(false);
+            GC.KeepAlive(blur);
+            GC.KeepAlive(suppress);
+            GC.KeepAlive(inspect);
+        });
+    }
+
+    [Fact]
+    public void NestedOffscreenDrawResumesTheMainPassAndRestoresEachCallersInputs()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var events = new GameReShadeFixture(target, route);
+            using var offscreen = new OffscreenFixture(target.Backend);
+            using var source = new SampledOutput(target.Device, target.Context);
+            using var predicate = new RenderingPredicate(target.Device, target.Context);
+            using var pipeline = target.BindPipelineState();
+            var calls = 0;
+            Exception? failure = null;
+            DrawCallback nested = (_, _) => failure ??= Record.Exception(() =>
+            {
+                calls++;
+                predicate.AssertBound(false);
+                offscreen.Draw();
+                offscreen.AssertPixels();
+                // Replacing the caller's shader inputs as a compute output unbinds both.
+                source.BindOutput();
+                source.AssertOutput(true);
+            });
+            target.Backend.BuildUi += () =>
+            {
+                // OffscreenFixture's foreground image must still reach the game after this callback.
+                var list = ImGui.GetBackgroundDrawList(ImGui.GetMainViewport());
+                AddCallback(NativeAddress(list), Marshal.GetFunctionPointerForDelegate(nested), 1);
+            };
+            route.BeforeNative += () =>
+            {
+                AssertRestored(0);
+                predicate.Bind(1);
+                events.Dispatch();
+                AssertRestored(1);
+                predicate.Unbind();
+            };
+
+            source.BindInputs();
+            for (var i = 1; i <= 2; ++i)
+            {
+                target.ClearGameTarget(Vector4.Zero);
+                predicate.Bind();
+                route.Present();
+                Assert.Null(failure);
+                Assert.Equal(i, calls);
+                Assert.True(events.Admission.IsActive);
+                Assert.Equal(0x80000080u, ReadRgbaPixel(target.Device, target.Context, target.Texture, 20, 20));
+            }
+
+            GC.KeepAlive(nested);
+
+            void AssertRestored(int value)
+            {
+                pipeline.AssertRestored();
+                predicate.AssertBound(true, value);
+                source.AssertInputs();
+                source.AssertOutput(false);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(0x80634221u)]
+    [InlineData(0x0098badcu)]
+    public void ConversionAndCopiesSuspendPredicationAndPreserveComputeOutputsAndCounters(uint pixel)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var textures = new ViewportTextureFixture(target.Device, route.Manager);
+            using var source = new SampledOutput(target.Device, target.Context, pixel);
+            using var predicate = new RenderingPredicate(target.Device, target.Context);
+            var counter = CreateCounter(target.Device);
+            try
+            {
+                ComMethod<BindComputeOutput>(target.Context, 68)(target.Context, 6, 1, counter, 7);
+                source.BindOutput();
+                target.ClearGameTarget(new Vector4(0, 1, 0, 0.5f));
+                predicate.Bind();
+                var task = route.Manager.RunBeforeImGuiRender(() =>
+                {
+                    var read = textures.Textures.GetRawImageAsync(source, new() { MakeOpaque = true }, leaveWrapOpen: true);
+                    Assert.Equal(pixel | 0xff000000u, BitConverter.ToUInt32(read.WaitAsync(Limit).GetAwaiter().GetResult().RawData));
+                    predicate.AssertBound(true);
+                    source.AssertOutput(true);
+                    Assert.Equal(pixel, textures.ReadPixel(source));
+                    var viewport = textures.Copy(target.Backend, ImGui.GetMainViewport().ID, keepTransparency: false);
+                    Assert.Equal(0xff00ff00u, textures.ReadPixel(viewport));
+                    predicate.AssertBound(true);
+                    source.AssertOutput(true);
+                    AssertView(target.Context, 106, 6, counter);
+                });
+                route.Present();
+                task.WaitAsync(Limit).GetAwaiter().GetResult();
+                predicate.AssertBound(true);
+                predicate.Unbind();
+                Assert.Equal(7, ReadCounter(target.Device, target.Context, counter));
+            }
+            finally
+            {
+                ComMethod<BindComputeOutput>(target.Context, 68)(target.Context, 6, 1, 0, uint.MaxValue);
+                Marshal.Release(counter);
+            }
+        });
+    }
+
+    [Fact]
+    public void EmptyAndIndexedOffscreenDrawsRestorePredicationAfterClearing()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            using var offscreen = new OffscreenFixture(fixture);
+            using var predicate = new RenderingPredicate(offscreen.Device, offscreen.Context);
+            fixture.Backend.Step();
+            predicate.Bind();
+            offscreen.Draw();
+            predicate.AssertBound(true);
+            predicate.Unbind();
+            offscreen.AssertPixels();
+            predicate.Bind();
+            offscreen.Texture.Draw(default(ImDrawDataPtr));
+            predicate.AssertBound(true);
+            predicate.Unbind();
+            Assert.Equal(0x8000ff00u, offscreen.ReadPixel(20, 20));
+        });
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void RemoveTargets(nint context, uint count, nint views, nint depth);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void ReadTarget(nint context, uint count, out nint target, nint depth);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void UploadPixel(nint context, nint texture, uint index, nint box, in uint pixel, uint pitch, uint depth);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void BindComputeOutput(nint context, uint slot, uint count, in nint view, in uint initial);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void BindInput(nint context, uint slot, uint count, in nint view);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void ReadView(nint context, uint slot, uint count, out nint view);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CreateCounterView(nint device, nint buffer, in D3D11_UNORDERED_ACCESS_VIEW_DESC desc, out nint view);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void CopyCounter(nint context, nint buffer, uint offset, nint view);
+
+    private static nint AcquireBoundTexture(nint context)
+    {
+        ComMethod<ReadTarget>(context, 89)(context, 1, out var target, 0);
+        Assert.NotEqual(0, target);
+        ComMethod<GetOffscreenResource>(target, 7)(target, out var texture);
+        Marshal.Release(target);
+        return texture;
+    }
+
+    private static void AssertView(nint context, int getter, uint slot, nint expected)
+    {
+        ComMethod<ReadView>(context, getter)(context, slot, 1, out var view);
+        if (view != 0)
+            Marshal.Release(view);
+        Assert.Equal(expected, view);
+    }
+
+    private static nint CreateCounter(nint device)
+    {
+        var desc = new D3D11_BUFFER_DESC
+        {
+            ByteWidth = 64,
+            BindFlags = (uint)D3D11_BIND_FLAG.D3D11_BIND_UNORDERED_ACCESS,
+            MiscFlags = (uint)D3D11_RESOURCE_MISC_FLAG.D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
+            StructureByteStride = 4,
+        };
+        Marshal.ThrowExceptionForHR(ComMethod<CreateConstantBuffer>(device, 3)(device, ref desc, 0, out var buffer));
+        try
+        {
+            var view = new D3D11_UNORDERED_ACCESS_VIEW_DESC { ViewDimension = D3D11_UAV_DIMENSION.D3D11_UAV_DIMENSION_BUFFER };
+            view.Buffer.NumElements = 16;
+            view.Buffer.Flags = (uint)D3D11_BUFFER_UAV_FLAG.D3D11_BUFFER_UAV_FLAG_COUNTER;
+            Marshal.ThrowExceptionForHR(ComMethod<CreateCounterView>(device, 8)(device, buffer, view, out var counter));
+            return counter;
+        }
+        finally
+        {
+            Marshal.Release(buffer);
+        }
+    }
+
+    private static int ReadCounter(nint device, nint context, nint counter)
+    {
+        var desc = new D3D11_BUFFER_DESC
+        {
+            ByteWidth = 4,
+            Usage = D3D11_USAGE.D3D11_USAGE_STAGING,
+            CPUAccessFlags = (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ,
+        };
+        Marshal.ThrowExceptionForHR(ComMethod<CreateConstantBuffer>(device, 3)(device, ref desc, 0, out var staging));
+        try
+        {
+            ComMethod<CopyCounter>(context, 49)(context, staging, 0, counter);
+            Marshal.ThrowExceptionForHR(ComMethod<MapTexel>(context, 14)(context, staging, 0, D3D11_MAP.D3D11_MAP_READ, 0, out var mapped));
+            try
+            {
+                return Marshal.ReadInt32(Unsafe.As<D3D11_MAPPED_SUBRESOURCE, nint>(ref mapped));
+            }
+            finally
+            {
+                ComMethod<UnmapTexel>(context, 15)(context, staging, 0);
+            }
+        }
+        finally
+        {
+            Marshal.Release(staging);
+        }
+    }
+
+    private sealed class RenderingPredicate : IDisposable
+    {
+        private readonly nint context;
+        private readonly nint predicate;
+
+        public RenderingPredicate(nint device, nint context)
+        {
+            this.context = context;
+            var desc = new D3D11_QUERY_DESC { Query = D3D11_QUERY.D3D11_QUERY_OCCLUSION_PREDICATE };
+            Marshal.ThrowExceptionForHR(ComMethod<CreatePredicate>(device, 25)(device, desc, out this.predicate));
+            // No geometry passes the query. A predicate value of zero suppresses the following commands.
+            ComMethod<IssuePredicate>(context, 27)(context, this.predicate);
+            ComMethod<IssuePredicate>(context, 28)(context, this.predicate);
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int CreatePredicate(nint device, in D3D11_QUERY_DESC desc, out nint predicate);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void IssuePredicate(nint context, nint predicate);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void SetPredicate(nint context, nint predicate, int value);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void GetPredicate(nint context, out nint predicate, out int value);
+
+        public void Bind(int value = 0) => ComMethod<SetPredicate>(this.context, 30)(this.context, this.predicate, value);
+
+        public void Unbind() => ComMethod<SetPredicate>(this.context, 30)(this.context, 0, 0);
+
+        public void AssertBound(bool bound, int expected = 0)
+        {
+            ComMethod<GetPredicate>(this.context, 86)(this.context, out var actual, out var value);
+            if (actual != 0)
+                Marshal.Release(actual);
+            Assert.Equal(bound ? this.predicate : 0, actual);
+            Assert.Equal(expected, value);
+        }
+
+        public void Dispose()
+        {
+            this.Unbind();
+            Marshal.Release(this.predicate);
+        }
+    }
+
+    private sealed class SampledOutput : IDalamudTextureWrap
+    {
+        private readonly nint context;
+        private readonly nint input;
+        private readonly nint output;
+
+        public SampledOutput(nint device, nint context, uint pixel = 0xff0000ff)
+        {
+            this.context = context;
+            var desc = new D3D11_TEXTURE2D_DESC
+            {
+                Width = 1,
+                Height = 1,
+                ArraySize = 1,
+                MipLevels = 1,
+                Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc = new(1, 0),
+                BindFlags = (uint)(D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_FLAG.D3D11_BIND_UNORDERED_ACCESS),
+            };
+            Marshal.ThrowExceptionForHR(ComMethod<PipelineState.CreateTextureCallback>(device, 5)(device, ref desc, 0, out var texture));
+            try
+            {
+                ComMethod<UploadPixel>(context, 48)(context, texture, 0, 0, pixel, 4, 4);
+                Marshal.ThrowExceptionForHR(ComMethod<PipelineState.CreateViewCallback>(device, 7)(device, texture, 0, out this.input));
+                Marshal.ThrowExceptionForHR(ComMethod<PipelineState.CreateViewCallback>(device, 8)(device, texture, 0, out this.output));
+            }
+            finally
+            {
+                Marshal.Release(texture);
+            }
+        }
+
+        public ImTextureID Handle => new(this.input);
+
+        public int Width => 1;
+
+        public int Height => 1;
+
+        public void BindInputs()
+        {
+            ComMethod<BindInput>(this.context, 8)(this.context, 5, 1, this.input);
+            ComMethod<BindInput>(this.context, 67)(this.context, 5, 1, this.input);
+        }
+
+        public void AssertInputs()
+        {
+            AssertView(this.context, 73, 5, this.input);
+            AssertView(this.context, 105, 5, this.input);
+        }
+
+        public void BindOutput() => ComMethod<BindComputeOutput>(this.context, 68)(this.context, 3, 1, this.output, uint.MaxValue);
+
+        public void AssertOutput(bool bound) => AssertView(this.context, 106, 3, bound ? this.output : 0);
+
+        public void Dispose()
+        {
+            ComMethod<BindComputeOutput>(this.context, 68)(this.context, 3, 1, 0, uint.MaxValue);
+            ComMethod<BindInput>(this.context, 8)(this.context, 5, 1, 0);
+            ComMethod<BindInput>(this.context, 67)(this.context, 5, 1, 0);
+            Marshal.Release(this.input);
+            Marshal.Release(this.output);
+        }
+    }
+}

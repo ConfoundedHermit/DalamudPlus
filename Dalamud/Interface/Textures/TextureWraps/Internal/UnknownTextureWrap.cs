@@ -66,8 +66,8 @@ internal sealed unsafe class UnknownTextureWrap : IDalamudTextureWrap, IDeferred
 
     private void Dispose(bool disposing)
     {
-        if (disposing)
-            Service<InterfaceManager>.GetNullable()?.EnqueueDeferredDispose(this);
+        if (disposing && Service<InterfaceManager>.GetNullable(ExceptionPropagationMode.None) is { } manager)
+            manager.EnqueueDeferredDispose(this);
         else
             ((IDeferredDisposable)this).RealDispose();
     }

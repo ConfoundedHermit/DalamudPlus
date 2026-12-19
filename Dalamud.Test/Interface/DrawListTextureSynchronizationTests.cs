@@ -5,12 +5,14 @@ using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
+using Dalamud.IoC.Internal;
 using Dalamud.Utility;
 
 using TerraFX.Interop.DirectX;
@@ -32,6 +34,99 @@ namespace Dalamud.Test.Interface;
 public class DrawListTextureSynchronizationTests
 {
     private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(5);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate uint AddViewReference(nint self);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SharingPinsTheSelectedViewBeforeResizeOrRetirementCanReleaseIt(bool viewport)
+    {
+        using var services = new SceneService<ServiceContainer>(new ServiceContainer());
+        using var unavailable = new SceneService<InterfaceManager>();
+        using var original = new NativeComObject(3);
+        using var empty = new NativeComObject(3);
+        using var draw = new DrawFixture(hasTarget: false) { Handle = new(empty.Address) };
+        using var capture = new ViewportTextureWrap(default, null, null, default);
+        IDalamudTextureWrap source = viewport ? capture : draw.Texture;
+        var view = original.Acquire();
+        Set("srv", Unsafe.As<nint, ComPtr<ID3D11ShaderResourceView>>(ref view));
+        if (viewport)
+            Set("desc", new D3D11_TEXTURE2D_DESC { Width = 37, Height = 23 });
+        else
+        {
+            Set("width", 37);
+            Set("height", 23);
+        }
+
+        // Stop inside IUnknown::AddRef, before the worker owns its reference. Keep the fixture's
+        // own reference even on failure so premature retirement cannot free a live vtable.
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var timedOut = false;
+        original.SetCallback(1, new AddViewReference(_ =>
+        {
+            entered.Set();
+            timedOut = !resume.Wait(WorkerTimeout);
+            original.Acquire();
+            return (uint)original.ReferenceCount;
+        }));
+        var acquisition = Task.Run(source.CreateWrapSharingLowLevelResource, TestContext.Current.CancellationToken);
+        var reachedAddRef = entered.Wait(WorkerTimeout);
+        ExceptionDispatchInfo? failure = null;
+        var owner = new Thread(() =>
+        {
+            try
+            {
+                if (viewport)
+                    capture.Dispose();
+                else
+                    draw.Texture.Width = 0;
+            }
+            catch (Exception e)
+            {
+                failure = ExceptionDispatchInfo.Capture(e);
+            }
+        }) { IsBackground = true };
+        owner.Start();
+        var waited = SpinWait.SpinUntil(
+            () => !owner.IsAlive || (owner.ThreadState & ThreadState.WaitSleepJoin) != 0, WorkerTimeout);
+        var blockedBeforeRelease = owner.IsAlive && original.ReleaseCalls == 0;
+        resume.Set();
+        var finished = owner.Join(WorkerTimeout);
+        using (var retained = await acquisition)
+        {
+            failure?.Throw();
+            Assert.True(reachedAddRef && waited && !timedOut && finished);
+            Assert.True(blockedBeforeRelease, "The owner retired the view before AddRef returned.");
+            Assert.Equal(original.Address, (nint)retained.Handle.Handle);
+            Assert.Equal((37, 23), (retained.Width, retained.Height));
+            Assert.Equal((2, 1), (original.ReferenceCount, original.ReleaseCalls));
+        }
+
+        // In the opposite order a share can only see the replacement, or a disposed viewport.
+        if (viewport)
+        {
+            Assert.Throws<ObjectDisposedException>(() => source.CreateWrapSharingLowLevelResource());
+        }
+        else
+        {
+            using (var replacement = source.CreateWrapSharingLowLevelResource())
+            {
+                Assert.Equal(empty.Address, (nint)replacement.Handle.Handle);
+                Assert.Equal((0, 23), (replacement.Width, replacement.Height));
+            }
+
+            draw.Texture.RealDispose();
+            Assert.Equal((1, 2), (empty.ReferenceCount, empty.ReleaseCalls));
+        }
+
+        Assert.Equal((1, 2), (original.ReferenceCount, original.ReleaseCalls));
+
+        void Set(string field, object value) =>
+            source.GetType().GetField(field, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(source, value);
+    }
 
     [Fact]
     public void MainThreadClearDefersWorkerPresentationAndPreservesQueuedWork()
@@ -246,11 +341,14 @@ public class DrawListTextureSynchronizationTests
     private sealed class DrawFixture : IDalamudTextureWrap
     {
         private readonly NativeComObject device = new(41);
-        private readonly NativeComObject context = new(51);
+        private readonly NativeComObject context = new(87);
+        private readonly NativeComObject predicate = new(3);
         private readonly NativeComObject gate = new(5);
         private readonly NativeComObject exposed = new(3);
         private readonly NativeComObject intermediate = new(3);
         private readonly DrawListTextureWrap texture;
+        private nint activePredicate;
+        private int predicateValue;
 
         public DrawFixture(bool hasTarget = true, bool hasGate = true)
         {
@@ -269,12 +367,25 @@ public class DrawListTextureSynchronizationTests
 
             this.gate.SetCallback(3, new GuardCallback(_ => this.Entries++));
             this.gate.SetCallback(4, new GuardCallback(_ => this.Exits++));
+            this.activePredicate = this.predicate.Address;
+            this.predicateValue = 1;
+            this.context.SetCallback(86, new GetPredication((nint _, out nint predicate, out int value) =>
+            {
+                predicate = this.activePredicate == 0 ? 0 : this.predicate.Acquire();
+                value = this.predicateValue;
+            }));
+            this.context.SetCallback(30, new SetPredication((_, predicate, value) =>
+            {
+                this.activePredicate = predicate;
+                this.predicateValue = value;
+            }));
             this.context.SetCallback(50, new ClearCallback((_, target, color) =>
             {
                 try
                 {
                     this.ClearCalls++;
                     Assert.Equal(this.Exits + (hasGate ? 1 : 0), this.Entries);
+                    Assert.Equal(0, this.activePredicate);
                     Assert.Equal(this.exposed.Address, target);
                     this.LastClearColor = Marshal.PtrToStructure<Vector4>(color);
                     this.DuringClear?.Invoke();
@@ -317,6 +428,12 @@ public class DrawListTextureSynchronizationTests
         private delegate void GetContext(nint self, out nint value);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void GetPredication(nint self, out nint predicate, out int value);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void SetPredication(nint self, nint predicate, int value);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void ClearCallback(nint self, nint target, nint color);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -325,7 +442,9 @@ public class DrawListTextureSynchronizationTests
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void GuardCallback(nint self);
 
-        public ImTextureID Handle => default;
+        public ImTextureID Handle { get; set; }
+
+        public DrawListTextureWrap Texture => this.texture;
 
         public int Width => 0;
 
@@ -350,7 +469,9 @@ public class DrawListTextureSynchronizationTests
         public void Dispose()
         {
             this.texture.RealDispose();
-            foreach (var item in new[] { this.exposed, this.intermediate, this.gate, this.context, this.device })
+            Assert.Equal(this.predicate.Address, this.activePredicate);
+            Assert.Equal(1, this.predicateValue);
+            foreach (var item in new[] { this.exposed, this.intermediate, this.gate, this.context, this.device, this.predicate })
             {
                 item.Dispose();
                 Assert.Equal(1, item.ReferenceCount);

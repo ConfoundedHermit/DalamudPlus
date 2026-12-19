@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Threading;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.ImGuiBackend.Helpers.D3D11;
@@ -23,6 +24,7 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
 
     private readonly DrawLifetime lifetime;
     private readonly D3D11GraphicsContext graphics;
+    private readonly Lock viewLock = new();
 
     private ComPtr<ID3D11Texture2D> tex;
     private ComPtr<ID3D11ShaderResourceView> srv;
@@ -129,9 +131,18 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
     }
 
     /// <inheritdoc/>
+    public IDalamudTextureWrap CreateWrapSharingLowLevelResource()
+    {
+        using var target = this.lifetime.Enter();
+        ObjectDisposedException.ThrowIf(!target.Admitted, this);
+        lock (this.viewLock)
+            return new UnknownTextureWrap((IUnknown*)this.srv.Get(), this.width, this.height, true);
+    }
+
+    /// <inheritdoc/>
     public void Dispose()
     {
-        if (Service<InterfaceManager>.GetNullable() is { } im)
+        if (Service<InterfaceManager>.GetNullable(ExceptionPropagationMode.None) is { } im)
             im.EnqueueDeferredDispose(this);
         else
             this.RealDispose();
@@ -203,6 +214,7 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
             // No conversion pass follows. Clear the exposed straight-alpha target directly.
             using var guard = this.graphics.Lock();
             this.textureManager.CheckOffscreenDevice(this.graphics.Device);
+            using var predicate = new D3D11PredicationScope(this.graphics.Context);
             this.graphics.Context->ClearRenderTargetView(this.rtv.Get(), (float*)&clearColor);
             return;
         }
@@ -243,29 +255,27 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
         if (newWidth < 0 || newHeight < 0)
             return E.E_INVALIDARG;
 
-        if (newWidth == 0 || newHeight == 0)
-        {
-            using var emptySrv = new ComPtr<ID3D11ShaderResourceView>(
-                (ID3D11ShaderResourceView*)this.emptyTexture.Handle.Handle);
-            this.RetireResources();
-            emptySrv.Swap(ref this.srv);
-            this.width = newWidth;
-            this.height = newHeight;
+        var empty = newWidth == 0 || newHeight == 0;
+        if (!empty && this.width == newWidth && this.height == newHeight)
             return S.S_FALSE;
-        }
-
-        if (this.width == newWidth && this.height == newHeight)
-            return S.S_FALSE;
-
-        this.textureManager.CheckRenderDevice();
 
         // Allocate both alpha variants before replacing any current resources.
         using var tmptex = default(ComPtr<ID3D11Texture2D>);
-        using var tmpsrv = default(ComPtr<ID3D11ShaderResourceView>);
+        using var tmpsrv = empty
+                               ? new ComPtr<ID3D11ShaderResourceView>((ID3D11ShaderResourceView*)this.emptyTexture.Handle.Handle)
+                               : default;
         using var tmprtv = default(ComPtr<ID3D11RenderTargetView>);
         using var tmptexPremultiplied = default(ComPtr<ID3D11Texture2D>);
         using var tmpsrvPremultiplied = default(ComPtr<ID3D11ShaderResourceView>);
         using var tmprtvPremultiplied = default(ComPtr<ID3D11RenderTargetView>);
+
+        if (empty)
+        {
+            ReplaceTargets();
+            return S.S_FALSE;
+        }
+
+        this.textureManager.CheckRenderDevice();
 
         var tmpTexDesc = new D3D11_TEXTURE2D_DESC
         {
@@ -311,53 +321,52 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
         if (hr.FAILED)
             return hr;
 
-        this.RetireResources();
-        tmptex.Swap(ref this.tex);
-        tmpsrv.Swap(ref this.srv);
-        tmprtv.Swap(ref this.rtv);
-        tmptexPremultiplied.Swap(ref this.texPremultiplied);
-        tmpsrvPremultiplied.Swap(ref this.srvPremultiplied);
-        tmprtvPremultiplied.Swap(ref this.rtvPremultiplied);
-        this.width = newWidth;
-        this.height = newHeight;
-        this.format = newFormat;
-
+        ReplaceTargets();
         this.textureManager.BlameSetName(this, this.debugName);
         this.textureManager.Blame(this, this.plugin);
         return S.S_OK;
-    }
 
-    /// <summary>Retires both alpha variants and clears their owning fields.</summary>
-    /// <remarks>Live draw commands and replayable snapshots may still borrow the retired resources.</remarks>
-    private void RetireResources()
-    {
-        var retiredTex = this.tex;
-        var retiredSrv = this.srv;
-        var retiredRtv = this.rtv;
-        var retiredTexPremultiplied = this.texPremultiplied;
-        var retiredSrvPremultiplied = this.srvPremultiplied;
-        var retiredRtvPremultiplied = this.rtvPremultiplied;
-        Action release = () =>
+        void ReplaceTargets()
         {
-            retiredSrv.Dispose();
-            retiredRtv.Dispose();
-            retiredTex.Dispose();
-            retiredSrvPremultiplied.Dispose();
-            retiredRtvPremultiplied.Dispose();
-            retiredTexPremultiplied.Dispose();
-        };
+            lock (this.viewLock)
+            {
+                tmptex.Swap(ref this.tex);
+                tmpsrv.Swap(ref this.srv);
+                tmprtv.Swap(ref this.rtv);
+                tmptexPremultiplied.Swap(ref this.texPremultiplied);
+                tmpsrvPremultiplied.Swap(ref this.srvPremultiplied);
+                tmprtvPremultiplied.Swap(ref this.rtvPremultiplied);
+                this.width = newWidth;
+                this.height = newHeight;
+                if (!empty)
+                    this.format = newFormat;
+            }
 
-        if (Service<InterfaceManager>.GetNullable() is { } im)
-            im.DeferUntilFrameRetired(release);
-        else
-            release();
-
-        // Transfer the copied COM references without releasing them from these fields.
-        this.tex.Detach();
-        this.srv.Detach();
-        this.rtv.Detach();
-        this.texPremultiplied.Detach();
-        this.srvPremultiplied.Detach();
-        this.rtvPremultiplied.Detach();
+            // Live draw commands and replayable snapshots may still borrow the old targets.
+            var retiredTex = tmptex;
+            var retiredSrv = tmpsrv;
+            var retiredRtv = tmprtv;
+            var retiredTexPremultiplied = tmptexPremultiplied;
+            var retiredSrvPremultiplied = tmpsrvPremultiplied;
+            var retiredRtvPremultiplied = tmprtvPremultiplied;
+            if (Service<InterfaceManager>.GetNullable(ExceptionPropagationMode.None) is { } im)
+            {
+                tmptex.Detach();
+                tmpsrv.Detach();
+                tmprtv.Detach();
+                tmptexPremultiplied.Detach();
+                tmpsrvPremultiplied.Detach();
+                tmprtvPremultiplied.Detach();
+                im.DeferUntilFrameRetired(() =>
+                {
+                    retiredSrv.Dispose();
+                    retiredRtv.Dispose();
+                    retiredTex.Dispose();
+                    retiredSrvPremultiplied.Dispose();
+                    retiredRtvPremultiplied.Dispose();
+                    retiredTexPremultiplied.Dispose();
+                });
+            }
+        }
     }
 }

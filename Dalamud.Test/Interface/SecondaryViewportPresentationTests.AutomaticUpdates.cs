@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
+using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -10,6 +12,9 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Game;
 using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.Internal;
+using Dalamud.Interface.Textures;
+using Dalamud.Interface.Textures.Internal;
+using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
 using Dalamud.Utility;
 
@@ -75,7 +80,60 @@ public partial class SecondaryViewportPresentationTests
             var error = Assert.IsType<InvalidOperationException>(capture.Texture.FirstUpdateTask.Exception!.InnerException);
             Assert.Contains(moved ? "incompatible" : "lost", error.Message);
             Assert.Equal(!moved, capture.Probe.Backend.IsDeviceLost);
-            Assert.Equal(alreadyQueued ? 1 : 0, capture.Probe.Reads);
+            Assert.Equal(0, capture.Probe.Reads);
+            capture.AssertReleased();
+            capture.AssertStopped();
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ClosingRenderQueuesStopsPendingTicksAndCopiesWithoutDisposingPublishedWrap(bool published, bool queued)
+    {
+        RunOnOwner(() =>
+        {
+            using var caller = new CancellationTokenSource();
+            using var capture = new AutomaticViewportFixture(caller.Token);
+            if (published)
+                capture.Frame();
+            if (queued)
+                capture.Tick();
+
+            var srv = ReadComPointer(capture.Texture, "srv");
+            var reads = capture.Probe.Reads;
+            Task.Run(capture.Manager.CloseRenderQueues).WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.False(caller.IsCancellationRequested);
+            Assert.Equal(!published, capture.Texture.FirstUpdateTask.IsCanceled);
+            Assert.Equal(published, capture.Texture.FirstUpdateTask.IsCompletedSuccessfully);
+            Assert.Equal(published, srv != 0);
+
+            // A stale tick or queued delegate may still run after cancellation.
+            capture.Frame(queued);
+            capture.Retire();
+            Assert.Equal(reads, capture.Probe.Reads);
+            Assert.Equal(srv, ReadComPointer(capture.Texture, "srv"));
+            capture.AssertStopped();
+        });
+    }
+
+    [Fact]
+    public void ClosingRenderQueuesDuringFirstCopyReleasesTheUnpublishedViewAfterTheRead()
+    {
+        RunOnOwner(() =>
+        {
+            using var capture = new AutomaticViewportFixture();
+            nint duringRead = 0;
+            capture.Probe.AfterCopy = () =>
+            {
+                capture.Manager.CloseRenderQueues();
+                duringRead = ReadComPointer(capture.Texture, "srv");
+            };
+            capture.Frame();
+            Assert.NotEqual(0, duringRead);
+            Assert.True(capture.Texture.FirstUpdateTask.IsCanceled);
             capture.AssertReleased();
             capture.AssertStopped();
         });
@@ -151,12 +209,125 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ViewportAndSharedWrapReleaseWhenTheInterfaceServiceIsUnavailable(bool faulted)
+    {
+        RunOnOwner(() =>
+        {
+            using var capture = new AutomaticViewportFixture();
+            capture.Frame();
+            using var unavailable = new SceneService<InterfaceManager>();
+            if (faulted)
+            {
+                var source = (TaskCompletionSource<InterfaceManager>)typeof(Service<InterfaceManager>)
+                    .GetField("instanceTcs", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+                source.SetException(new InvalidOperationException());
+                _ = source.Task.Exception;
+            }
+
+            var shared = capture.Texture.CreateWrapSharingLowLevelResource();
+            var handle = capture.Texture.Handle;
+            capture.Texture.Dispose();
+            capture.AssertReleased();
+            Assert.Equal(handle, shared.Handle);
+            shared.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => shared.Handle);
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ConversionAndReadbackKeepOneGenerationAcrossTextureReplacement(bool viewport, bool forwarded)
+    {
+        RunOnOwner(() =>
+        {
+            using var capture = new AutomaticViewportFixture();
+            using var offscreen = new OffscreenFixture((Dx11Win32Backend)capture.Probe.Backend);
+            capture.Frame();
+            offscreen.Texture.Draw(default(ImDrawDataPtr));
+            IDalamudTextureWrap source = viewport ? capture.Texture : offscreen.Texture;
+            using var specialized = new PausedTextureShare(source);
+            using var adapter = new SharingAdapter(specialized);
+            var input = forwarded ? adapter : source;
+            var oldHandle = source.Handle;
+            var oldSize = source.Size;
+            using var loader = new DynamicPriorityQueueLoader(2);
+            SetField(capture.Textures, "dynamicPriorityTextureLoader", loader);
+
+            // Hold the conversion jobs until after snapshots have released the original view.
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var blockers = new Task[2];
+            using var started = new CountdownEvent(2);
+            for (var i = 0; i < blockers.Length; i++)
+            {
+                blockers[i] = loader.LoadAsync<int>(null, async ct =>
+                {
+                    started.Signal();
+                    await resume.Task.WaitAsync(ct);
+                    return 0;
+                }, default);
+            }
+
+            Assert.True(started.Wait(Limit));
+            var pending = Task.Run(Request);
+            if (forwarded)
+                Assert.True(specialized.Acquired.Wait(Limit));
+            else
+                pending.WaitAsync(Limit).GetAwaiter().GetResult();
+
+            if (viewport)
+            {
+                capture.Probe.Replacement = ReadComPointer(offscreen.Texture, "tex");
+                capture.Frame();
+            }
+            else
+            {
+                offscreen.Texture.Size = new(72, 48);
+            }
+
+            capture.Retire();
+            Assert.NotEqual(oldHandle, source.Handle);
+            Assert.NotEqual(oldSize, source.Size);
+            specialized.Resume.Set();
+            var original = pending.WaitAsync(Limit).GetAwaiter().GetResult();
+            var replacement = Task.Run(Request).WaitAsync(Limit).GetAwaiter().GetResult();
+            resume.SetResult();
+            Task.WhenAll(blockers).WaitAsync(Limit).GetAwaiter().GetResult();
+            capture.DrainRequests(4);
+            AssertSize(oldSize, original);
+            AssertSize(source.Size, replacement);
+            Assert.Equal(forwarded ? 4 : 0, adapter.Lookups);
+            capture.Retire();
+            Assert.Equal(adapter.Lookups, specialized.Shares.Count);
+            Assert.All(specialized.Shares, shared => Assert.Throws<ObjectDisposedException>(() => shared.Handle));
+
+            (Task<(RawImageSpecification Specification, byte[] RawData)> Read, Task<IDalamudTextureWrap> Convert) Request() =>
+                (capture.Textures.GetRawImageAsync(input, leaveWrapOpen: true),
+                 capture.Textures.CreateFromExistingTextureAsync(input, leaveWrapOpen: true));
+
+            void AssertSize(Vector2 size, (Task<(RawImageSpecification Specification, byte[] RawData)> Read, Task<IDalamudTextureWrap> Convert) requests)
+            {
+                using var converted = requests.Convert.WaitAsync(Limit).GetAwaiter().GetResult();
+                Assert.Equal(size, converted.Size);
+                var spec = requests.Read.WaitAsync(Limit).GetAwaiter().GetResult().Specification;
+                Assert.Equal(size, new Vector2(spec.Width, spec.Height));
+            }
+        });
+    }
+
     // Observe the real WARP read without adding a production callback inside the graphics locks.
     public class ViewportReadProbe : DispatchProxy
     {
         internal IWin32Backend Backend { get; set; } = null!;
 
         internal Action? AfterCopy { get; set; }
+
+        internal nint Replacement { get; set; }
 
         internal bool Closed { get; set; }
 
@@ -171,9 +342,54 @@ public partial class SecondaryViewportPresentationTests
             var id = this.Closed ? 0u : (uint)args![0]!;
             return this.Backend.TryReadViewportBackBuffer(id, buffer =>
             {
-                ((Action<nint>)args![1]!)(buffer);
+                ((Action<nint>)args![1]!)(this.Replacement != 0 ? this.Replacement : buffer);
                 this.AfterCopy?.Invoke();
             });
+        }
+    }
+
+    private sealed class SharingAdapter(IDalamudTextureWrap source) : ForwardingTextureWrap
+    {
+        public int Lookups { get; private set; }
+
+        protected override bool TryGetWrap([NotNullWhen(true)] out IDalamudTextureWrap? wrap)
+        {
+            this.Lookups++;
+            wrap = source;
+            return true;
+        }
+    }
+
+    // A specialized inner adapter keeps the conversion in its synchronous acquisition while
+    // the owner replaces and retires the old view. No subsequent lookup of the source is safe.
+    private sealed class PausedTextureShare(IDalamudTextureWrap source) : ForwardingTextureWrap
+    {
+        public ManualResetEventSlim Acquired { get; } = new();
+
+        public ManualResetEventSlim Resume { get; } = new();
+
+        public List<IDalamudTextureWrap> Shares { get; } = [];
+
+        public override IDalamudTextureWrap CreateWrapSharingLowLevelResource()
+        {
+            var shared = source.CreateWrapSharingLowLevelResource();
+            this.Shares.Add(shared);
+            if (this.Shares.Count == 2)
+            {
+                this.Acquired.Set();
+                Assert.True(this.Resume.Wait(Limit));
+            }
+
+            return shared;
+        }
+
+        protected override bool TryGetWrap(out IDalamudTextureWrap wrap) => throw new InvalidOperationException();
+
+        protected override void Dispose(bool disposing)
+        {
+            this.Resume.Set();
+            this.Resume.Dispose();
+            this.Acquired.Dispose();
         }
     }
 
@@ -182,6 +398,7 @@ public partial class SecondaryViewportPresentationTests
         private readonly BackendFixture scene = new();
         private readonly ThreadBoundTaskScheduler scheduler = new(Thread.CurrentThread);
         private readonly CancellationTokenSource destroyed = new();
+        private readonly ConcurrentQueue<Action> before = new();
         private readonly ConcurrentQueue<Action> after = new();
         private readonly SceneService<Framework> framework;
         private readonly SceneService<InterfaceManager> manager;
@@ -206,9 +423,11 @@ public partial class SecondaryViewportPresentationTests
             this.framework = new(ticks);
 
             var manager = (InterfaceManager)RuntimeHelpers.GetUninitializedObject(typeof(InterfaceManager));
+            this.Manager = manager;
             GC.SuppressFinalize(manager);
             SetField(manager, "backend", backend);
             SetField(manager, "renderDalamudLock", this.render);
+            SetField(manager, "runBeforeImGuiRender", this.before);
             SetField(manager, "runAfterImGuiRender", this.after);
             SetField(manager, "frameRetireActions", new List<InterfaceManager.Retirement>());
             SetField(manager, "pendingRetireQueue", new ConcurrentQueue<InterfaceManager.Retirement>());
@@ -220,13 +439,25 @@ public partial class SecondaryViewportPresentationTests
 
             this.Texture = new(
                 new() { ViewportId = ImGui.GetPlatformIO().Viewports[1].ID, AutoUpdate = automatic },
-                null, null, token);
+                null, null, token, manager.RenderQueueShutdown);
             this.Texture.QueueUpdate();
         }
 
         public ViewportReadProbe Probe { get; }
 
+        public InterfaceManager Manager { get; }
+
+        public TextureManager Textures => this.textures.Textures;
+
         public ViewportTextureWrap Texture { get; }
+
+        public void DrainRequests(int count)
+        {
+            Assert.True(SpinWait.SpinUntil(() => this.before.Count == count, Limit));
+            using var framework = ThreadSafety.EnterFramework();
+            using var render = this.render.EnterScope();
+            typeof(InterfaceManager).GetMethod("PreImGuiRender", PrivateInstance)!.CreateDelegate<Action>(this.Manager)();
+        }
 
         public void Tick() => this.scheduler.Run();
 

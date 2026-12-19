@@ -1,0 +1,419 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+
+using Dalamud.Interface.Internal;
+using Dalamud.Interface.Textures;
+using Dalamud.Interface.Textures.Internal;
+using Dalamud.Interface.Textures.TextureWraps;
+using Dalamud.Utility;
+
+using TerraFX.Interop.DirectX;
+using TerraFX.Interop.Windows;
+
+using Xunit;
+
+namespace Dalamud.Test.Interface;
+
+public partial class SecondaryViewportPresentationTests
+{
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ExportCancellationWithoutAnotherFrameHonorsOwnership(bool leaveWrapOpen, bool leaveStreamOpen)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new ExportFixture();
+            using var cancellation = new CancellationTokenSource();
+            var destination = Path.Combine(fixture.Directory.FullName, "capture.png");
+            File.WriteAllBytes(destination, [1, 2, 3]);
+            var stream = new ExportStream();
+            var forStream = fixture.Source();
+            var forFile = fixture.Source();
+            var forClipboard = fixture.Source();
+            var requests = new[]
+            {
+                fixture.Textures.SaveToStreamAsync(
+                    forStream, GUID.GUID_ContainerFormatPng, stream, null, leaveWrapOpen, leaveStreamOpen, cancellation.Token),
+                fixture.Textures.SaveToFileAsync(
+                    forFile, GUID.GUID_ContainerFormatPng, destination, null, leaveWrapOpen, cancellation.Token),
+                fixture.Textures.CopyToClipboardAsync(forClipboard, null, leaveWrapOpen, cancellation.Token),
+            };
+
+            Assert.All(requests, task => Assert.False(task.IsCompleted));
+            Assert.Equal(destination, Assert.Single(Directory.GetFiles(fixture.Directory.FullName)));
+            cancellation.Cancel();
+            Assert.All(requests, task => Assert.ThrowsAny<OperationCanceledException>(
+                () => task.WaitAsync(Limit, TestContext.Current.CancellationToken).GetAwaiter().GetResult()));
+            Assert.Equal(leaveStreamOpen ? 0 : 1, stream.Disposals);
+            Assert.Equal(leaveStreamOpen, stream.CanWrite);
+            Assert.Equal(destination, Assert.Single(Directory.GetFiles(fixture.Directory.FullName)));
+            Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(destination));
+            Assert.All(new[] { forStream, forFile, forClipboard }, wrap => wrap.AssertReleased(leaveWrapOpen));
+            if (leaveStreamOpen)
+                stream.Dispose();
+        });
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void ExportFileCommitsOnlyAfterSuccessfulEncodingOnWorker(bool queued, bool leaveWrapOpen)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new ExportFixture();
+            var destination = Path.Combine(fixture.Directory.FullName, "output.png");
+            File.WriteAllBytes(destination, [1, 2, 3]);
+            File.SetCreationTimeUtc(destination, new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            var created = File.GetCreationTimeUtc(destination);
+            var owner = Thread.CurrentThread;
+            var source = fixture.Source();
+            var props = new EncodingProperties(() =>
+            {
+                Assert.NotSame(owner, Thread.CurrentThread);
+                Assert.Equal(0, source.Disposals);
+                Assert.Equal(2, Directory.GetFiles(fixture.Directory.FullName).Length);
+                Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(destination));
+            });
+            Task Save(Guid format) => fixture.Textures.SaveToFileAsync(source, format, destination, props, leaveWrapOpen);
+            Task save;
+            if (queued)
+            {
+                save = Save(GUID.GUID_ContainerFormatPng);
+                Assert.False(save.IsCompleted);
+                Assert.Single(Directory.GetFiles(fixture.Directory.FullName));
+                fixture.Route.Present();
+            }
+            else
+            {
+                using var scope = fixture.RenderLock.EnterScope();
+                save = Save(GUID.GUID_ContainerFormatPng);
+            }
+
+            save.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Equal(1, props.Reads);
+            source.AssertReleased(leaveWrapOpen);
+            var image = File.ReadAllBytes(destination);
+            Assert.Equal(created, File.GetCreationTimeUtc(destination));
+            Assert.True(image.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71 }));
+
+            source = fixture.Source();
+            using (fixture.RenderLock.EnterScope())
+                save = Save(Guid.Empty);
+            Assert.ThrowsAny<Exception>(() => save.WaitAsync(Limit, TestContext.Current.CancellationToken).GetAwaiter().GetResult());
+            Assert.True(save.IsFaulted);
+            source.AssertReleased(leaveWrapOpen);
+            Assert.Equal(destination, Assert.Single(Directory.GetFiles(fixture.Directory.FullName)));
+            Assert.Equal(image, File.ReadAllBytes(destination));
+        });
+    }
+
+    [Fact]
+    public void ExportCancellationAfterEncodingPreservesDestinationAndOtherFiles()
+    {
+        var write = typeof(TextureManager).GetMethod("WriteImageFile", BindingFlags.NonPublic | BindingFlags.Static)!
+            .CreateDelegate<Action<string, Action<Stream>, Action<string, string, string>, CancellationToken>>();
+        using var cancellation = new CancellationTokenSource();
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var destination = Path.Combine(directory.FullName, "capture.png");
+            var unrelated = destination + ".tmp";
+            write(destination, stream => stream.Write([1, 2]), File.Replace, TestContext.Current.CancellationToken);
+            File.WriteAllBytes(unrelated, [3, 4]);
+            Assert.Throws<OperationCanceledException>(() => write(
+                destination,
+                stream =>
+                {
+                    stream.Write([5, 6]);
+                    cancellation.Cancel();
+                },
+                File.Replace,
+                cancellation.Token));
+            Assert.Equal(2, Directory.GetFiles(directory.FullName).Length);
+            Assert.Equal(new byte[] { 1, 2 }, File.ReadAllBytes(destination));
+            Assert.Equal(new byte[] { 3, 4 }, File.ReadAllBytes(unrelated));
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExportRecoversTheRenamedOriginalOrRetainsTheBackupIfTheDestinationIsTaken(bool occupied)
+    {
+        var write = typeof(TextureManager).GetMethod("WriteImageFile", BindingFlags.NonPublic | BindingFlags.Static)!
+            .CreateDelegate<Action<string, Action<Stream>, Action<string, string, string>, CancellationToken>>();
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var destination = Path.Combine(directory.FullName, "capture.png");
+            File.WriteAllBytes(destination, [1, 2]);
+            string? backup = null;
+            Assert.Throws<IOException>(() => write(
+                destination,
+                stream => stream.Write([3, 4]),
+                (temporary, target, saved) =>
+                {
+                    Assert.Equal(new byte[] { 3, 4 }, File.ReadAllBytes(temporary));
+                    File.Move(target, saved);
+                    backup = saved;
+                    if (occupied)
+                        File.WriteAllBytes(target, [5, 6]);
+                    throw new IOException("ERROR_UNABLE_TO_MOVE_REPLACEMENT_2", unchecked((int)0x80070499));
+                },
+                TestContext.Current.CancellationToken));
+            Assert.NotNull(backup);
+            Assert.Equal(occupied ? 2 : 1, Directory.GetFiles(directory.FullName).Length);
+            Assert.Equal(new byte[] { 1, 2 }, File.ReadAllBytes(occupied ? backup : destination));
+            if (occupied)
+                Assert.Equal(new byte[] { 5, 6 }, File.ReadAllBytes(destination));
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
+    [Fact]
+    public void ExportHoldsFactoryAcrossDisposalAndRejectsLateCodecEnumeration()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new ExportFixture();
+            var wic = fixture.Textures.Wic;
+            var encoders = wic.GetSupportedEncoderInfos();
+            var decoders = wic.GetSupportedDecoderInfos();
+            Assert.NotEmpty(encoders);
+            Assert.NotEmpty(decoders);
+            using var pendingEncoder = encoders.GetEnumerator();
+            using var pendingDecoder = decoders.GetEnumerator();
+            using var pause = new ManualResetEventSlim();
+            using var resume = new ManualResetEventSlim();
+            var stream = new ExportStream();
+            var source = fixture.Source();
+            var props = new EncodingProperties(() =>
+            {
+                pause.Set();
+                Assert.True(resume.Wait(Limit));
+                Assert.Equal(0, source.Disposals);
+            });
+
+            Task save;
+            using (fixture.RenderLock.EnterScope())
+                save = fixture.Textures.SaveToStreamAsync(source, GUID.GUID_ContainerFormatPng, stream, props);
+            try
+            {
+                using var attached = new SceneService<InterfaceManager>(fixture.Route.Manager);
+                Assert.True(SpinWait.SpinUntil(() => pause.IsSet || save.IsCompleted, Limit));
+                if (save.IsCompleted)
+                    save.GetAwaiter().GetResult();
+                Assert.True(pause.IsSet);
+                wic.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => pendingEncoder.MoveNext());
+                Assert.Throws<ObjectDisposedException>(() => pendingDecoder.MoveNext());
+                Assert.Throws<ObjectDisposedException>(() => wic.GetSupportedEncoderInfos().First());
+                Assert.Throws<ObjectDisposedException>(() => wic.GetSupportedDecoderInfos().First());
+            }
+            finally
+            {
+                resume.Set();
+                save.WaitAsync(Limit).GetAwaiter().GetResult();
+            }
+
+            Assert.Equal(1, stream.Disposals);
+            Assert.True(stream.ToArray().Length > 8);
+            source.AssertReleased(false);
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void ExportClipboardUsesOneSourceUntilStaDispatch(bool convert, bool leaveWrapOpen)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new ExportFixture();
+            using var serviceStop = new CancellationTokenSource();
+            var sta = (StaThreadService)RuntimeHelpers.GetUninitializedObject(typeof(StaThreadService));
+            var scheduler = new RejectClipboardScheduler();
+            SetField(sta, "cancellationTokenSource", serviceStop);
+            SetField(sta, "taskFactory", new TaskFactory(scheduler));
+            using var service = new SceneService<StaThreadService>(sta);
+            using var red = fixture.Textures.NoThrottleCreateFromRaw(
+                new RawImageSpecification(1, 1, (int)DXGI_FORMAT.DXGI_FORMAT_R8_UNORM), [0x40]);
+            var source = convert ? new ExportTexture(red) : fixture.Source();
+            Task copy;
+            using (fixture.RenderLock.EnterScope())
+                copy = fixture.Textures.CopyToClipboardAsync(source, "texture", leaveWrapOpen);
+            Assert.Throws<TaskSchedulerException>(() => copy.WaitAsync(Limit, TestContext.Current.CancellationToken).GetAwaiter().GetResult());
+            Assert.Equal(1, scheduler.Attempts);
+            source.AssertReleased(leaveWrapOpen);
+        });
+    }
+
+    [Fact]
+    public async Task ExportStaTaskCanRunOnTheOnlyWake()
+    {
+        var scheduler = new ThreadBoundTaskScheduler();
+        var wake = new Thread(scheduler.Run) { IsBackground = true };
+        wake.SetApartmentState(ApartmentState.STA);
+        scheduler.BoundThread = wake;
+        scheduler.TaskQueued += () =>
+        {
+            wake.Start();
+            Assert.True(wake.Join(Limit));
+        };
+
+        var task = new TaskFactory(scheduler).StartNew(() => Thread.CurrentThread);
+        Assert.True(task.IsCompletedSuccessfully);
+        Assert.Same(wake, await task);
+    }
+
+    [Fact]
+    public async Task ExportStaShutdownCancelsPendingAndLateWorkWithoutAnotherWake()
+    {
+        using var stop = new CancellationTokenSource();
+        using var close = new ManualResetEventSlim();
+        using var registration = stop.Token.Register(close.Set);
+        var sta = (StaThreadService)RuntimeHelpers.GetUninitializedObject(typeof(StaThreadService));
+        var scheduler = new ThreadBoundTaskScheduler();
+        var owner = new Thread(() =>
+        {
+            if (close.Wait(Limit))
+                scheduler.Run();
+        }) { IsBackground = true };
+        owner.SetApartmentState(ApartmentState.STA);
+        scheduler.BoundThread = owner;
+        SetField(sta, "thread", owner);
+        SetField(sta, "messageReceiverHwndTask", new TaskCompletionSource<HWND>());
+        SetField(sta, "cancellationTokenSource", stop);
+        SetField(sta, "taskFactory", new TaskFactory(scheduler));
+        var queued = 0;
+        scheduler.TaskQueued += () => ++queued;
+        owner.Start();
+        var pending = sta.Run(() => Assert.Fail("Unexpected clipboard submission."), TestContext.Current.CancellationToken);
+        ((IInternalDisposableService)sta).DisposeService();
+        var late = sta.Run(() => Assert.Fail("Unexpected late clipboard submission."), TestContext.Current.CancellationToken);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(Limit, TestContext.Current.CancellationToken));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => late.WaitAsync(Limit, TestContext.Current.CancellationToken));
+        Assert.Equal(1, queued);
+    }
+
+    private sealed class ExportFixture : IDisposable
+    {
+        private readonly GameTargetFixture target = new();
+        private readonly ViewportTextureFixture textures;
+
+        public ExportFixture()
+        {
+            this.Route = new(this.target);
+            this.textures = new(this.target.Device, this.Route.Manager);
+            SetField(this.Textures, "wicManager", new TextureManager.WicManager(this.Textures));
+        }
+
+        public DirectoryInfo Directory { get; } = System.IO.Directory.CreateTempSubdirectory();
+
+        public TextureManager Textures => this.textures.Textures;
+
+        public GameRouteFixture Route { get; }
+
+        public Lock RenderLock => (Lock)typeof(InterfaceManager).GetField("renderDalamudLock", PrivateInstance)!.GetValue(this.Route.Manager)!;
+
+        public ExportTexture Source() => new(this.textures.CreateSource());
+
+        public void Dispose()
+        {
+            this.Textures.Wic.Dispose();
+            this.textures.Dispose();
+            this.Route.Dispose();
+            this.target.Dispose();
+            this.Directory.Delete(true);
+        }
+    }
+
+    private sealed class ExportTexture(IDalamudTextureWrap source) : ForwardingTextureWrap
+    {
+        private readonly int initialReferences = CountReferences(source);
+        private int shares;
+
+        public int Disposals { get; private set; }
+
+        public override IDalamudTextureWrap CreateWrapSharingLowLevelResource()
+        {
+            ++this.shares;
+            return source.CreateWrapSharingLowLevelResource();
+        }
+
+        public void AssertReleased(bool leaveOpen)
+        {
+            Assert.Equal(1, this.shares);
+            Assert.Equal(leaveOpen ? 0 : 1, this.Disposals);
+            Assert.Equal(this.initialReferences, CountReferences(source));
+        }
+
+        protected override bool TryGetWrap(out IDalamudTextureWrap wrap) => throw new InvalidOperationException("Use the retained source.");
+
+        protected override void Dispose(bool disposing) => ++this.Disposals;
+
+        private static int CountReferences(IDalamudTextureWrap wrap)
+        {
+            var view = (nint)wrap.Handle.Handle;
+            Marshal.AddRef(view);
+            return Marshal.Release(view);
+        }
+    }
+
+    private sealed class ExportStream : MemoryStream
+    {
+        public int Disposals { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            ++this.Disposals;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class EncodingProperties(Action onEncode) : Dictionary<string, object>, IReadOnlyDictionary<string, object>
+    {
+        public int Reads { get; private set; }
+
+        IEnumerator<KeyValuePair<string, object>> IEnumerable<KeyValuePair<string, object>>.GetEnumerator()
+        {
+            ++this.Reads;
+            onEncode();
+            return this.GetEnumerator();
+        }
+    }
+
+    // Never allow the real clipboard setter to run on a test machine.
+    private sealed class RejectClipboardScheduler : TaskScheduler
+    {
+        public int Attempts { get; private set; }
+
+        protected override IEnumerable<Task> GetScheduledTasks() => [];
+
+        protected override void QueueTask(Task task)
+        {
+            ++this.Attempts;
+            throw new InvalidOperationException("Isolated clipboard.");
+        }
+
+        protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
+    }
+}

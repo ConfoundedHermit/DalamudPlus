@@ -1,0 +1,239 @@
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+
+using Dalamud.Game;
+using Dalamud.Interface.Internal;
+using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Interface.Textures.Internal;
+using Dalamud.Utility;
+
+using TerraFX.Interop.Windows;
+
+using Xunit;
+
+namespace Dalamud.Test.Interface;
+
+public partial class SecondaryViewportPresentationTests
+{
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void PluginTextureRequestsSettleWithoutAnotherTickOrPresent(bool waitingForManager, bool cancelCaller)
+    {
+        RunOnOwner(() =>
+        {
+            var testToken = TestContext.Current.CancellationToken;
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var events = new GameReShadeFixture(target, route);
+            route.BeforeNative += events.Dispatch;
+            route.Present();
+            Assert.True(events.Admission.IsActive);
+            route.BeforeNative -= events.Dispatch;
+
+            using var textures = new ViewportTextureFixture(target.Device, route.Manager);
+            using var loader = new DynamicPriorityQueueLoader(1);
+            var manager = textures.Textures;
+            SetField(manager, "dynamicPriorityTextureLoader", loader);
+            var before = (ConcurrentQueue<Action>)typeof(InterfaceManager).GetField("runBeforeImGuiRender", PrivateInstance)!.GetValue(route.Manager)!;
+            var after = (ConcurrentQueue<Action>)typeof(InterfaceManager).GetField("runAfterImGuiRender", PrivateInstance)!.GetValue(route.Manager)!;
+            var framework = (Framework)RuntimeHelpers.GetUninitializedObject(typeof(Framework));
+            var scheduler = new ThreadBoundTaskScheduler(Thread.CurrentThread);
+            using var destroyed = new CancellationTokenSource();
+            SetField(framework, "frameworkDestroy", destroyed);
+            SetField(framework, "frameworkDestroyed", destroyed);
+            SetField(framework, "frameworkThreadTaskScheduler", scheduler);
+            SetField(framework, "<FrameworkThreadTaskFactory>k__BackingField", new TaskFactory(
+                destroyed.Token, TaskCreationOptions.None, TaskContinuationOptions.None, scheduler));
+            using var frameworkService = new SceneService<Framework>(framework);
+
+            using var caller = new CancellationTokenSource();
+            using var unload = new CancellationTokenSource();
+            using var stop = unload.Token.Register(route.Manager.CloseRenderQueues);
+            var token = caller.Token;
+            var provider = (TextureManagerPluginScoped)RuntimeHelpers.GetUninitializedObject(typeof(TextureManagerPluginScoped));
+            var observe = typeof(TextureManagerPluginScoped).GetMethod("ObserveManagerAsync", PrivateInstance)!
+                .CreateDelegate<Func<Task<TextureManager>, CancellationToken, Task<TextureManager>>>(provider);
+            var ready = new TaskCompletionSource<TextureManager>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!waitingForManager)
+                ready.SetResult(manager);
+
+            var inputs = Enumerable.Range(0, 6).Select(_ =>
+            {
+                var view = (nint)textures.CreateSource().Handle.Handle;
+                Marshal.AddRef(view);
+                return new ReadbackSource(view);
+            }).ToArray();
+            // Cleanup failures before loader handoff must preserve the original cancellation.
+            if (waitingForManager)
+                inputs[0].ThrowOnDispose = true;
+            var destination = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+            var stream = new ExportStream();
+            var format = GUID.GUID_ContainerFormatPng;
+            Task[] requests = [];
+            var start = framework.Run(
+                () =>
+                {
+                    Assert.Same(scheduler, TaskScheduler.Current);
+                    SetField(provider, "managerTaskNullable", observe(ready.Task, unload.Token));
+                    requests =
+                    [
+                        provider.CreateFromExistingTextureAsync(inputs[0], cancellationToken: token),
+                        provider.GetRawImageAsync(inputs[1], cancellationToken: token),
+                        provider.GetAllRawImagesAsync(inputs[2], cancellationToken: token),
+                        provider.SaveToStreamAsync(inputs[3], format, stream, cancellationToken: token),
+                        provider.SaveToFileAsync(inputs[4], format, destination, cancellationToken: token),
+                        provider.CopyToClipboardAsync(inputs[5], cancellationToken: token),
+                        provider.CreateFromImGuiViewportAsync(new() { ViewportId = 1, AutoUpdate = true }, cancellationToken: token),
+                    ];
+                },
+                testToken);
+            scheduler.Run();
+            start.GetAwaiter().GetResult();
+            // Stop pumping the scheduler here. The viewport still needs its first tick.
+            if (!waitingForManager)
+                Assert.True(SpinWait.SpinUntil(() => before.Count == 6 || requests.Any(t => t.IsCompleted), Limit));
+            Assert.All(requests, task => Assert.False(task.IsCompleted, task.Exception?.ToString()));
+            var calls = 0;
+            var early = route.Manager.RunBeforeImGuiRender(() => ++calls, testToken);
+            var late = route.Manager.RunAfterImGuiRender(() => ++calls, testToken);
+            route.Present();
+            Assert.Equal(ReShadeEventAdmission.Failure.Missing, events.Admission.LastStrike);
+            Assert.Equal(0, calls);
+            Assert.Equal(waitingForManager ? 1 : 7, before.Count);
+            Assert.Single(after);
+
+            var cancel = Task.Run(cancelCaller ? caller.Cancel : unload.Cancel, testToken);
+            cancel.WaitAsync(Limit, testToken).GetAwaiter().GetResult();
+            if (!cancelCaller)
+                StopService();
+            Assert.ThrowsAny<OperationCanceledException>(() => Task.WhenAll(requests).WaitAsync(Limit, testToken).GetAwaiter().GetResult());
+            Assert.All(requests, task => Assert.True(task.IsCanceled));
+            if (cancelCaller)
+            {
+                Assert.False(early.IsCompleted || late.IsCompleted);
+                unload.Cancel();
+                StopService();
+            }
+
+            Assert.True(early.IsCanceled && late.IsCanceled);
+            Assert.All(inputs, input =>
+            {
+                Assert.Equal(1, input.Disposals);
+                Assert.Equal(1, Assert.Single(input.Shares).Disposals);
+            });
+            Assert.Equal(1, stream.Disposals);
+            Assert.False(File.Exists(destination));
+            Assert.Throws<ObjectDisposedException>(() => manager.DynamicPriorityTextureLoader);
+            Assert.Throws<ObjectDisposedException>(() => manager.SimpleDrawer);
+            foreach (var stale in before.Concat(after))
+                stale();
+            Assert.Equal(0, calls);
+            ((IInternalDisposableService)provider).DisposeService();
+
+            void StopService()
+            {
+                // The fixture borrows the WARP device. Transfer one independent reference for service disposal.
+                Marshal.AddRef(target.Device);
+                ((IInternalAsyncDisposableService)manager).DisposeServiceAsync().WaitAsync(Limit, testToken).GetAwaiter().GetResult();
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void PluginConversionRetainsTheOriginalViewWhileWaitingForTheManager(bool leaveOpen)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var device = ReadComPointer(fixture.Backend.Renderer, "device");
+            var context = ReadComPointer(fixture.Backend.Renderer, "context");
+            var manager = CreateReadbackManager(out var renderLock, out var queue);
+            using var textures = new ViewportTextureFixture(device, manager);
+            using var loader = new DynamicPriorityQueueLoader(1);
+            SetField(textures.Textures, "dynamicPriorityTextureLoader", loader);
+            var provider = (TextureManagerPluginScoped)RuntimeHelpers.GetUninitializedObject(typeof(TextureManagerPluginScoped));
+            var ready = new TaskCompletionSource<TextureManager>(TaskCreationOptions.RunContinuationsAsynchronously);
+            SetField(provider, "managerTaskNullable", ready.Task);
+            var source = CreateArraySource(device, context);
+            source.ThrowOnDispose = !leaveOpen;
+            var token = TestContext.Current.CancellationToken;
+            var converted = provider.CreateFromExistingTextureAsync(source, new() { MakeOpaque = true }, leaveOpen, cancellationToken: token);
+            var retained = Assert.Single(source.Shares);
+            if (leaveOpen)
+                source.Dispose();
+            ready.SetResult(textures.Textures);
+
+            Assert.True(SpinWait.SpinUntil(() => !queue.IsEmpty || converted.IsCompleted, Limit));
+            Assert.Single(queue);
+            using var scope = renderLock.EnterScope();
+            typeof(InterfaceManager).GetMethod("PreImGuiRender", PrivateInstance)!.CreateDelegate<Action>(manager)();
+            using var result = converted.WaitAsync(Limit, token).GetAwaiter().GetResult();
+            Assert.Equal(0xFF634221u, textures.ReadPixel(result));
+            Assert.Equal(1, retained.Disposals);
+            Assert.Equal(1, source.Disposals);
+            Assert.Empty(retained.Shares);
+        });
+    }
+
+    [Fact]
+    public void ShutdownRetainsDrawerThroughActiveInlineWorkAndRejectsLaterAdmission()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var textures = new ViewportTextureFixture(target.Device, route.Manager);
+            var manager = textures.Textures;
+            var drawer = manager.SimpleDrawer;
+            var render = (Lock)typeof(InterfaceManager).GetField("renderDalamudLock", PrivateInstance)!.GetValue(route.Manager)!;
+            var dispatch = typeof(TextureManager).GetMethods(PrivateInstance)
+                .Single(method => method.Name == "RunDuringPresent" && !method.IsGenericMethod)
+                .CreateDelegate<Func<Action, CancellationToken, Task>>(manager);
+            var token = TestContext.Current.CancellationToken;
+            using var started = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var work = Task.Run(
+                () =>
+                {
+                    using var scope = render.EnterScope();
+                    return dispatch(
+                        () =>
+                        {
+                            started.Set();
+                            Assert.True(release.Wait(Limit, token));
+                            Assert.Same(drawer, manager.SimpleDrawer);
+                        },
+                        token);
+                },
+                token);
+            Assert.True(started.Wait(Limit, token));
+            Marshal.AddRef(target.Device);
+            var shutdown = ((IInternalAsyncDisposableService)manager).DisposeServiceAsync();
+            try
+            {
+                Assert.False(shutdown.IsCompleted);
+                Assert.Same(drawer, manager.SimpleDrawer);
+            }
+            finally
+            {
+                release.Set();
+            }
+
+            Task.WhenAll(work, shutdown).WaitAsync(Limit, token).GetAwaiter().GetResult();
+            Assert.Throws<ObjectDisposedException>(() => manager.SimpleDrawer);
+            using var scope = render.EnterScope();
+            Assert.True(dispatch(() => Assert.Fail("Late inline work ran."), token).IsCanceled);
+        });
+    }
+}

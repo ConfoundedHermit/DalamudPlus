@@ -63,8 +63,8 @@ internal class ThreadBoundTaskScheduler : TaskScheduler
     /// <inheritdoc/>
     protected override void QueueTask(Task task)
     {
-        this.TaskQueued.Invoke();
         this.scheduledTasks[task] = Scheduled;
+        this.TaskQueued.Invoke();
     }
 
     /// <inheritdoc/>

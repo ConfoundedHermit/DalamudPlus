@@ -90,7 +90,6 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     private bool restoreMultithreadProtection;
     private int presentLossReported;
     private int presentSuccessAfterLossReported;
-    private volatile int rendererRemovalReason;
 
     private int targetWidth;
     private int targetHeight;
@@ -140,7 +139,12 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
                 if (this.device.IsEmpty())
                     throw new InvalidOperationException("The game texture has no D3D11 device.");
 
-                CreateGameView(this.Device, texture).ThrowOnError();
+                if (!TryCreateGameView(this.Device, texture, out var status))
+                {
+                    status.ThrowOnError();
+                    throw new InvalidOperationException("The game texture has no render target view.");
+                }
+
                 this.gameTextureId = (nint)gameTexture;
                 this.gameFormat = gameTargetDescriptor.Format;
             }
@@ -276,7 +280,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     public bool IsResizeInProgress => Volatile.Read(ref this.resizeRequests) != 0;
 
     /// <inheritdoc/>
-    public bool IsDeviceLost => this.rendererRemovalReason != 0;
+    public bool IsDeviceLost => this.RemovalReason != 0;
 
     /// <summary>
     /// Gets the pointer to an instance of <see cref="IDXGISwapChain"/>.
@@ -302,6 +306,9 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     /// Gets the window handle.
     /// </summary>
     public HWND WindowHandle { get; }
+
+    // The renderer also observes the device inside callbacks, before returning to the backend.
+    private int RemovalReason => this.imguiRenderer?.RemovalReason ?? 0;
 
     /// <inheritdoc/>
     public void Dispose()
@@ -435,6 +442,19 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
         }
     }
 
+    /// <summary>Checks the retained device before consulting a potentially missing game back buffer.</summary>
+    /// <param name="gpu">Optional capture receiving the observation.</param>
+    internal void ObserveBeforeStep(FrameTimingGpuBuffer? gpu)
+    {
+        if (!this.IsDeviceLost && !this.IsTargetIncompatible && this.Device != null)
+            this.ObserveDevice(gpu, RendererDeviceCheck.BeforeStep);
+    }
+
+    /// <summary>Records a failed removal check made by an offscreen operation on this device.</summary>
+    /// <param name="reason">The retained device's GetDeviceRemovedReason result.</param>
+    internal void ReportDeviceFailure(int reason) =>
+        this.imguiRenderer.RecordDeviceCheck(FrameTimingRecorder.Instance.Details?.Gpu, RendererDeviceCheck.FailureCheck, reason);
+
     /// <summary>Records the first device-loss return from display Present for this backend.</summary>
     /// <param name="presenting">The caller's swap chain, which may wrap the rendering target.</param>
     /// <param name="status">The original Present HRESULT.</param>
@@ -476,7 +496,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     /// <param name="presenting">The caller's swap chain, valid for this callback only.</param>
     internal void NotifyPresentAfterDeviceLoss(IDXGISwapChain* presenting)
     {
-        var rendererReason = this.rendererRemovalReason;
+        var rendererReason = this.RemovalReason;
         if (rendererReason == 0 || Volatile.Read(ref this.presentSuccessAfterLossReported) != 0 ||
             Interlocked.Exchange(ref this.presentSuccessAfterLossReported, 1) != 0)
             return;
@@ -543,7 +563,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     {
         // A wrapper or a single operation can fail while our renderer is healthy. Stop
         // GPU sampling on failure, but only suspend rendering on confirmed device loss.
-        var reason = this.rendererRemovalReason;
+        var reason = this.RemovalReason;
         if (reason != 0)
             return reason;
 
@@ -556,6 +576,9 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
 
     private bool DetectDeviceLoss(FrameTimingGpuBuffer? gpu, RendererDeviceCheck check)
     {
+        if (this.IsDeviceLost)
+            return true;
+
         if (gpu is not { IsOpen: true } || this.Device is null)
             return false;
 
@@ -566,13 +589,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     private int ObserveDevice(FrameTimingGpuBuffer? gpu, RendererDeviceCheck check)
     {
         var reason = (int)this.Device->GetDeviceRemovedReason();
-        if (Dx11Renderer.GpuQueries.IsDeviceLost(reason) || reason == DXGI.DXGI_ERROR_INVALID_CALL)
-        {
-            this.rendererRemovalReason = reason;
-            this.imguiRenderer?.NotifyDeviceLost();
-        }
-
-        gpu?.ObserveDevice(check, reason);
+        this.imguiRenderer.RecordDeviceCheck(gpu, check, reason);
         return reason;
     }
 
@@ -663,7 +680,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             if (this.imguiInput.SuspendForDeviceLoss())
             {
                 if (this.IsDeviceLost)
-                    this.RendererDeviceLost?.Invoke(this.rendererRemovalReason);
+                    this.RendererDeviceLost?.Invoke(this.RemovalReason);
                 else
                     this.TargetIncompatible?.Invoke();
             }
@@ -735,6 +752,13 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             // Platform-window mutation or a partial copy can invalidate the previous snapshot even if Step fails.
             this.hasSnapshot = false;
 
+            // A plugin can catch an offscreen failure during BuildUi. A terminal frame never starts another NewFrame.
+            if (this.IsDeviceLost || this.IsTargetIncompatible)
+            {
+                this.RetireFrame(step);
+                return FrameTimingOutcome.Suspended;
+            }
+
             // ImGui requires platform completion before the next NewFrame, even if resize discards this capture.
             using (var platform = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.Platform)))
             {
@@ -805,6 +829,14 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
                     }
 
                     this.imguiRenderer.RenderViewport(rendererUserData, viewport.DrawData, secondary);
+                    if (this.IsDeviceLost)
+                    {
+                        submission.End(DetailResult.Suspended);
+                        secondaryWork.End(FrameTimingOutcome.Suspended);
+                        this.RetireFrame(step);
+                        return FrameTimingOutcome.Suspended;
+                    }
+
                     submission.End();
                 }
 
@@ -861,8 +893,9 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             this.CheckDeviceLoss();
             // Finish the overlay transaction so queued work and the game's own Present
             // still run. Keep the replay error separate from the native Present HRESULT.
-            span.End(FrameTimingOutcome.Failed, e.HResult);
-            return FrameTimingOutcome.Failed;
+            var outcome = this.IsDeviceLost ? FrameTimingOutcome.Suspended : FrameTimingOutcome.Failed;
+            span.End(outcome, e.HResult);
+            return outcome;
         }
     }
 
@@ -918,7 +951,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
 
             this.imguiRenderer.RenderDrawData(
                 new ImDrawDataPtr(this.snapshot.Handle), render, this.snapshotTiming, FrameTimingRecorder.Instance, texture.Get());
-            return FrameTimingOutcome.Completed;
+            return this.IsDeviceLost ? FrameTimingOutcome.Suspended : FrameTimingOutcome.Completed;
         }
     }
 

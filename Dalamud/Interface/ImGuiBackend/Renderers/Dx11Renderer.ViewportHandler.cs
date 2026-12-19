@@ -346,6 +346,9 @@ internal unsafe partial class Dx11Renderer
             // this view nor its backing texture may survive the guarded render pass.
             using var view = default(ComPtr<ID3D11RenderTargetView>);
             this.parent.device.Get()->CreateRenderTargetView((ID3D11Resource*)texture, null, view.GetAddressOf()).ThrowOnError();
+            if (view.IsEmpty())
+                throw new InvalidOperationException("The game texture has no render target view.");
+
             this.parent.RenderDrawDataInternal(texture, view, drawData, false, CallbackPass.Direct);
         }
 

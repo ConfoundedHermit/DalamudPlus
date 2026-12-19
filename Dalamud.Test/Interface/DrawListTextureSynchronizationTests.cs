@@ -7,6 +7,8 @@ using System.Runtime.InteropServices;
 using System.Threading;
 
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Internal;
+using Dalamud.Interface.Textures.Internal;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
 using Dalamud.Utility;
@@ -284,8 +286,13 @@ public class DrawListTextureSynchronizationTests
                 }
             }));
 
+            var manager = (InterfaceManager)RuntimeHelpers.GetUninitializedObject(typeof(InterfaceManager));
+            var textures = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
+            GC.SuppressFinalize(manager);
+            GC.SuppressFinalize(textures);
+            typeof(TextureManager).GetField("interfaceManager", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(textures, manager);
             var device = this.device.Acquire();
-            this.texture = new DrawListTextureWrap(Unsafe.As<nint, ComPtr<ID3D11Device>>(ref device), null!, this, null, "clear")
+            this.texture = new DrawListTextureWrap(Unsafe.As<nint, ComPtr<ID3D11Device>>(ref device), textures, this, null, "clear")
             {
                 ClearColor = new Vector4(0.1f, 0.2f, 0.3f, 0.4f),
             };

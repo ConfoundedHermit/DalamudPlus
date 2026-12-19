@@ -30,10 +30,11 @@ internal unsafe partial class InterfaceManager
     private int publicationGeneration;
     private nint publicationKernel;
     private bool pendingDisplayDraw;
+    private bool observedDisplayResult;
     private int gameTargetGeneration;
     private int gameResizeCount;
     private nint acquiringKernel;
-    private int gamePresentActive;
+    private int gamePresentActive; // Managed thread ID of the outer call, including frames without a publication.
     private bool gameSetupStarted;
     private Func<bool>? hasFullFramePresent;
     private Hook<GameResizeDelegate>? kernelSwapChainResizeHook;
@@ -152,15 +153,14 @@ internal unsafe partial class InterfaceManager
                 }
                 else
                 {
-                    var terminal = this.backend is { IsDeviceLost: true } or { IsTargetIncompatible: true };
-                    if (Volatile.Read(ref this.gameResizeCount) != 0 ||
-                        (terminal ? this.getResizingChain() : this.getGameTarget().Kernel) != thisPtr)
+                    // Identify the kernel call without reading a potentially unavailable back buffer.
+                    if (Volatile.Read(ref this.gameResizeCount) != 0 || this.getResizingChain() != thisPtr)
                     {
                         frame = FrameTimingOutcome.OtherTarget;
                     }
                     else
                     {
-                        outer = Interlocked.CompareExchange(ref this.gamePresentActive, 1, 0) == 0;
+                        outer = Interlocked.CompareExchange(ref this.gamePresentActive, Environment.CurrentManagedThreadId, 0) == 0;
                         frame = outer ? this.DrawGameFrame(thisPtr, generation, timing) : FrameTimingOutcome.Skipped;
                     }
                 }
@@ -175,6 +175,9 @@ internal unsafe partial class InterfaceManager
             }
 
             // All guards acquired by this frame have left scope. Keep the recursion guard through native return.
+            if (outer)
+                this.observedDisplayResult = false;
+
             nativePresentDepth++;
             try
             {
@@ -226,6 +229,10 @@ internal unsafe partial class InterfaceManager
         using (var admission = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.KernelStepAdmission)))
         using (new FrameTimingRenderLock(this.renderDalamudLock, ref this.renderDepth))
         {
+            // Kernel Present returns void. Only a matching DXGI continuation can supply its result.
+            if (!this.observedDisplayResult && this.backend is Dx11Win32Backend retained)
+                retained.ObserveBeforeStep(timing.Gpu);
+
             active = this.AcquireGameBackend(kernel, generation);
             if (active == null || !this.IsGameFrameCurrent(generation))
             {
@@ -244,7 +251,7 @@ internal unsafe partial class InterfaceManager
             }
         }
 
-        var target = this.getGameTarget();
+        var target = active.IsDeviceLost || active.IsTargetIncompatible ? default : this.getGameTarget();
         var currentRoute = target.Chain != 0 && target.Chain == this.routeChain;
         var admissionState = currentRoute ? this.eventAdmission : null;
         if (!currentRoute)

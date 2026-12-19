@@ -11,6 +11,8 @@ using Dalamud.Utility.Timing;
 
 using TerraFX.Interop.DirectX;
 
+using KernelDevice = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Device;
+
 namespace Dalamud.Interface.Internal;
 
 /// <summary>Configures and publishes the scene as one recoverable initialization attempt.</summary>
@@ -23,6 +25,7 @@ internal partial class InterfaceManager
         IDXGISwapChain* swapChain, ID3D11Texture2D* gameTexture = null, int generation = 0)
     {
         Dx11Win32Backend? candidate = null;
+        string forwarderIdentity;
         var subscribed = false;
         var configuring = false;
         try
@@ -32,6 +35,8 @@ internal partial class InterfaceManager
                 candidate = gameTexture is null
                                 ? new Dx11Win32Backend(swapChain, this.isSmoothMotionDetected)
                                 : new Dx11Win32Backend(swapChain, this.isSmoothMotionDetected, gameTexture, this.getGameTarget);
+                var kernel = KernelDevice.StaticAddressPointers.ppInstance == null ? null : KernelDevice.Instance();
+                forwarderIdentity = candidate.CompareForwarderIdentity(kernel == null ? 0 : (nint)kernel->D3D11Forwarder);
                 this.assertHandler.Setup();
                 configuring = true;
                 this.ConfigureBackend(candidate);
@@ -116,7 +121,7 @@ internal partial class InterfaceManager
             throw;
         }
 
-        Log.Information("[IM] Scene & ImGui setup OK!");
+        Log.Information("[IM] Scene & ImGui setup OK! Renderer and kernel D3D11 forwarder COM identity {Identity:l}.", forwarderIdentity);
         return candidate;
 
         static void Cleanup(Action action)

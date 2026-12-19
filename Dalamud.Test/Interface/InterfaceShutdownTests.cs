@@ -813,6 +813,7 @@ public class InterfaceShutdownTests
             // These two tests stop in Step before accessing COM. Supply identity tokens only.
             Func<(nint, nint, nint)> target = () => (1, 2, 3);
             this.SetField("getGameTarget", target);
+            this.SetField("getResizingChain", (Func<nint>)(() => 1));
             this.SetField("hasFullFramePresent", (Func<bool>)(() => true));
             typeof(Dx11Win32Backend).GetField("getGameTarget", PrivateInstance)!.SetValue(backend, target);
             typeof(Dx11Win32Backend).GetField("gameTextureId", PrivateInstance)!.SetValue(backend, (nint)3);

@@ -13,6 +13,8 @@ using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
 using Dalamud.Utility;
 
+using TerraFX.Interop.DirectX;
+
 using Xunit;
 
 namespace Dalamud.Test.Interface;
@@ -48,17 +50,32 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
-    [Fact]
-    public void AutomaticCaptureTreatsIncompatibleDeviceAsTerminal()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AutomaticCaptureStopsAtNextTickOrQueuedCopyAfterTerminalFailure(bool moved, bool alreadyQueued)
     {
         RunOnOwner(() =>
         {
             using var capture = new AutomaticViewportFixture();
-            SetField(capture.Probe.Backend, "targetIncompatible", true);
-            capture.Frame();
+            if (alreadyQueued)
+                capture.Tick();
+            if (moved)
+                SetField(capture.Probe.Backend, "targetIncompatible", true);
+            else
+                ((Dx11Win32Backend)capture.Probe.Backend).ReportDeviceFailure(DXGI.DXGI_ERROR_DEVICE_REMOVED);
+
+            if (alreadyQueued)
+                capture.Frame();
+            else
+                capture.Tick();
             Assert.True(capture.Texture.FirstUpdateTask.IsFaulted);
-            Assert.IsType<InvalidOperationException>(capture.Texture.FirstUpdateTask.Exception!.InnerException);
-            Assert.False(capture.Probe.Backend.IsDeviceLost);
+            var error = Assert.IsType<InvalidOperationException>(capture.Texture.FirstUpdateTask.Exception!.InnerException);
+            Assert.Contains(moved ? "incompatible" : "lost", error.Message);
+            Assert.Equal(!moved, capture.Probe.Backend.IsDeviceLost);
+            Assert.Equal(alreadyQueued ? 1 : 0, capture.Probe.Reads);
             capture.AssertReleased();
             capture.AssertStopped();
         });
@@ -210,6 +227,8 @@ public partial class SecondaryViewportPresentationTests
         public ViewportReadProbe Probe { get; }
 
         public ViewportTextureWrap Texture { get; }
+
+        public void Tick() => this.scheduler.Run();
 
         public void Frame(bool queued = true, bool failAlphaRemoval = false)
         {

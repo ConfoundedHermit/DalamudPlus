@@ -103,7 +103,7 @@ internal sealed unsafe partial class DrawListTextureWrap
                 throw new InvalidOperationException("The renderer and draw target use different immediate contexts.");
 
             using var guard = graphics.Lock();
-            graphics.Device->GetDeviceRemovedReason().ThrowOnError();
+            target.textureManager.CheckOffscreenDevice(graphics.Device);
             var premultiplied = clearColor * new Vector4(clearColor.W, clearColor.W, clearColor.W, 1);
             graphics.Context->ClearRenderTargetView(target.rtvPremultiplied.Get(), (float*)&premultiplied);
             using var state = graphics.Backup();

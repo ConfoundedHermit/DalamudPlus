@@ -22,6 +22,145 @@ public partial class SecondaryViewportPresentationTests
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int GameFullscreen(nint chain, out int fullscreen, nint output);
 
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int ReadDeviceData(nint device, nint key, nint size, nint data);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int WriteDeviceData(nint device, nint key, uint size, nint data);
+
+    [Fact]
+    public void KernelForwarderComparisonReportsCanonicalIdentityWithoutChoosingTheRenderer()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var forwarder = new BackendConstructionTests.NativeComObject(3);
+            var backend = target.Backend;
+            Marshal.AddRef(target.Device);
+            var references = Marshal.Release(target.Device);
+            Assert.Equal("unknown", backend.CompareForwarderIdentity(0));
+            Assert.Equal("unknown", backend.CompareForwarderIdentity(forwarder.Address));
+
+            forwarder.SetCallback(0, new GetDeviceCallback((nint _, nint _, out nint identity) =>
+            {
+                identity = forwarder.Acquire();
+                return 0;
+            }));
+            Assert.Equal("different", backend.CompareForwarderIdentity(forwarder.Address));
+            Assert.Equal(1, forwarder.ReferenceCount);
+
+            forwarder.SetCallback(0, new GetDeviceCallback((nint _, nint _, out nint identity) =>
+            {
+                var iid = typeof(IUnknown).GUID;
+                return Marshal.QueryInterface(target.Device, in iid, out identity);
+            }));
+            Assert.Equal("same", backend.CompareForwarderIdentity(forwarder.Address));
+            Marshal.AddRef(target.Device);
+            Assert.Equal(references, Marshal.Release(target.Device));
+            Assert.Equal(target.Device, backend.DeviceHandle);
+            Assert.False(backend.IsTargetIncompatible);
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void CompatibleDeviceProxyRecoversAfterTransientViewFailure(bool videoSupport, bool proxyContext)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var proxy = new BackendConstructionTests.NativeComObject(40);
+            using var context = new BackendConstructionTests.NativeComObject(3);
+            using var texture = new BackendConstructionTests.NativeComObject(11);
+            var backend = target.Backend;
+
+            // Model ReShade's GetDevice substitution. With video support the native WARP
+            // texture reports the original device, even when the renderer holds the proxy.
+            if (!videoSupport)
+            {
+                texture.SetCallback(3, new ReadChildDevice((nint _, out nint device) => device = proxy.Acquire()));
+                texture.SetCallback(10, new GetPulseDescription((nint _, out D3D11_TEXTURE2D_DESC desc) =>
+                    ComMethod<GetPulseDescription>(target.Texture, 10)(target.Texture, out desc)));
+                target.ActiveTexture = texture.Address;
+            }
+
+            // A wrapped immediate context can have another IUnknown as well. Forward the
+            // marker to the real device so the original texture owner can see it.
+            var reads = 0;
+            var cleared = 0;
+            context.SetCallback(0, new GetDeviceCallback((nint _, nint _, out nint identity) =>
+            {
+                identity = context.Acquire();
+                return 0;
+            }));
+            proxy.SetCallback(34, new ReadDeviceData((_, key, size, data) =>
+            {
+                reads++;
+                return ComMethod<ReadDeviceData>(target.Device, 34)(target.Device, key, size, data);
+            }));
+            proxy.SetCallback(35, new WriteDeviceData((_, key, size, data) =>
+            {
+                var result = ComMethod<WriteDeviceData>(target.Device, 35)(target.Device, key, size, data);
+                if (size == 0 && result == 0)
+                    cleared++;
+                return result;
+            }));
+
+            var attempts = 0;
+            proxy.SetCallback(0, new GetDeviceCallback((nint _, nint _, out nint identity) =>
+            {
+                identity = proxy.Acquire();
+                return 0;
+            }));
+            proxy.SetCallback(39, new GetDeviceRemovedReasonCallback(_ => 0));
+            proxy.SetCallback(9, new PipelineState.CreateViewCallback((nint _, nint resource, nint _, out nint view) =>
+            {
+                view = 0;
+                if (++attempts == 1 || resource != target.ActiveTexture)
+                    return E.E_FAIL;
+
+                return ComMethod<PipelineState.CreateViewCallback>(target.Device, 9)(target.Device, target.Texture, 0, out view);
+            }));
+
+            var write = PointerWriter(backend.GetType(), "device");
+            var writeContext = PointerWriter(backend.GetType(), "deviceContext");
+            using (backend.BeginResize())
+            {
+                backend.OnPreResize();
+                write(backend, proxy.Address);
+                if (proxyContext)
+                    writeContext(backend, context.Address);
+                try
+                {
+                    Assert.Equal("different", backend.CompareForwarderIdentity(target.Device));
+                    Assert.False(target.TryUpdate());
+                    Assert.Equal(proxyContext ? 1 : 0, reads);
+                    Assert.Equal(reads, cleared);
+                    Assert.Equal(1, context.ReferenceCount);
+                    Assert.False(backend.IsTargetIncompatible);
+                    Assert.False(backend.IsDeviceLost);
+                    Assert.True(target.TryUpdate());
+                    Assert.Equal(proxy.Address, backend.DeviceHandle);
+                    Assert.Equal(2, attempts);
+                    Assert.Equal(1, proxy.ReferenceCount);
+                    Assert.Equal(1, texture.ReferenceCount);
+                }
+                finally
+                {
+                    writeContext(backend, target.Context);
+                    write(backend, target.Device);
+                    target.ActiveTexture = target.Texture;
+                }
+            }
+
+            Assert.True(target.TryUpdate());
+            Assert.Equal(FrameTimingOutcome.Completed, backend.Step(default));
+            Assert.Equal(FrameTimingOutcome.Completed, backend.Render(default));
+        });
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -110,6 +249,24 @@ public partial class SecondaryViewportPresentationTests
                 backend.Render();
                 Assert.Equal(0xff0000ffu, target.ReadGamePixel());
                 Assert.Equal(2, calls);
+
+                // Retain the same plugin texture and exposed device across a real back-buffer replacement.
+                target.ReleaseTexture();
+                using (backend.BeginResize())
+                {
+                    backend.OnPreResize();
+                    var resize = ComMethod<ResizeChain>(target.SwapChain, 13);
+                    Assert.Equal(0, resize(target.SwapChain, 0, 230, 110, DXGI_FORMAT.DXGI_FORMAT_UNKNOWN, 0));
+                    target.AcquireTexture();
+                    Assert.True(target.TryUpdate());
+                }
+
+                Assert.Equal(target.Device, backend.DeviceHandle);
+                target.ClearGameTarget(Vector4.Zero);
+                backend.Step();
+                backend.Render();
+                Assert.Equal(0xff0000ffu, target.ReadGamePixel());
+                Assert.Equal(3, calls);
                 Assert.Equal(0, wrapperQueries);
             }
             finally
@@ -177,9 +334,10 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(DXGI.DXGI_ERROR_DEVICE_REMOVED)]
-    public void FailedReplacementViewChecksForRendererLossBeforeRetrying(int reason)
+    [InlineData(0, false)]
+    [InlineData(0, true)]
+    [InlineData(DXGI.DXGI_ERROR_DEVICE_REMOVED, false)]
+    public void FailedReplacementViewChecksForRendererLossBeforeRetrying(int reason, bool successWithoutView)
     {
         RunOnOwner(() =>
         {
@@ -189,7 +347,7 @@ public partial class SecondaryViewportPresentationTests
             failure.SetCallback(9, new PipelineState.CreateViewCallback((nint _, nint _, nint _, out nint view) =>
             {
                 view = 0;
-                return E.E_FAIL;
+                return successWithoutView ? 0 : E.E_FAIL;
             }));
             failure.SetCallback(39, new GetDeviceRemovedReasonCallback(_ =>
             {

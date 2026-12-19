@@ -407,7 +407,7 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(1, builds);
             Assert.False(ImGui.GetIO().ConfigFlags.HasFlag(ImGuiConfigFlags.ViewportsEnable));
 
-            SetField(target.Backend, "rendererRemovalReason", (int)DXGI.DXGI_ERROR_DEVICE_REMOVED);
+            target.Backend.ReportDeviceFailure(DXGI.DXGI_ERROR_DEVICE_REMOVED);
             // The kernel still owns its chain. The back buffer may have disappeared with the device.
             target.ActiveTexture = 0;
             SetField(route.Manager, "getGameTarget", (Func<(nint, nint, nint)>)(() => default));
@@ -668,6 +668,8 @@ public partial class SecondaryViewportPresentationTests
             SetField(this.Manager, "frameRetireActions", new List<InterfaceManager.Retirement>());
             target.Backend.NewRenderFrame += this.hooks.BindDetour<ImGuiNewRenderFrameDelegate>("UpdateGameViewportFlags");
             target.Backend.PostCopy += this.hooks.BindDetour<Action>("PostImGuiCopy");
+            target.Backend.RendererDeviceLost += this.hooks.BindDetour<Action<int>>("OnRendererDeviceLost");
+            target.Backend.TargetIncompatible += this.hooks.BindDetour<Action>("OnTargetIncompatible");
             this.hooks.InstallHook(
                 "kernelDeviceSwapchainPresentHook", "kernelDeviceSwapchainPresentFallback",
                 this.NativePresent, () => Assert.Fail("Unexpected kernel Present fallback."));
@@ -697,6 +699,16 @@ public partial class SecondaryViewportPresentationTests
         public void PresentForeign() => this.present(this.target.Kernel + 1);
 
         public byte Resize() => this.resize(this.target.Kernel);
+
+        public Func<nint, uint, uint, int> InstallDisplayPresent(int status = 0)
+        {
+            this.hooks.SelectDisplayRoute(this.target.SwapChain);
+            this.hooks.SetField("routeChain", this.target.SwapChain);
+            this.hooks.InstallHook(
+                "dxgiSwapChainPresentHook", "dxgiSwapChainPresentFallback", () => { },
+                () => Assert.Fail("Unexpected display Present fallback."), status);
+            return this.hooks.BindDetour<Func<nint, uint, uint, int>>("DxgiSwapChainPresentDetour");
+        }
 
         public void Dispose()
         {

@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Dalamud.Configuration.Internal;
 using Dalamud.Data;
 using Dalamud.Game;
+using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
@@ -240,6 +241,7 @@ internal sealed partial class TextureManager
         if (cpuRead && cpuWrite)
             throw new ArgumentException("cpuRead and cpuWrite cannot be set at the same time.");
 
+        this.CheckRenderDevice();
         var cpuaf = default(D3D11_CPU_ACCESS_FLAG);
         if (cpuRead)
             cpuaf |= D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ;
@@ -284,13 +286,16 @@ internal sealed partial class TextureManager
     /// <param name="plugin">Plugin that created the draw list.</param>
     /// <param name="debugName"><inheritdoc cref="CreateDrawListTexture(string?)" path="/param[name=debugName]"/></param>
     /// <returns><inheritdoc cref="CreateDrawListTexture(string?)" path="/returns"/></returns>
-    public IDrawListTextureWrap CreateDrawListTexture(LocalPlugin? plugin, string? debugName = null) =>
-        new DrawListTextureWrap(
+    public IDrawListTextureWrap CreateDrawListTexture(LocalPlugin? plugin, string? debugName = null)
+    {
+        this.CheckRenderDevice();
+        return new DrawListTextureWrap(
             new(this.device),
             this,
             Service<DalamudAssetManager>.Get().Empty4X4,
             plugin,
             debugName ?? $"{nameof(this.CreateDrawListTexture)}");
+    }
 
     /// <inheritdoc/>
     bool ITextureProvider.IsDxgiFormatSupported(int dxgiFormat) =>
@@ -307,11 +312,40 @@ internal sealed partial class TextureManager
         return (supported & required) == required;
     }
 
+    /// <summary>Gets the failure for a texture operation after rendering permanently stops.</summary>
+    /// <param name="backend">The published rendering backend.</param>
+    /// <returns>The terminal error, or null if the operation may proceed.</returns>
+    internal static InvalidOperationException? GetRenderDeviceError(IImGuiBackend? backend) => backend switch
+    {
+        { IsDeviceLost: true } => new("The texture rendering device was lost."),
+        { IsTargetIncompatible: true } => new("The current target is incompatible with the texture rendering device."),
+        _ => null,
+    };
+
+    /// <summary>Rejects work on a lost device or one that can no longer render to the game target.</summary>
+    internal void CheckRenderDevice()
+    {
+        if (GetRenderDeviceError(this.interfaceManager.Backend) is { } error)
+            throw error;
+    }
+
+    /// <summary>Propagates an offscreen device check before a plugin can catch the draw failure.</summary>
+    /// <param name="device">The device used by the offscreen target.</param>
+    internal unsafe void CheckOffscreenDevice(ID3D11Device* device)
+    {
+        var reason = device->GetDeviceRemovedReason();
+        if (reason.FAILED && this.interfaceManager.Backend is Dx11Win32Backend backend && backend.Device == device)
+            backend.ReportDeviceFailure((int)reason);
+
+        reason.ThrowOnError();
+    }
+
     /// <inheritdoc cref="ITextureProvider.CreateFromRaw"/>
     internal unsafe IDalamudTextureWrap NoThrottleCreateFromRaw(
         RawImageSpecification specs,
         ReadOnlySpan<byte> bytes)
     {
+        this.CheckRenderDevice();
         var texd = new D3D11_TEXTURE2D_DESC
         {
             Width = (uint)specs.Width,
@@ -394,15 +428,6 @@ internal sealed partial class TextureManager
     }
 
     private void ReleaseUnmanagedResources() => this.device.Reset();
-
-    private void CheckRenderDevice()
-    {
-        var backend = this.interfaceManager.Backend;
-        if (backend is { IsDeviceLost: true })
-            throw new InvalidOperationException("The texture rendering device was lost.");
-        if (backend is { IsTargetIncompatible: true })
-            throw new InvalidOperationException("The current target is incompatible with the texture rendering device.");
-    }
 
     /// <summary>Runs the action inline for the presentation owner, otherwise queues it before rendering.</summary>
     /// <param name="action">The action to run.</param>

@@ -110,6 +110,14 @@ internal unsafe partial class Dx11Renderer
         this.wholeFrameLayer = range == 0;
         using var render = FrameTimingDetail.Begin(DetailPhase.CaptureRender, DetailGroup.Renderer, pass);
         this.RenderDrawDataInternal(null, null, data, false, CallbackPass.Capture);
+        if (this.removalReason != 0)
+        {
+            this.callbackLayerCount = 0;
+            render.End(DetailResult.Suspended);
+            capture.End(DetailResult.Suspended);
+            return;
+        }
+
         // An allocation failure during upload revokes the layers before any callback executes.
         var result = this.callbackLayerCount == 0 ? DetailResult.GeometryFallback : DetailResult.Completed;
         render.End(result, count: this.callbackLayerCount);

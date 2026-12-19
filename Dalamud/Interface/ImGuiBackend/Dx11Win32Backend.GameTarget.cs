@@ -39,6 +39,17 @@ internal sealed unsafe partial class Dx11Win32Backend
 
     private bool RenderingSuspended => this.IsDeviceLost || this.IsTargetIncompatible || this.IsResizeInProgress;
 
+    /// <summary>Compares COM identities for diagnostics. A different forwarder can still share the renderer's device.</summary>
+    /// <param name="forwarder">The kernel's borrowed D3D11 forwarder, if available.</param>
+    /// <returns>The identity comparison, independent of target and plugin texture ownership.</returns>
+    internal string CompareForwarderIdentity(nint forwarder) =>
+        AreIUnknownEqual(this.Device, (IUnknown*)forwarder) switch
+        {
+            true => "same",
+            false => "different",
+            null => "unknown",
+        };
+
     /// <summary>Compares the active game target without touching a previously borrowed texture.</summary>
     /// <param name="swapChain">The current game chain.</param>
     /// <param name="gameTexture">The current game texture.</param>
@@ -133,11 +144,11 @@ internal sealed unsafe partial class Dx11Win32Backend
 
         // A proxy can expose a different IUnknown even for a usable resource. A failed
         // view alone is ambiguous too (WARP can return E_OUTOFMEMORY for a foreign texture).
-        if (CreateGameView(this.Device, texture).FAILED)
+        if (!TryCreateGameView(this.Device, texture, out var status))
         {
             if (this.ObserveDevice(FrameTimingRecorder.Instance.Details?.Gpu, RendererDeviceCheck.FailureCheck) >= 0 &&
-                owner.Get() != this.Device && AreIUnknownEqual(owner.Get(), this.Device) == false &&
-                CreateGameView(owner, texture).SUCCEEDED && this.HasIndependentDevice(owner) &&
+                status.FAILED && owner.Get() != this.Device && AreIUnknownEqual(owner.Get(), this.Device) == false &&
+                TryCreateGameView(owner, texture, out _) && this.HasIndependentDevice(owner) &&
                 live == this.getGameTarget() && generation == Volatile.Read(ref this.resizeGeneration))
                 this.targetIncompatible = true;
             return false;
@@ -173,10 +184,11 @@ internal sealed unsafe partial class Dx11Win32Backend
                (desc.BindFlags & (uint)D3D11_BIND_FLAG.D3D11_BIND_RENDER_TARGET) != 0;
     }
 
-    private static HRESULT CreateGameView(ID3D11Device* device, ID3D11Texture2D* texture)
+    private static bool TryCreateGameView(ID3D11Device* device, ID3D11Texture2D* texture, out HRESULT status)
     {
         using var view = default(ComPtr<ID3D11RenderTargetView>);
-        return device->CreateRenderTargetView((ID3D11Resource*)texture, null, view.GetAddressOf());
+        status = device->CreateRenderTargetView((ID3D11Resource*)texture, null, view.GetAddressOf());
+        return status.SUCCEEDED && !view.IsEmpty();
     }
 
     private bool HasIndependentDevice(ID3D11Device* owner)

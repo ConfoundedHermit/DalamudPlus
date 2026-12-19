@@ -36,12 +36,11 @@ internal static unsafe class SwapChainHelper
     internal static void SetGameDisplaySwapChain(nint chain) => foundGameDisplaySwapChain = (IDXGISwapChain*)chain;
 
     /// <summary>Reads the kernel chain without relying on the display hook cache.</summary>
-    /// <returns>The chain being replaced. The game may already have cleared the texture at resize entry.</returns>
+    /// <returns>The current kernel chain, even when its display chain or texture is missing.</returns>
     internal static nint GetResizingChain()
     {
         var device = Device.Instance();
-        var chain = device == null ? null : device->SwapChain;
-        return chain == null || chain->DXGISwapChain == null ? 0 : (nint)chain;
+        return device == null ? 0 : (nint)device->SwapChain;
     }
 
     /// <summary>Samples the current game target. None of these borrowed pointers may be retained.</summary>

@@ -886,9 +886,14 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     {
         // Delivery is distinct from successful framework admission. A missing display callback
         // invalidates the optional hook without charging an add-on strike.
-        if (this.pendingDisplayDraw && nativePresentDepth == 1 && this.publicationThread == Environment.CurrentManagedThreadId &&
+        if (nativePresentDepth == 1 && Volatile.Read(ref this.gamePresentActive) == Environment.CurrentManagedThreadId &&
             (flags & DXGI.DXGI_PRESENT_TEST) == 0 && route != null && this.MatchesDisplayRoute(route, swapChain))
-            this.displayDelivered = true;
+        {
+            // A contended draw can still supply the native result for this game call.
+            target = FrameTimingTarget.Display;
+            if (this.pendingDisplayDraw)
+                this.displayDelivered = true;
+        }
 
         // Middleware may hold the device lock needed by Step; waiting here can deadlock.
         // Reject contention before backend initialization, counters, or queued work.
@@ -904,7 +909,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
 
             if (!framework.Acquired)
             {
-                admission.End(FrameTimingOutcome.Contended);
+                admission.End(FrameTimingOutcome.Contended, target);
                 admission = default;
                 return FrameTimingOutcome.Contended;
             }
@@ -1229,6 +1234,9 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     {
         this.eventAdmission?.Invalidate();
         Log.Error("Suspending the Dalamud overlay for this session after D3D11 device loss (0x{Reason:X8}).", reason);
+        if (!this.observedDisplayResult && this.backend is Dx11Win32Backend { IsGameBackend: true })
+            Log.Information("No DXGI Present result was observed. Display status and resumption are unavailable.");
+
         this.ReleaseOverlayInput();
     }
 

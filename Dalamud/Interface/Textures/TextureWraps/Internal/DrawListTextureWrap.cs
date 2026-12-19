@@ -189,6 +189,7 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
         if (!target.Admitted || this.rtv.IsEmpty())
             return;
 
+        this.textureManager.CheckRenderDevice();
         var clearColor = this.ClearColor;
         if (drawData.IsNull
             || !drawData.Valid
@@ -201,7 +202,7 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
         {
             // No conversion pass follows. Clear the exposed straight-alpha target directly.
             using var guard = this.graphics.Lock();
-            this.graphics.Device->GetDeviceRemovedReason().ThrowOnError();
+            this.textureManager.CheckOffscreenDevice(this.graphics.Device);
             this.graphics.Context->ClearRenderTargetView(this.rtv.Get(), (float*)&clearColor);
             return;
         }
@@ -255,6 +256,8 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
 
         if (this.width == newWidth && this.height == newHeight)
             return S.S_FALSE;
+
+        this.textureManager.CheckRenderDevice();
 
         // Allocate both alpha variants before replacing any current resources.
         using var tmptex = default(ComPtr<ID3D11Texture2D>);

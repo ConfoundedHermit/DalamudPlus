@@ -97,10 +97,13 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
                 if (this.StopRequested)
                     return;
 
-                if (this.args.TakeBeforeImGuiRender)
-                    Service<InterfaceManager>.Get().RunBeforeImGuiRender(this.Update);
+                var manager = Service<InterfaceManager>.Get();
+                if (TextureManager.GetRenderDeviceError(manager.Backend) is { } error)
+                    this.StopUpdates(error);
+                else if (this.args.TakeBeforeImGuiRender)
+                    manager.RunBeforeImGuiRender(this.Update);
                 else
-                    Service<InterfaceManager>.Get().RunAfterImGuiRender(this.Update);
+                    manager.RunAfterImGuiRender(this.Update);
             },
             cancellationToken: this.cancellationToken);
     }
@@ -134,10 +137,8 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
             var textureChanged = false;
             if (!backend.TryReadViewportBackBuffer(this.args.ViewportId, handle => textureChanged = this.UpdateFromBackBuffer(handle, backend)))
             {
-                if (backend.IsDeviceLost)
-                    throw new InvalidOperationException("The viewport rendering device was lost.");
-                if (backend.IsTargetIncompatible)
-                    throw new InvalidOperationException("The viewport rendering device changed.");
+                if (TextureManager.GetRenderDeviceError(backend) is { } error)
+                    throw error;
 
                 // Retry suspended captures even when automatic updates are disabled.
                 this.QueueUpdate();
@@ -173,23 +174,28 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         }
         catch (Exception e)
         {
-            this.updatesStopped = true;
-            if (this.FirstUpdateTask.IsCompletedSuccessfully)
-            {
-                if (e is not OperationCanceledException || !this.cancellationToken.IsCancellationRequested)
-                    Log.Warning(e, "Stopped automatic capture of viewport {ViewportId}", this.args.ViewportId);
-                return;
-            }
-
-            if (this.cancellationToken.IsCancellationRequested)
-                this.firstUpdateTaskCompletionSource.TrySetCanceled(this.cancellationToken);
-            else
-                this.firstUpdateTaskCompletionSource.TrySetException(e);
-
-            // No snapshot can borrow an unpublished texture. Release it after the copy unwinds
-            // even when no further frame will be available for retirement.
-            this.Release(defer: false);
+            this.StopUpdates(e);
         }
+    }
+
+    private void StopUpdates(Exception error)
+    {
+        this.updatesStopped = true;
+        if (this.FirstUpdateTask.IsCompletedSuccessfully)
+        {
+            if (error is not OperationCanceledException || !this.cancellationToken.IsCancellationRequested)
+                Log.Warning(error, "Stopped automatic capture of viewport {ViewportId}", this.args.ViewportId);
+            return;
+        }
+
+        if (this.cancellationToken.IsCancellationRequested)
+            this.firstUpdateTaskCompletionSource.TrySetCanceled(this.cancellationToken);
+        else
+            this.firstUpdateTaskCompletionSource.TrySetException(error);
+
+        // No snapshot can borrow an unpublished texture. Release it after the copy unwinds
+        // even when no further frame will be available for retirement.
+        this.Release(defer: false);
     }
 
     /// <summary>Copies a borrowed back buffer under the backend's graphics and snapshot locks.</summary>
@@ -205,8 +211,15 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         if (newDesc.SampleDesc.Count > 1)
             throw new NotSupportedException("Multisampling is not expected");
 
-        using var device = default(ComPtr<ID3D11Device>);
-        backBuffer->GetDevice(device.GetAddressOf());
+        // The game backend verified this texture on its retained device. A wrapper's GetDevice
+        // may expose another proxy whose context differs from the one holding the device guard.
+        using var device = backend is Dx11Win32Backend { IsGameBackend: true }
+                               ? new ComPtr<ID3D11Device>((ID3D11Device*)backend.DeviceHandle)
+                               : default;
+        if (device.IsEmpty())
+            backBuffer->GetDevice(device.GetAddressOf());
+        if (device.IsEmpty())
+            throw new InvalidOperationException("The viewport texture has no device.");
 
         using var context = default(ComPtr<ID3D11DeviceContext>);
         device.Get()->GetImmediateContext(context.GetAddressOf());

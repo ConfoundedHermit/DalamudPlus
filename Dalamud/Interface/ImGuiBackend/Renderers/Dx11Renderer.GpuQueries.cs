@@ -88,6 +88,11 @@ internal unsafe partial class Dx11Renderer
             hr is DXGI.DXGI_ERROR_DEVICE_REMOVED or DXGI.DXGI_ERROR_DEVICE_HUNG or
                 DXGI.DXGI_ERROR_DEVICE_RESET or DXGI.DXGI_ERROR_DRIVER_INTERNAL_ERROR;
 
+        /// <summary>Checks the renderer's removal reason. An invalid call alone is ambiguous on other operations.</summary>
+        /// <param name="reason">The result of GetDeviceRemovedReason.</param>
+        /// <returns>Whether the device reported a recognized removal reason.</returns>
+        internal static bool IsRemovalReason(int reason) => IsDeviceLost(reason) || reason == DXGI.DXGI_ERROR_INVALID_CALL;
+
         private static FrameTimingGpuStatus Failure(int hr) =>
             IsDeviceLost(hr) ? FrameTimingGpuStatus.DeviceLost :
             hr is DXGI.DXGI_ERROR_UNSUPPORTED or E.E_NOTIMPL or E.E_INVALIDARG ? FrameTimingGpuStatus.Unsupported :

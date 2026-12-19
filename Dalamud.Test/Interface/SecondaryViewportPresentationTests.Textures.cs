@@ -17,6 +17,7 @@ using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
+using Dalamud.Plugin.Services;
 using Dalamud.Utility;
 
 using TerraFX.Interop.DirectX;
@@ -199,7 +200,7 @@ public partial class SecondaryViewportPresentationTests
             if (moved)
                 SetField(target.Backend, "targetIncompatible", true);
             else
-                SetField(target.Backend, "rendererRemovalReason", (int)DXGI.DXGI_ERROR_DEVICE_REMOVED);
+                target.Backend.ReportDeviceFailure(DXGI.DXGI_ERROR_DEVICE_REMOVED);
 
             route.Present();
             Assert.Equal(1, route.NativeCalls);
@@ -207,6 +208,11 @@ public partial class SecondaryViewportPresentationTests
             AssertFailed(readback);
             AssertFailed(Read(true));
             AssertFailed(Read(false));
+            AssertFailed(textures.Textures.CreateFromImGuiViewportAsync(new() { AutoUpdate = true }, null));
+            Assert.Throws<InvalidOperationException>(() => textures.CreateSource());
+            Assert.Throws<InvalidOperationException>(() => textures.Textures.CreateEmpty(RawImageSpecification.Rgba32(1, 1), false, false));
+            Assert.Throws<InvalidOperationException>(() => textures.Textures.CreateDrawListTexture());
+            Assert.Throws<InvalidOperationException>(() => ((ITextureProvider)textures.Textures).ConvertToKernelTexture(source, leaveWrapOpen: true));
             Assert.Equal(moved, target.Backend.IsTargetIncompatible);
             Assert.Equal(!moved, target.Backend.IsDeviceLost);
 

@@ -8,6 +8,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Configuration.Internal;
 using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.ImGuiBackend.Helpers.D3D11;
+using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Interface.Textures.TextureWraps;
@@ -159,6 +160,95 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
+    [Theory]
+    [InlineData(true, DXGI.DXGI_ERROR_DEVICE_REMOVED)]
+    [InlineData(false, DXGI.DXGI_ERROR_INVALID_CALL)]
+    [InlineData(false, E.E_FAIL)]
+    public void CaughtOffscreenFailureStopsOnlyConfirmedLoss(bool duringBuild, int reason)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var offscreen = new OffscreenFixture(target.Backend);
+            using var route = new GameRouteFixture(target);
+            using var device = new BackendConstructionTests.NativeComObject(40);
+            using var pipeline = target.BindPipelineState();
+            device.SetCallback(39, new GetDeviceRemovedReasonCallback(_ => reason));
+            var setBackend = PointerWriter(target.Backend.GetType(), "device");
+            var setRenderer = PointerWriter(offscreen.Renderer.GetType(), "device");
+            var setGraphics = PointerWriter(offscreen.Graphics.GetType(), "device");
+            Exception? error = null;
+            var calls = 0;
+            DrawCallback callback = (_, _) =>
+            {
+                if (++calls == 1 && !duringBuild)
+                    Draw();
+            };
+            target.Backend.BuildUi += () =>
+            {
+                if (duringBuild)
+                    Draw();
+                var list = NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport()));
+                AddCallback(list, Marshal.GetFunctionPointerForDelegate(callback), 1);
+                AddCallback(list, Marshal.GetFunctionPointerForDelegate(callback), 2);
+            };
+            var after = route.Manager.RunAfterImGuiRender(() => target.Backend.IsDeviceLost);
+            route.Present();
+            GC.KeepAlive(callback);
+            Assert.Equal(reason, error?.HResult);
+            var lost = reason != E.E_FAIL;
+            Assert.Equal(lost, target.Backend.IsDeviceLost);
+            Assert.Equal(lost ? duringBuild ? 0 : 1 : 2, calls);
+            Assert.True(after.IsCompletedSuccessfully);
+            Assert.Equal(lost, after.Result);
+            Assert.Equal(1, route.NativeCalls);
+            pipeline.AssertRestored();
+
+            void Draw()
+            {
+                // The plugin catches the offscreen check's exception before returning to Dalamud.
+                setBackend(target.Backend, device.Address);
+                setRenderer(offscreen.Renderer, device.Address);
+                setGraphics(offscreen.Graphics, device.Address);
+                try
+                {
+                    error = Record.Exception(duringBuild ? () => offscreen.Texture.Draw(default(ImDrawData)) : offscreen.Draw);
+                }
+                finally
+                {
+                    setGraphics(offscreen.Graphics, target.Device);
+                    setRenderer(offscreen.Renderer, target.Device);
+                    setBackend(target.Backend, target.Device);
+                }
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RetainedOffscreenTextureRejectsDrawClearAndResizeAfterSuspension(bool moved)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            using var offscreen = new OffscreenFixture(fixture);
+            fixture.Backend.Step();
+            offscreen.Draw();
+            offscreen.AssertPixels();
+            if (moved)
+                SetField(fixture.Backend, "targetIncompatible", true);
+            else
+                fixture.Backend.ReportDeviceFailure(DXGI.DXGI_ERROR_DEVICE_REMOVED);
+
+            Assert.Throws<InvalidOperationException>(offscreen.Draw);
+            Assert.Throws<InvalidOperationException>(() => offscreen.Texture.Draw(default(ImDrawData)));
+            Assert.Throws<InvalidOperationException>(() => offscreen.Texture.Size = new Vector2(128, 128));
+            offscreen.AssertPixels();
+            Assert.False(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
+        });
+    }
+
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int CreateDeferredContext(nint device, uint flags, out nint context);
 
@@ -225,8 +315,12 @@ public partial class SecondaryViewportPresentationTests
             this.Device = ReadComPointer(backend.Renderer, "device");
             this.Context = ReadComPointer(backend.Renderer, "context");
             this.image = backend.Renderer.CreateTexture2D([255, 0, 0, 128], RawImageSpecification.Rgba32(1, 1), false, false, false);
+            var scene = (InterfaceManager)RuntimeHelpers.GetUninitializedObject(typeof(InterfaceManager));
+            GC.SuppressFinalize(scene);
+            SetField(scene, "backend", backend);
             var manager = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
             GC.SuppressFinalize(manager);
+            SetField(manager, "interfaceManager", scene);
             SetField(manager, "dalamudConfiguration", new DalamudConfiguration { UseTexturePluginTracking = false });
             var device = this.Device;
             Marshal.AddRef(device);

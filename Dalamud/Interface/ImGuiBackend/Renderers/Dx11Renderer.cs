@@ -46,6 +46,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     // The backend serializes graphics work. Only invalidation can race the owner.
     private volatile FrameTimingGpuPool? gpuTiming;
     private int gpuTimingDeviceLost;
+    private volatile int removalReason;
     private bool releaseUnmanagedResourceCalled;
 
     private ComPtr<ID3D11Device> device;
@@ -176,6 +177,9 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     /// </summary>
     ~Dx11Renderer() => this.ReleaseUnmanagedResources();
 
+    /// <summary>Gets the first confirmed device removal reason, or zero while unconfirmed.</summary>
+    internal int RemovalReason => this.removalReason;
+
     /// <inheritdoc/>
     public void Dispose()
     {
@@ -236,6 +240,12 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         using (var draw = new FrameTimingSpanScope(probe.Begin(FrameTimingSpan.SecondaryDraw)))
         {
             vp.Draw(drawData, true);
+            if (this.removalReason != 0)
+            {
+                draw.End(FrameTimingOutcome.Suspended);
+                return;
+            }
+
             draw.End();
         }
 
@@ -365,7 +375,22 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     /// <summary>Revokes pending associations before resize waits for graphics ownership.</summary>
     internal void InvalidateGpuTiming() => this.gpuTiming?.Invalidate();
 
-    /// <summary>Reports a device failure without calling the immediate context.</summary>
+    /// <summary>Shares confirmed removal across the game, offscreen and renderer callback paths.</summary>
+    /// <param name="gpu">Optional capture receiving the observation.</param>
+    /// <param name="check">The boundary where the device was checked.</param>
+    /// <param name="reason">The GetDeviceRemovedReason result.</param>
+    internal void RecordDeviceCheck(FrameTimingGpuBuffer? gpu, RendererDeviceCheck check, int reason)
+    {
+        if (GpuQueries.IsRemovalReason(reason))
+        {
+            Interlocked.CompareExchange(ref this.removalReason, reason, 0);
+            this.NotifyDeviceLost();
+        }
+
+        gpu?.ObserveDevice(check, reason);
+    }
+
+    /// <summary>Stops GPU sampling after a graphics failure without assuming removal.</summary>
     internal void NotifyDeviceLost()
     {
         if (Interlocked.Exchange(ref this.gpuTimingDeviceLost, 1) == 0)
@@ -425,7 +450,9 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                     this.RenderDrawData(drawData);
             }
 
-            outcome = FrameTimingOutcome.Completed;
+            // A begun replay can only complete or fail in the capture file. Its parent reports suspension.
+            if (this.removalReason == 0)
+                outcome = FrameTimingOutcome.Completed;
         }
         finally
         {
@@ -436,13 +463,11 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     private FrameTimingGpuScope BeginGpu(DetailPhase phase, DetailPass pass, in DetailScope operation) =>
         operation.Id != 0 && this.gpuTiming is { } pool ? pool.Begin(phase, pass, operation) : default;
 
-    private int CheckCallbackDevice(FrameTimingGpuBuffer gpu, RendererDeviceCheck check)
+    private bool CheckCallbackDevice(FrameTimingGpuBuffer gpu, RendererDeviceCheck check)
     {
         var reason = (int)this.device.Get()->GetDeviceRemovedReason();
-        if (reason < 0)
-            this.NotifyDeviceLost();
-        gpu.ObserveDevice(check, reason);
-        return reason;
+        this.RecordDeviceCheck(gpu, check, reason);
+        return reason == S.S_OK;
     }
 
     private void RenderDrawDataInternal(
@@ -529,7 +554,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         {
             this.RenderCommands(renderTargetTexture, renderTargetView, drawData, cmdLists, pass, detailPass, viewportId, ref layer, ref gpuLayer);
             gpuLayer.Dispose();
-            layer.End();
+            layer.End(this.removalReason == 0 ? DetailResult.Completed : DetailResult.Suspended);
         }
         finally
         {
@@ -970,21 +995,31 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                         using var callback = FrameTimingDetail.Begin(
                             DetailPhase.CustomCallback, DetailGroup.Renderer, detailPass,
                             ordinal: commandOffset + i, layer: inLayer ? layerIndex - 1 : -1, target: viewportId);
-                        var removalReason = 0;
                         using (this.BeginGpu(DetailPhase.CustomCallback, detailPass, callback))
                         {
                             // Sparse timestamps can miss a one-shot callback. Check inside the markers so
                             // a failed query setup cannot be mistaken for a change during the callback.
                             var gpu = callback.Cursor.Buffer?.Gpu;
-                            var checkReturn = gpu is { IsOpen: true } &&
-                                              Volatile.Read(ref this.gpuTimingDeviceLost) == 0 &&
-                                              this.CheckCallbackDevice(gpu, RendererDeviceCheck.CallbackEntry) == S.S_OK;
+                            var check = gpu is { IsOpen: true } && Volatile.Read(ref this.gpuTimingDeviceLost) == 0;
+                            var healthyEntry = check && this.CheckCallbackDevice(gpu!, RendererDeviceCheck.CallbackEntry);
+                            if (this.removalReason != 0)
+                            {
+                                callback.End(DetailResult.Suspended, value: this.removalReason);
+                                return;
+                            }
+
                             userCb(cmdList, (ImDrawCmdPtr)Unsafe.AsPointer(ref cmd));
-                            if (checkReturn)
-                                removalReason = this.CheckCallbackDevice(gpu!, RendererDeviceCheck.CallbackReturn);
+                            if (check && this.removalReason == 0)
+                                this.CheckCallbackDevice(gpu!, RendererDeviceCheck.CallbackReturn);
+                            if (this.removalReason != 0)
+                            {
+                                // Only a healthy entry establishes a transition during this invocation.
+                                callback.End(healthyEntry ? DetailResult.Completed : DetailResult.Suspended, value: this.removalReason, count: 1);
+                                return;
+                            }
                         }
 
-                        callback.End(DetailResult.Completed, value: removalReason, count: 1);
+                        callback.End(DetailResult.Completed, count: 1);
                         break;
                     }
                 }

@@ -49,7 +49,7 @@ public partial class SecondaryViewportPresentationTests
                 Assert.Equal(0, present(presentation.SwapChain, 0, 0));
 
             // Simulate confirmed loss while keeping the real WARP device healthy for the fresh removal query.
-            SetField(backend, "rendererRemovalReason", DXGI.DXGI_ERROR_DEVICE_REMOVED);
+            backend.ReportDeviceFailure(DXGI.DXGI_ERROR_DEVICE_REMOVED);
             Assert.Equal(0, present(presentation.SwapChain, 0, DXGI.DXGI_PRESENT_TEST));
             Assert.Equal(0, present(presentation.ForeignSwapChain, 0, 0));
             Install(DXGI.DXGI_STATUS_OCCLUDED);

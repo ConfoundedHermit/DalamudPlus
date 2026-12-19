@@ -40,6 +40,7 @@ internal sealed partial class TextureManager
         // so the value of `flags` does not matter, for now (7.50hf1)
 
         using var wrapAux = new WrapAux(wrap, leaveWrapOpen);
+        this.CheckRenderDevice();
 
         var flags = TextureFlags.TextureType2D | unknownForceAcceptFlag | TextureFlags.UserManaged;
         if (wrapAux.Desc.Usage == D3D11_USAGE.D3D11_USAGE_IMMUTABLE)
@@ -143,6 +144,7 @@ internal sealed partial class TextureManager
                 // leaveWrapOpen is taken care from calling LoadTextureAsync
                 using var wrapAux = new WrapAux(wrap, true);
                 using var tex = await this.NoThrottleCreateFromExistingTextureAsync(wrapAux, args);
+                this.CheckRenderDevice();
 
                 unsafe
                 {
@@ -182,6 +184,9 @@ internal sealed partial class TextureManager
         CancellationToken cancellationToken = default)
     {
         args.ThrowOnInvalidValues();
+        if (!cancellationToken.IsCancellationRequested && GetRenderDeviceError(this.interfaceManager.Backend) is { } error)
+            return Task.FromException<IDalamudTextureWrap>(error);
+
         var t = new ViewportTextureWrap(args, debugName, ownerPlugin, cancellationToken);
         t.QueueUpdate();
         return t.FirstUpdateTask;

@@ -3,6 +3,8 @@ using System.Collections.Immutable;
 using System.Threading;
 using System.Threading.Tasks;
 
+using Dalamud.Interface.Internal.ReShadeHandling;
+
 namespace Dalamud.Utility.Timing;
 
 /// <summary>Owns append-only storage and the monotonic bounds of one active capture.</summary>
@@ -26,6 +28,8 @@ internal sealed class FrameTimingActiveCapture(
     private readonly long leadInTicks = FrameTimingCaptureTicks.FromDuration(options.LeadIn, clock.TimestampFrequency);
     private readonly long? durationTicks = options.Duration is { } duration ? FrameTimingCaptureTicks.FromDuration(duration, clock.TimestampFrequency) : null;
     private readonly TimeProvider clock = clock;
+    private readonly FrameTimingRouteHistory routes = new();
+    private ReShadeRoute? armedRoute;
     private readonly DetailBuffer? details = options.Details == DetailGroup.None ? null :
         new(options.Details, id, sessionId, clock, Math.Min(DetailBuffer.Capacity, capacity * 3), owners, options.GpuTiming);
 
@@ -93,6 +97,25 @@ internal sealed class FrameTimingActiveCapture(
     private long? DeadlineTick => this.durationTicks is { } duration ? FrameTimingCaptureTicks.Add(this.StartTick, duration) : null;
 
     private long WriteCutoff => Volatile.Read(ref this.stop)?.Tick ?? this.DeadlineTick ?? long.MaxValue;
+
+    /// <summary>Snapshots the active route before the session makes this capture visible.</summary>
+    /// <param name="gate">Serializes attachment and route publication.</param>
+    /// <param name="state">The last published decision.</param>
+    internal void StartRoutes(Lock gate, ReShadeRoute? state)
+    {
+        this.armedRoute = state;
+        this.routes.Start(gate, state);
+    }
+
+    /// <summary>Records a transition before cutoff, even when the capture is still in lead-in.</summary>
+    /// <param name="tick">The transition clock sample.</param>
+    /// <param name="state">The new route.</param>
+    internal void RecordRoute(long tick, ReShadeRoute state)
+    {
+        // A stop can publish while the recorder holds the route gate after sampling this tick.
+        if (tick < this.WriteCutoff)
+            this.routes.Add(tick, state, this.StartTick);
+    }
 
     /// <summary>Publishes a monotonic arm tick once the capture is attached to its session.</summary>
     internal void Arm()
@@ -455,9 +478,13 @@ internal sealed class FrameTimingActiveCapture(
         var summary = FrameTimingCaptureSummary.CreateOwned(
             sessionId, startTick, cutoff, this.clock.TimestampFrequency, target.Records.Length, dropped, unread,
             lossesValidated && unread == 0 && !pending, records, nonCadenceLosses, cadenceLosses,
-            cadenceReadValidated, cadenceUncertainty: cadenceUncertainty, completionReadValidated: completionReadValidated);
+            cadenceReadValidated, cadenceUncertainty: cadenceUncertainty, completionReadValidated: completionReadValidated,
+            routes: this.routes.Read(startTick, cutoff));
         leadIn.Sort(FrameTimingCaptureSummary.CompareRecordTime);
-        return new(options, request.Reason, summary, this.ArmedTick, leadIn.ToImmutable(), leadInComplete)
+        var armedOptions = this.armedRoute is { } state
+                               ? options with { Settings = options.Settings with { Route = state, EffectivePresentationSource = state.Source } }
+                               : options;
+        return new(armedOptions, request.Reason, summary, this.ArmedTick, leadIn.ToImmutable(), leadInComplete)
         {
             Identity = id,
             Details = contributors,
@@ -467,7 +494,8 @@ internal sealed class FrameTimingActiveCapture(
     }
 
     /// <summary>Identifies an entry without pinning its storage or keeping a publication in flight.</summary>
-    internal readonly record struct Replay(FrameTimingActiveCapture? Capture, int Index, long OperationId = 0)
+    internal readonly record struct Replay(
+        FrameTimingActiveCapture? Capture, int Index, long OperationId = 0, FrameTimingSource Source = default, FrameTimingRole Role = default)
     {
         /// <summary>Records the renderer's return when no enclosing span can publish it.</summary>
         /// <param name="outcome">The outcome of this replay invocation.</param>

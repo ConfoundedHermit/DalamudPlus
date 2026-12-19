@@ -33,6 +33,9 @@ internal sealed class SettingsTabExperimental : SettingsTab
             c => c.DevMode ?? false,
             (v, c) => c.DevMode = v);
 
+        // EnumSettingsEntry draws the description before the pending-choice warning. Use one
+        // immutable decision for both, including when the entry appears in search results.
+        ReShadeRoute? displayedRoute = null;
         this.Entries =
         [
             new SettingsEntry<bool>(
@@ -123,12 +126,12 @@ internal sealed class SettingsTabExperimental : SettingsTab
                 c => c.ReShadeHandlingMode,
                 (v, c) => c.ReShadeHandlingMode = v,
                 fallbackValue: ReShadeHandlingMode.Default,
-                warning: static pending =>
-                    Service<InterfaceManager>.Get().RouteStatus?.WarnVTable(pending, Service<DalamudConfiguration>.Get().SwapChainHookMode) == true
+                warning: pending =>
+                    displayedRoute?.WarnVTable(pending, Service<DalamudConfiguration>.Get().SwapChainHookMode) == true
                         ? Loc.Localize("ReShadeLegacyVTableWarning", "VTable mode uses DXGI Present for this legacy request.")
                         : null)
             {
-                FriendlyEnumDescriptionGetter = static _ => DescribePresentation(Service<InterfaceManager>.Get().RouteStatus),
+                FriendlyEnumDescriptionGetter = _ => DescribePresentation(displayedRoute = Service<InterfaceManager>.Get().RouteStatus),
                 FriendlyEnumNameGetter = x => x switch
                 {
                     ReShadeHandlingMode.Default => "Default",
@@ -182,7 +185,7 @@ internal sealed class SettingsTabExperimental : SettingsTab
         ImGuiHelpers.ScaledDummy(15);
     }
 
-    private static string DescribePresentation(ReShadeRoute? active)
+    internal static string DescribePresentation(ReShadeRoute? active)
     {
         if (active == null)
             return string.Empty;
@@ -190,8 +193,8 @@ internal sealed class SettingsTabExperimental : SettingsTab
         var text = active.Route switch
         {
             PresentationRoute.Late => Loc.Localize("ReShadeActiveLate", "Dalamud draws at ReShade’s late event, after the normal effects stage."),
-            PresentationRoute.Present => Loc.Localize("ReShadeActivePresent", "Dalamud draws at ReShade Present before the normal effects stage. Effects may include the UI."),
-            PresentationRoute.Overlay => Loc.Localize("ReShadeActiveOverlay", "Dalamud draws during ReShade’s overlay. A later copy can affect visibility."),
+            PresentationRoute.Present => Loc.Localize("ReShadeActivePresent", "Dalamud draws at ReShade Present (event 74), before the normal effects stage. Effects may include the UI."),
+            PresentationRoute.Overlay => Loc.Localize("ReShadeActiveOverlay", "Dalamud draws during ReShade’s overlay (event 81). A later copy can affect visibility."),
             PresentationRoute.Unwrap => Loc.Localize("ReShadeActiveUnwrap", "Dalamud draws at the system swap chain after ReShade."),
             PresentationRoute.Legacy => Loc.Localize("ReShadeActiveLegacy", "Dalamud draws in ReShade’s legacy handler before effects."),
             PresentationRoute.Dxgi => Loc.Localize("ReShadeActiveDxgi", "Dalamud draws at DXGI Present on the ReShade proxy. Effects may include the UI."),
@@ -211,7 +214,7 @@ internal sealed class SettingsTabExperimental : SettingsTab
                 RouteReason.Changed => Loc.Localize("ReShadeReasonChanged", "The game’s swap chain changed."),
                 RouteReason.Observing => Loc.Localize("ReShadeReasonObserving", "Checking ReShade event delivery."),
                 RouteReason.NoCapability => Loc.Localize("ReShadeReasonNoCapability", "Full add-on delivery has yet to be confirmed."),
-                RouteReason.NoRuntime => Loc.Localize("ReShadeReasonNoRuntime", "The selected ReShade runtime event has yet to arrive."),
+                RouteReason.NoRuntime => Loc.Localize("ReShadeReasonNoRuntime", "No matching ReShade runtime event arrived on the last observed frame."),
                 RouteReason.AmbiguousDelivery => Loc.Localize("ReShadeReasonAmbiguousDelivery", "ReShade event delivery was ambiguous."),
                 RouteReason.InsufficientCoverage => Loc.Localize("ReShadeReasonInsufficientCoverage", "The presentation region could not be verified."),
                 RouteReason.Strike => Loc.Localize("ReShadeReasonStrike", "One event draw was unreliable. Checking delivery again."),

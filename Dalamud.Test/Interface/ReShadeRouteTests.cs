@@ -1,8 +1,11 @@
 using System;
 
+using CheapLoc;
+
 using Dalamud.Configuration.Internal;
 using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Interface.Internal.Unwrapper;
+using Dalamud.Interface.Internal.Windows.Settings.Tabs;
 using Dalamud.Utility.Timing;
 
 using Newtonsoft.Json;
@@ -72,6 +75,18 @@ public class ReShadeRouteTests
             Assert.Equal(new ReShadeRoute(order, expected, reason), selection);
             Assert.Equal(requiresEvents && full, selection.IsEvent);
             Assert.Equal(expected is Route.Unwrap or Route.Dxgi or Route.Legacy, selection.IsDisplay);
+            Assert.Equal(!full && request is Mode.ReShadeAddonPresent or Mode.ReShadeAddonReShadeOverlay, selection.NotifyLimitedSupport(request));
+            var (source, eventId) = expected switch
+            {
+                Route.Game => (FrameTimingSource.GameOverlay, 0),
+                Route.Present => (FrameTimingSource.ReShadePresent, 74),
+                Route.Late => (FrameTimingSource.ReShadeLatePresent, 75),
+                Route.Overlay => (FrameTimingSource.ReShadeOverlay, 81),
+                Route.Legacy => (FrameTimingSource.LegacyReShadePresent, 0),
+                _ => (FrameTimingSource.DxgiPresent, 0),
+            };
+            Assert.Equal(source, selection.Source);
+            Assert.Equal(eventId == 0 ? (int?)null : eventId, selection.Event);
         }
     }
 
@@ -103,6 +118,7 @@ public class ReShadeRouteTests
                 Assert.Equal(new ReShadeRoute(order, Route.Game, reason), result);
                 Assert.False(result.IsDisplay);
                 Assert.False(result.IsEvent);
+                Assert.False(result.NotifyLimitedSupport(row.Request));
                 Assert.False(result.WarnVTable(Mode.HookReShadeDxgiSwapChainOnPresent, Hook.VTable));
             }
         }
@@ -128,6 +144,71 @@ public class ReShadeRouteTests
 
         ReShadeRoute Select(Mode request, Hook hook) =>
             ReShadeRoute.Select(request, hook, SystemRuntime, 1, build, true, false, false);
+    }
+
+    [Fact]
+    public void SessionDescriptionIdentifiesTheActiveRouteAndOnlyTheObservedReason()
+    {
+        Loc.SetupWithFallbacks(typeof(SettingsTabExperimental).Assembly);
+        Assert.Equal(
+            "Active this session — Dalamud draws at ReShade’s late event, after the normal effects stage.",
+            SettingsTabExperimental.DescribePresentation(new(Nvidia, Route.Late, RouteReason.Ready)));
+        Assert.Equal(
+            "Active this session — Dalamud draws in the game to avoid hooking NVIDIA’s presentation layer. ReShade effects may include the UI.",
+            SettingsTabExperimental.DescribePresentation(new(Nvidia, Route.Game, RouteReason.AvoidNvidia)));
+        Assert.Contains("event 74", SettingsTabExperimental.DescribePresentation(new(Nvidia, Route.Present, RouteReason.Ready)));
+        Assert.Contains("event 81", SettingsTabExperimental.DescribePresentation(new(Nvidia, Route.Overlay, RouteReason.Ready)));
+        Check(RouteReason.Limited, "limited add-on support");
+        Check(RouteReason.UnverifiedBuild, "build or add-on interface");
+        Check(RouteReason.UnsafeRegistration, "registration was unavailable");
+        Check(RouteReason.NoRuntime, "No matching ReShade runtime event");
+        Check(RouteReason.UnsupportedLegacy, "legacy ReShade handler");
+
+        static void Check(RouteReason reason, string explanation)
+        {
+            var text = SettingsTabExperimental.DescribePresentation(new(SystemRuntime, Route.Game, reason));
+            Assert.StartsWith("Active this session — Dalamud draws in the game.", text);
+            Assert.Contains(explanation, text);
+        }
+    }
+
+    [Fact]
+    public void LiveStatusRetainsOnePolicyAndExpiresInspectionEvidenceOnAChainChange()
+    {
+        FrameTimingRecorder.Instance.SetEnabled(false);
+        using var fixture = new InterfaceShutdownTests.ShutdownFixture();
+        using var terminal = new SwapChainProxyFixture(0);
+        using var proxy = new SwapChainProxyFixture(terminal.Address);
+        using var inspection = SwapChainInspection.Inspect(
+            proxy.Address, SwapChainProxyFixture.Module,
+            (chain, address) => chain == terminal.Address ? (2, "NvPresent64.dll") : proxy.Resolve(chain, address));
+        fixture.SetField("routeInspection", inspection);
+        fixture.SetField("selectedRoute", new ReShadeRoute(Nvidia, Route.Late, RouteReason.Ready));
+        fixture.BindDetour<Action<Mode>>("StartEventObservation")(Mode.Default);
+        var report = fixture.BindDetour<Action<bool, bool>>("ReportFrameRoute");
+        report(true, false);
+        Assert.Equal(CallbackPolicy.Unknown, fixture.Manager.RouteStatus?.Policy);
+        fixture.PrepareStepBackend();
+        report(true, false);
+        var observed = Assert.IsType<ReShadeRoute>(fixture.Manager.RouteStatus);
+        Assert.Equal(CallbackPolicy.Direct, observed.Policy);
+        Assert.Equal(NvPresentDetector.DetectionResult.Detected, observed.NvPresent);
+        Assert.True(observed.Recognized);
+        Assert.Equal(FrameTimingSource.GameOverlay, observed.Source);
+        Assert.Null(observed.Event);
+        report(true, false);
+        Assert.Same(observed, fixture.Manager.RouteStatus);
+
+        report(false, false);
+        var changed = Assert.IsType<ReShadeRoute>(fixture.Manager.RouteStatus);
+        Assert.Equal(RouteReason.Changed, changed.Reason);
+        Assert.Equal(CallbackPolicy.Direct, changed.Policy);
+        Assert.Equal(NvPresentDetector.DetectionResult.Unknown, changed.NvPresent);
+        Assert.Null(changed.Recognized);
+        fixture.BindDetour<Action<bool?>>("ReportEventRoute")(null);
+        Assert.Same(changed, fixture.Manager.RouteStatus);
+        report(true, false);
+        Assert.Equal(observed, fixture.Manager.RouteStatus);
     }
 
     [Theory]
@@ -162,8 +243,8 @@ public class ReShadeRouteTests
                 }
                 else
                 {
-                    var report = fixture.BindDetour<Action<int, int, int, int, int>>("ReportRoute");
-                    report((int)order, (int)selected.Route, (int)selected.Reason, 0, 0);
+                    var report = fixture.BindDetour<Action<bool, bool>>("ReportFrameRoute");
+                    report(true, selected.IsDisplay);
                 }
 
                 var current = Assert.IsType<ReShadeRoute>(fixture.Manager.RouteStatus);
@@ -188,7 +269,7 @@ public class ReShadeRouteTests
         var start = fixture.BindDetour<Action<Mode>>("StartEventObservation");
         start(request);
         var admission = Assert.IsType<ReShadeEventAdmission>(fixture.GetField("eventAdmission"));
-        var report = fixture.BindDetour<Action>("ReportEventRoute");
+        var report = fixture.BindDetour<Action<bool, bool>>("ReportFrameRoute");
         Expect(RouteReason.Observing, 0);
         Frame(false, false);
         Expect(RouteReason.NoCapability, 0);
@@ -240,9 +321,13 @@ public class ReShadeRouteTests
 
         void Expect(RouteReason reason, int strikes)
         {
-            report();
+            report(true, false);
             var expected = reason == RouteReason.Ready ? selection.Route : Route.Game;
             Assert.Equal(new ReShadeRoute(selection.Order, expected, reason, strikes), fixture.Manager.RouteStatus);
+            var current = fixture.Manager.RouteStatus;
+            report(true, false);
+            Assert.Same(current, fixture.Manager.RouteStatus);
+            Assert.Equal(current!.Source, fixture.Manager.FrameTimingOverlaySource);
         }
     }
 }

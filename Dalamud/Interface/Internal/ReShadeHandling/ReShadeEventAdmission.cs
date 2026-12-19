@@ -1,5 +1,7 @@
 using System.Threading;
 
+using Serilog;
+
 namespace Dalamud.Interface.Internal.ReShadeHandling;
 
 /// <summary>
@@ -254,14 +256,15 @@ internal sealed class ReShadeEventAdmission
     /// <summary>Expires this publication and selects the next route after normal native return.</summary>
     /// <param name="returnedNormally">Whether the native call returned normally.</param>
     /// <param name="provenRetry">Whether independent evidence establishes a retry of the same output.</param>
-    internal void EndFrame(bool returnedNormally, bool provenRetry = false)
+    /// <returns>The strike assessed for this call only, with all contributing causes.</returns>
+    internal (int Strike, Failure Causes) EndFrame(bool returnedNormally, bool provenRetry = false)
     {
         using var held = this.gate.EnterScope();
         var assess = this.CanObserve && returnedNormally && !provenRetry;
         Volatile.Write(ref this.observerThread, 0);
         this.frame.Owner = 0;
         if (!assess || this.Strikes == 2 || (this.Deliveries > 0 && this.Deliveries == this.Duplicates))
-            return;
+            return default;
 
         var missing = this.Deliveries == 0;
         if (!this.IsActive)
@@ -269,52 +272,66 @@ internal sealed class ReShadeEventAdmission
             this.Reason = !this.frame.MatchedPresent ? Observation.NoCapability :
                           missing ? Observation.NoRuntime :
                           this.frame.Failure != Failure.None ? Observation.Ambiguous : Observation.Active;
-            return;
+            return default;
         }
 
         if (missing)
             this.frame.Failure |= Failure.Missing;
-        if (this.frame.Failure != Failure.None)
-        {
-            this.LastStrike = this.frame.Failure;
-            this.Reason = ++this.Strikes == 2 ? Observation.Disabled : Observation.Strike;
-        }
+        if (this.frame.Failure == Failure.None)
+            return default;
+
+        this.LastStrike = this.frame.Failure;
+        this.Reason = ++this.Strikes == 2 ? Observation.Disabled : Observation.Strike;
+        return (this.Strikes, this.LastStrike);
     }
 
     /// <summary>Revokes the current observation and any reserved draw.</summary>
     /// <param name="replaced">Whether a successful main-target replacement has been verified.</param>
     internal void Invalidate(bool replaced = false)
     {
-        using var held = this.gate.EnterScope();
-        this.Revoke(Observation.Observing, replaced);
+        bool reset;
+        using (this.gate.EnterScope())
+        {
+            reset = replaced && this.Strikes != 0;
+            this.Revoke(Observation.Observing, replaced);
+        }
+
+        if (reset)
+            Log.Information("Reset ReShade strikes after verified main-target replacement.");
     }
 
     /// <summary>Revokes a main-chain observation without inferring replacement from resize flags.</summary>
     /// <param name="nativeChain">The native identity of the notified chain.</param>
-    internal void SwapChainLifecycle(nint nativeChain)
+    /// <returns>Whether the notification revoked the selected chain.</returns>
+    internal bool SwapChainLifecycle(nint nativeChain)
     {
         if (nativeChain == 0 || nativeChain != Volatile.Read(ref this.nativeChain))
-            return;
+            return false;
 
         using var held = this.gate.EnterScope();
-        if (nativeChain == this.nativeChain)
-            this.Revoke(Observation.Observing);
+        if (nativeChain != this.nativeChain)
+            return false;
+
+        this.Revoke(Observation.Observing);
+        return true;
     }
 
     /// <summary>Revokes only a runtime already correlated with the selected chain.</summary>
     /// <param name="runtime">The destroyed effect runtime.</param>
-    internal void RuntimeDestroyed(nint runtime)
+    /// <returns>Whether the notification revoked the selected runtime.</returns>
+    internal bool RuntimeDestroyed(nint runtime)
     {
         if (runtime == 0 || runtime != Volatile.Read(ref this.runtime))
-            return;
+            return false;
 
         using var held = this.gate.EnterScope();
         if (runtime != this.runtime)
-            return;
+            return false;
 
         var previousQueue = this.queue;
         this.Revoke(Observation.Observing);
         this.destroyed = (runtime, previousQueue);
+        return true;
     }
 
     /// <summary>Checks for a distinct runtime following a selected teardown.</summary>
@@ -322,26 +339,35 @@ internal sealed class ReShadeEventAdmission
     /// <param name="queue">The runtime's queue.</param>
     /// <param name="nativeChain">The runtime's native chain.</param>
     /// <param name="verifiedNewInstance">Independent proof of a restart despite pointer reuse.</param>
-    internal void RuntimeInitialized(nint runtime, nint queue, nint nativeChain, bool verifiedNewInstance = false)
+    /// <returns>Whether the selected runtime's restart changed the strike count.</returns>
+    internal bool RuntimeInitialized(nint runtime, nint queue, nint nativeChain, bool verifiedNewInstance = false)
     {
         if (runtime == 0 || queue == 0 || nativeChain == 0 || nativeChain != Volatile.Read(ref this.nativeChain))
-            return;
+            return false;
 
-        using var held = this.gate.EnterScope();
-        if (nativeChain != this.nativeChain)
-            return;
+        var reset = false;
+        using (this.gate.EnterScope())
+        {
+            if (nativeChain != this.nativeChain)
+                return false;
 
-        // Resize and color-space resets emit runtime destruction before swap-chain destruction.
-        // Either swap-chain notification cancels the pending evidence, even across failed resizes.
-        if (this.destroyed.Runtime != 0)
-        {
-            var restart = queue == this.destroyed.Queue && (runtime != this.destroyed.Runtime || verifiedNewInstance);
-            this.Revoke(Observation.Observing, restart);
+            // Resize and color-space resets emit runtime destruction before swap-chain destruction.
+            // Either swap-chain notification cancels the pending evidence, even across failed resizes.
+            if (this.destroyed.Runtime != 0)
+            {
+                var restart = queue == this.destroyed.Queue && (runtime != this.destroyed.Runtime || verifiedNewInstance);
+                reset = restart && this.Strikes != 0;
+                this.Revoke(Observation.Observing, restart);
+            }
+            else if (this.presentOnly && this.queue == queue && this.runtime == 0)
+            {
+                Volatile.Write(ref this.runtime, runtime);
+            }
         }
-        else if (this.presentOnly && this.queue == queue && this.runtime == 0)
-        {
-            Volatile.Write(ref this.runtime, runtime);
-        }
+
+        if (reset)
+            Log.Information("Reset ReShade strikes after verified main runtime restart.");
+        return reset;
     }
 
     private bool Deliver(bool provenDuplicate)

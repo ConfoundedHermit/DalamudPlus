@@ -116,7 +116,7 @@ public sealed class FrameTimingSanitizedComparisonTests : IDisposable
 
         var fixture = Path.Combine(AppContext.BaseDirectory, "Utility", "Fixtures", "frame-timing-v1-smoke.frametime");
         var legacy = FrameTimingCaptureComparison.Inspect(fixture, token);
-        Assert.Contains("collector 5 or 6", legacy.ConversionUnavailableReason);
+        Assert.Contains("collector 5, 6, 7 or 8", legacy.ConversionUnavailableReason);
         Assert.Null(legacy.Digest);
         Assert.Null(legacy.InspectedPath);
         File.WriteAllText(path, File.ReadAllText(fixture).Replace("\"collectorVersion\":1", "\"collectorVersion\":99", StringComparison.Ordinal));

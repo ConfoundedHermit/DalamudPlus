@@ -195,6 +195,9 @@ public class InterfaceShutdownTests
             Assert.NotNull(duringOriginal);
             var entry = Assert.Single(duringOriginal.Records, record => record.Kind == FrameTimingRecordKind.Cadence);
             Assert.Equal(FrameTimingSource.DxgiPresent, entry.Source);
+            var rejected = Assert.Single(duringOriginal.Records, record => record.Span == FrameTimingSpan.MainRejected);
+            Assert.Equal(entry.OperationId, rejected.OperationId);
+            Assert.Equal(FrameTimingTarget.Other, rejected.Target);
             Assert.DoesNotContain(duringOriginal.Records, record => record.Kind == FrameTimingRecordKind.Elapsed &&
                 record.Span is FrameTimingSpan.OverlayCallback or FrameTimingSpan.DxgiNativePresent);
 
@@ -238,8 +241,13 @@ public class InterfaceShutdownTests
 
             var summary = recorder.ReadSummary()!;
             var legacy = AssertOverlayTiming(summary, FrameTimingSource.LegacyReShadePresent, FrameTimingOutcome.OtherTarget, FrameTimingTarget.Other);
-            var present = AssertOverlayTiming(summary, FrameTimingSource.ReShadePresent, FrameTimingOutcome.OtherTarget, FrameTimingTarget.Other);
-            var overlay = AssertOverlayTiming(summary, FrameTimingSource.ReShadeOverlay, FrameTimingOutcome.OtherTarget, FrameTimingTarget.Other);
+            var present = AssertOverlayTiming(
+                summary, FrameTimingSource.ReShadePresent, FrameTimingOutcome.OtherTarget, FrameTimingTarget.Other, FrameTimingRole.Correlation);
+            var late = AssertOverlayTiming(
+                summary, FrameTimingSource.ReShadeLatePresent, FrameTimingOutcome.OtherTarget, FrameTimingTarget.Other, FrameTimingRole.Observation);
+            var overlay = AssertOverlayTiming(
+                summary, FrameTimingSource.ReShadeOverlay, FrameTimingOutcome.OtherTarget, FrameTimingTarget.Other, FrameTimingRole.Observation);
+            Assert.NotEqual(present.OperationId, late.OperationId);
             Assert.NotEqual(legacy.OperationId, present.OperationId);
             Assert.NotEqual(legacy.OperationId, overlay.OperationId);
             Assert.NotEqual(present.OperationId, overlay.OperationId);
@@ -822,17 +830,25 @@ public class InterfaceShutdownTests
     }
 
     private static FrameTimingRecord AssertOverlayTiming(
-        FrameTimingSummary summary, FrameTimingSource source, FrameTimingOutcome outcome, FrameTimingTarget target)
+        FrameTimingSummary summary, FrameTimingSource source, FrameTimingOutcome outcome, FrameTimingTarget target,
+        FrameTimingRole role = FrameTimingRole.Draw)
     {
         var entry = Assert.Single(summary.Records, record => record.Source == source && record.Kind == FrameTimingRecordKind.Cadence);
         Assert.Equal(FrameTimingSpan.OverlayCallback, entry.Span);
         var callback = Assert.Single(summary.Records, record => record.Source == source && record.Kind == FrameTimingRecordKind.Elapsed &&
             record.Span == FrameTimingSpan.OverlayCallback);
         Assert.Equal(entry.OperationId, callback.OperationId);
+        Assert.Equal(role, entry.Role);
+        Assert.Equal(role, callback.Role);
         Assert.True(entry.StartTick <= callback.StartTick);
         Assert.Equal(outcome, callback.Outcome);
         Assert.Equal(target, callback.Target);
         Assert.Null(callback.NativeStatus);
+        if (role != FrameTimingRole.Draw)
+        {
+            Assert.DoesNotContain(summary.Records, row => row.OperationId == entry.OperationId && row.Span == FrameTimingSpan.MainAdmission);
+            return callback;
+        }
 
         var admission = Assert.Single(summary.Records, record => record.OperationId == entry.OperationId && record.Span == FrameTimingSpan.MainAdmission);
         Assert.Equal(FrameTimingRecordKind.Elapsed, admission.Kind);
@@ -992,6 +1008,7 @@ public class InterfaceShutdownTests
             var chain = queue;
             var runtime = Unsafe.As<nint, ReShadeAddonInterface.EffectRuntime>(ref vtable);
             Bind<ReShadeAddonInterface.PresentDelegate>("Present")(ref queue, ref chain, [], [], []);
+            Bind<ReShadeAddonInterface.RuntimeDelegate>("ReShadePresent")(ref runtime);
             Bind<ReShadeAddonInterface.RuntimeDelegate>("ReShadeOverlay")(ref runtime);
             if (stopped)
             {
@@ -1004,7 +1021,7 @@ public class InterfaceShutdownTests
                     callback(ref chain, true);
                 }
 
-                foreach (var name in new[] { "DestroyEffectRuntime", "InitEffectRuntime", "ReShadePresent" })
+                foreach (var name in new[] { "DestroyEffectRuntime", "InitEffectRuntime" })
                     Bind<ReShadeAddonInterface.RuntimeDelegate>(name)(ref runtime);
             }
 

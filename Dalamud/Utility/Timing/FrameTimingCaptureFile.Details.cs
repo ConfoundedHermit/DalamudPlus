@@ -9,18 +9,21 @@ namespace Dalamud.Utility.Timing;
 /// <summary>Streams and validates the optional contributor section of a frame timing capture.</summary>
 internal static partial class FrameTimingCaptureFile
 {
-    // Collector 5 appends owner rows, then JSON base64 strings. Each complete block encodes
-    // 512 little-endian rows in 62,812 characters, including quotes and CRLF. The explicit
-    // field layout below keeps the file independent of CLR padding.
+    // Collectors 5/6 use 92 bytes per row. Collectors 7/8 append the callback role, so a
+    // 512-row base64 block fits in 63,492 characters including quotes and CRLF.
     private const int RowsPerBlock = 512;
-    private const int DetailRowBytes = (7 * sizeof(long)) + (8 * sizeof(int)) + 4;
+    private const int LegacyRowBytes = (7 * sizeof(long)) + (8 * sizeof(int)) + 4;
+
+    private static int DetailRowBytes(CaptureHeader header) =>
+        SupportsRoutes(header.CollectorVersion) ? LegacyRowBytes + 1 : LegacyRowBytes;
 
     private static Dictionary<long, int>? WriteDetailBlocks(
         CaptureHeader header, ImmutableArray<DetailRecord> records, Sanitization? mapping,
         Action<ReadOnlyMemory<byte>> writeLine, CancellationToken cancellationToken)
     {
         var index = mapping is null ? null : new Dictionary<long, int>(records.Length, FrameTimingDetails.IdComparer);
-        var buffer = new byte[RowsPerBlock * DetailRowBytes];
+        var hasRole = SupportsRoutes(header.CollectorVersion);
+        var buffer = new byte[RowsPerBlock * DetailRowBytes(header)];
         using var stream = new MemoryStream(buffer);
         using var writer = new BinaryWriter(stream);
         for (var offset = 0; offset < records.Length; offset += RowsPerBlock)
@@ -51,6 +54,8 @@ internal static partial class FrameTimingCaptureFile
                 writer.Write((byte)row.Source);
                 writer.Write((byte)row.Pass);
                 writer.Write((byte)row.Result);
+                if (hasRole)
+                    writer.Write((byte)row.Role);
             }
 
             writeLine(buffer.AsMemory(0, (int)stream.Position));
@@ -83,7 +88,9 @@ internal static partial class FrameTimingCaptureFile
         }
 
         var records = ImmutableArray.CreateBuilder<DetailRecord>(info.RecordCount);
-        var buffer = new byte[RowsPerBlock * DetailRowBytes];
+        var hasRole = SupportsRoutes(header.CollectorVersion);
+        var rowBytes = DetailRowBytes(header);
+        var buffer = new byte[RowsPerBlock * rowBytes];
         using var stream = new MemoryStream(buffer, writable: false);
         using var reader = new BinaryReader(stream);
 
@@ -91,7 +98,7 @@ internal static partial class FrameTimingCaptureFile
         while (records.Count < info.RecordCount)
         {
             var count = Math.Min(RowsPerBlock, info.RecordCount - records.Count);
-            var size = count * DetailRowBytes;
+            var size = count * rowBytes;
             if (!lines.TryReadLine(out var line) || line.Length != (((size + 2) / 3) * 4) + 2 ||
                 line[0] != '"' || line[^1] != '"' || !Convert.TryFromBase64Chars(line[1..^1], buffer, out var written) || written != size)
                 throw new InvalidDataException("Invalid or truncated contributor block.");
@@ -104,7 +111,8 @@ internal static partial class FrameTimingCaptureFile
                     reader.ReadInt64(), reader.ReadInt64(), reader.ReadInt64(),
                     reader.ReadInt32(), reader.ReadInt32(), reader.ReadUInt32(), reader.ReadInt32(),
                     reader.ReadInt32(), reader.ReadInt32(), reader.ReadInt32(), reader.ReadInt32(),
-                    (DetailPhase)reader.ReadByte(), (FrameTimingSource)reader.ReadByte(), (DetailPass)reader.ReadByte(), (DetailResult)reader.ReadByte());
+                    (DetailPhase)reader.ReadByte(), (FrameTimingSource)reader.ReadByte(), (DetailPass)reader.ReadByte(), (DetailResult)reader.ReadByte(),
+                    hasRole ? (FrameTimingRole)reader.ReadByte() : default);
                 ValidateDetailRow(header, row, index);
                 records.Add(row);
             }
@@ -126,7 +134,8 @@ internal static partial class FrameTimingCaptureFile
             row.RootId <= 0 || (row.ParentId == 0 ? row.RootId != row.Id : row.RootId > row.ParentId) ||
             row.Link < 0 || row.SnapshotId < 0 || row.ThreadId <= 0 || row.Owner < -3 || row.Owner > info.OwnerCount ||
             row.Ordinal < -1 || row.Layer < -1 || row.StartTick < header.ArmedTick || row.StartTick >= header.CutoffTick ||
-            !IsSelected(row.Phase, (DetailGroup)info.Groups) || !Enum.IsDefined(row.Source) ||
+            !IsSelected(row.Phase, (DetailGroup)info.Groups) || !SupportsSource(header.CollectorVersion, row.Source) || !ValidRole(row.Source, row.Role) ||
+            row is { Phase: DetailPhase.MainRender or DetailPhase.MainReplay, Role: FrameTimingRole.Observation or FrameTimingRole.Correlation } ||
             !Enum.IsDefined(row.Pass) || !Enum.IsDefined(row.Result))
             throw new InvalidDataException("Invalid contributor entry.");
 
@@ -211,7 +220,7 @@ internal static partial class FrameTimingCaptureFile
 
         internal void Validate(CaptureHeader header)
         {
-            if (header.CollectorVersion is not (CollectorVersion or GpuCollectorVersion) ||
+            if (!SupportsSanitization(header.CollectorVersion) ||
                 this.Groups == 0 || (this.Groups & ~(int)DetailGroup.All) != 0 ||
                 this.RecordCount is < 0 or > DetailBuffer.Capacity || this.OwnerCount is < 0 or > DetailBuffer.MaxOwners ||
                 this.Dropped < 0 || this.Evicted < 0 || this.Pending < 0 || this.Unmapped < 0 ||

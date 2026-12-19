@@ -1,7 +1,11 @@
 using System.Threading;
 using System.Threading.Tasks;
 
+using CheapLoc;
+
 using Dalamud.Interface.ImGuiBackend;
+using Dalamud.Interface.ImGuiNotification;
+using Dalamud.Interface.ImGuiNotification.Internal;
 using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Plugin.Services;
@@ -12,12 +16,13 @@ using TerraFX.Interop.Windows;
 
 namespace Dalamud.Interface.Internal;
 
-/// <summary>Resolves and publishes presentation routes outside the frame callbacks.</summary>
+/// <summary>Resolves routes on the framework thread and publishes changes at the decision boundary.</summary>
 internal partial class InterfaceManager
 {
     // Keep the all-route rollout independently reversible without changing capture or lock ownership.
     private const bool ProtectAllRoutes = true;
 
+    private readonly Lock eventReportLock = new();
     private DisplayHooks? displayHooks;
     private ReShadeModule? routeModule;
     private SwapChainInspection? routeInspection;
@@ -122,13 +127,18 @@ internal partial class InterfaceManager
                 inspection.TerminalMethods.Verified, legacy != 0 && inspection.IsDirectReShadeMethod(legacy));
 
             Log.Information(
-                "Presentation inspection. Modules {Count}, version {Version}, API {Api}, full edition {Full}, proxy {Recognized}, " +
-                "depth {Depth}, NvPresent {Nvidia}, order {Order}, proxy methods verified {Proxy}, system methods verified {System}, result {Result}",
-                module.Candidates, module.Version, build?.Api, build?.Full, inspection.ReShadeRecognized,
-                inspection.TraversalDepth, inspection.NvPresent, inspection.Order, verified, inspection.TerminalMethods.Verified, inspection.Reason);
+                "Presentation inspection. Requested {Mode}, hook {Hook}, modules {Count}, version {Version}, API {Api}, " +
+                "proxy recognized {Recognized}, depth {Depth}, NvPresent {Nvidia}, order {Order}, result {Result}",
+                startup.Mode, startup.Hook, module.Candidates, module.Version ?? "unknown", build?.Api.ToString() ?? "unknown",
+                inspection.ReShadeRecognized, inspection.TraversalDepth, inspection.NvPresent, inspection.Order, inspection.Reason);
+            Log.Information(
+                "Game Present owner {Present}, ResizeBuffers owner {Resize}, proxy methods verified {Proxy}. " +
+                "System Present owner {SystemPresent}, ResizeBuffers owner {SystemResize}, system methods verified {System}",
+                inspection.GameOwners.Present ?? "unknown", inspection.GameOwners.ResizeBuffers ?? "unknown", verified,
+                inspection.SystemOwners.Present ?? "unknown", inspection.SystemOwners.ResizeBuffers ?? "unknown", inspection.TerminalMethods.Verified);
 
             if (this.getGameTarget().Chain != this.routeChain)
-                selection = selection with { Route = PresentationRoute.Game, Reason = RouteReason.Changed };
+                selection = new(SwapChainOrder.Unknown, PresentationRoute.Game, RouteReason.Changed);
 
             this.selectedRoute = selection;
             if (selection.IsEvent)
@@ -140,7 +150,7 @@ internal partial class InterfaceManager
                     this.StartEventObservation(startup.Mode);
                     this.reShadeAddonInterface = receiver;
                     this.AttachReShadeReceiver(receiver, selection.Route);
-                    this.ReportEventRoute();
+                    this.ReportEventRoute(currentRoute: true);
                     return;
                 }
 
@@ -167,7 +177,10 @@ internal partial class InterfaceManager
             }
 
             this.selectedRoute = selection;
+            var startupNotice = this.routeStatus == null && selection.NotifyLimitedSupport(startup.Mode);
             this.ReportRoute(selection.Order, selection.Route, selection.Reason);
+            if (startupNotice)
+                _ = this.NotifyLimitedSupportAsync();
         }
         catch (Exception ex)
         {
@@ -175,6 +188,27 @@ internal partial class InterfaceManager
             this.StopPresentationRoute();
             this.routeChain = (nint)chain;
             this.ReportRoute(SwapChainOrder.Unknown, PresentationRoute.Game, RouteReason.SetupFailed);
+        }
+    }
+
+    private async Task NotifyLimitedSupportAsync()
+    {
+        try
+        {
+            var notifications = await Service<NotificationManager>.GetAsync().ConfigureAwait(false);
+            if (this.routeStatus is { Reason: RouteReason.Limited, Capability: ReShadeCapability.Limited })
+            {
+                notifications.AddNotification(
+                    Loc.Localize(
+                        "ReShadeLimitedSupportContent",
+                        "This ReShade edition has limited add-on support. Dalamud draws in the game, so ReShade effects may include the UI."),
+                    Loc.Localize("ReShadeLimitedSupportTitle", "ReShade add-on unavailable"),
+                    NotificationType.Info);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Could not show the ReShade add-on status");
         }
     }
 
@@ -191,8 +225,12 @@ internal partial class InterfaceManager
     {
         this.routeChain = 0;
         this.nativeChain = 0;
-        this.selectedRoute = null;
-        Interlocked.Exchange(ref this.eventAdmission, null)?.Invalidate();
+        using (this.eventReportLock.EnterScope())
+        {
+            this.selectedRoute = null;
+            Interlocked.Exchange(ref this.eventAdmission, null)?.Invalidate();
+        }
+
         var receiver = Interlocked.Exchange(ref this.reShadeAddonInterface, null);
         var module = Interlocked.Exchange(ref this.routeModule, null);
         var inspection = Interlocked.Exchange(ref this.routeInspection, null);
@@ -209,35 +247,87 @@ internal partial class InterfaceManager
         });
     }
 
-    private void ReportEventRoute()
+    // Decide before Step so the UI, the recording and any listeners entering this frame agree.
+    private void ReportFrameRoute(bool currentRoute, bool drawAtDisplay)
     {
-        if (this.eventAdmission is not { } admission || this.selectedRoute is not { } selection)
+        if (this.eventAdmission != null)
+        {
+            this.ReportEventRoute(currentRoute);
             return;
+        }
 
-        var status = admission.GetStatus();
-        var reason = selection.Route == PresentationRoute.Overlay &&
-                     this.backend is ImGuiBackend.Dx11Win32Backend { SupportsReShadeOverlay: false }
-                         ? RouteReason.UnsafeTarget : ReShadeRoute.Describe(status.Reason);
-        this.ReportRoute(selection.Order, reason == RouteReason.Ready ? selection.Route : PresentationRoute.Game, reason, status.Strikes, status.LastStrike);
+        var selected = this.selectedRoute;
+        if (!currentRoute)
+            this.ReportRoute(SwapChainOrder.Unknown, PresentationRoute.Game, RouteReason.Changed);
+        else if (drawAtDisplay && selected is { IsDisplay: true })
+            this.ReportRoute(selected.Order, selected.Route, RouteReason.Ready);
+        else if (selected is { Route: PresentationRoute.Game })
+            this.ReportRoute(selected.Order, PresentationRoute.Game, selected.Reason);
+        else
+            this.ReportRoute(selected?.Order ?? SwapChainOrder.Unknown, PresentationRoute.Game, RouteReason.SetupFailed);
     }
 
-    private void ReportRoute(
-        SwapChainOrder order, PresentationRoute route, RouteReason reason, int strikes = 0, ReShadeEventAdmission.Failure lastStrike = default)
+    private void ReportEventRoute(bool? currentRoute = null)
     {
+        // A runtime notification on another thread can revoke a decision just as native Present returns.
+        // Serialize the status read and publication so an older observation cannot overwrite the revocation.
+        ReShadeRoute? update;
+        using (this.eventReportLock.EnterScope())
+        {
+            if (this.eventAdmission is not { } admission || this.selectedRoute is not { IsEvent: true } selection)
+                return;
+
+            // Only setup or a fresh game call can validate a changed chain. Native return and lifecycle
+            // callbacks may still belong to the old chain.
+            if (currentRoute == null && this.routeStatus?.Reason == RouteReason.Changed)
+                return;
+
+            var status = admission.GetStatus();
+            var reason = selection.Route == PresentationRoute.Overlay && this.backend is Dx11Win32Backend { SupportsReShadeOverlay: false }
+                             ? RouteReason.UnsafeTarget : ReShadeRoute.Describe(status.Reason);
+            update = currentRoute == false
+                         ? this.PublishRoute(SwapChainOrder.Unknown, PresentationRoute.Game, RouteReason.Changed, status.Strikes)
+                         : this.PublishRoute(selection.Order, reason == RouteReason.Ready ? selection.Route : PresentationRoute.Game, reason, status.Strikes);
+        }
+
+        LogRoute(update);
+    }
+
+    private void ReportRoute(SwapChainOrder order, PresentationRoute route, RouteReason reason) =>
+        LogRoute(this.PublishRoute(order, route, reason, this.sessionAdmission?.Strikes ?? 0));
+
+    private ReShadeRoute? PublishRoute(SwapChainOrder order, PresentationRoute route, RouteReason reason, int strikes)
+    {
+        var policy = this.backend is Dx11Win32Backend renderer
+                         ? renderer.CaptureCallbacks ? CallbackPolicy.Capture : CallbackPolicy.Direct
+                         : CallbackPolicy.Unknown;
+        var inspection = reason == RouteReason.Changed ? null : this.routeInspection;
+        var participation = inspection?.NvPresent ?? NvPresentDetector.DetectionResult.Unknown;
+        var capability = inspection == null ? ReShadeCapability.Unknown : this.routeModule?.Build?.Full switch
+        {
+            true => ReShadeCapability.Full,
+            false => ReShadeCapability.Limited,
+            null => ReShadeCapability.Unknown,
+        };
         if (this.routeStatus is { } previous && previous.Order == order && previous.Route == route &&
-            previous.Reason == reason && previous.Strikes == strikes)
+            previous.Reason == reason && previous.Strikes == strikes && previous.Policy == policy &&
+            previous.Capability == capability && previous.Recognized == inspection?.ReShadeRecognized && previous.NvPresent == participation)
+            return null;
+
+        var status = new ReShadeRoute(order, route, reason, strikes, policy, capability, inspection?.ReShadeRecognized, participation);
+        this.routeStatus = status;
+        FrameTimingRecorder.Instance.SetRoute(status);
+        return status;
+    }
+
+    private static void LogRoute(ReShadeRoute? status)
+    {
+        if (status == null)
             return;
 
-        this.frameTimingOverlaySource = route switch
-        {
-            PresentationRoute.Unwrap or PresentationRoute.Dxgi => FrameTimingSource.DxgiPresent,
-            PresentationRoute.Legacy => FrameTimingSource.LegacyReShadePresent,
-            PresentationRoute.Present => FrameTimingSource.ReShadePresent,
-            PresentationRoute.Overlay => FrameTimingSource.ReShadeOverlay,
-            _ => FrameTimingSource.None,
-        };
-        this.routeStatus = new(order, route, reason, strikes);
-        Log.Information("UI route {Route}, reason {Reason}, order {Order}, strikes {Strikes}, last cause {Cause}",
-                        route, reason, order, strikes, lastStrike);
+        Log.Information(
+            "UI route {Route}, event {Event}, callback policy {Policy}, reason {Reason}, order {Order}, " +
+            "ReShade support {Capability}, NvPresent {Nvidia}, strikes {Strikes}",
+            status.Route, status.Event, status.Policy, status.Reason, status.Order, status.Capability, status.NvPresent, status.Strikes);
     }
 }

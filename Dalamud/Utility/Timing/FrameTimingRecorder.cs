@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 using System.Threading.Tasks;
 
+using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Logging.Internal;
 
 namespace Dalamud.Utility.Timing;
@@ -28,6 +29,8 @@ internal sealed class FrameTimingRecorder(
     private static long nextCaptureId;
     private readonly Lock lifecycle = new();
     private readonly Lock captureLifecycle = new();
+    private readonly Lock routeGate = new();
+    private ReShadeRoute? route;
     private readonly CancellationTokenSource captureReviewShutdown = new();
     private readonly FrameTimingSession?[] sessions = new FrameTimingSession?[BufferCount];
     // Null is disabled, a session admits probes, and ShutDown is terminal.
@@ -48,6 +51,28 @@ internal sealed class FrameTimingRecorder(
 
     /// <summary>Gets a value indicating whether the recorder currently admits probes.</summary>
     internal bool IsEnabled => Volatile.Read(ref this.admission) is FrameTimingSession;
+
+    /// <summary>Publishes an immutable decision even when live collection is off.</summary>
+    /// <param name="state">Session state shared with Settings and the route log.</param>
+    internal void SetRoute(ReShadeRoute state)
+    {
+        // Serialize only transitions and attachment. Never take a lifecycle lock on the drawing thread.
+        using var held = this.routeGate.EnterScope();
+        if (state == this.route)
+            return;
+
+        this.route = state;
+        if (Volatile.Read(ref this.admission) is FrameTimingSession session)
+        {
+            // Like an entering probe, a transition can finish arming an attached capture.
+            // Resolve that boundary before sampling a decision that could be inside it.
+            var capture = session.Capture;
+            capture?.Arm();
+            var tick = this.CaptureNow;
+            session.Buffer.Routes.Add(tick, state);
+            capture?.RecordRoute(tick, state);
+        }
+    }
 
     /// <summary>Gets the capture accepting contributor entries, independent of the live Summary toggle.</summary>
     internal DetailBuffer? Details => (Volatile.Read(ref this.admission) as FrameTimingSession)?.Capture?.Details;
@@ -151,8 +176,12 @@ internal sealed class FrameTimingRecorder(
             }
 
             beforeEnableCommit?.Invoke();
-            if (Interlocked.CompareExchange(ref this.admission, session, null) is not null)
-                return false;
+            using (this.routeGate.EnterScope())
+            {
+                session.Buffer.Routes.Start(this.routeGate, this.route);
+                if (Interlocked.CompareExchange(ref this.admission, session, null) is not null)
+                    return false;
+            }
 
             afterEnableCommit?.Invoke();
             session.EnsureStarted();
@@ -290,7 +319,12 @@ internal sealed class FrameTimingRecorder(
 
             // Publish before arming and check again afterwards. A concurrent close either sees this capture or
             // prevents Start from reporting it as accepted.
-            var attached = session.TryAttachCapture(capture);
+            bool attached;
+            using (this.routeGate.EnterScope())
+            {
+                capture.StartRoutes(this.routeGate, this.route);
+                attached = session.TryAttachCapture(capture);
+            }
             if (attached)
                 capture.Arm();
 
@@ -389,8 +423,10 @@ internal sealed class FrameTimingRecorder(
     /// <param name="source">The source of the cadence entry, or <see cref="FrameTimingSource.None"/> for elapsed timing only.</param>
     /// <param name="span">The root phase to measure.</param>
     /// <param name="root">Fresh caller-local storage shared by synchronous probes until the root ends.</param>
+    /// <param name="role">What the listener was selected to do at entry.</param>
     /// <returns>A root probe to end on completion, or a default probe when admission is unavailable.</returns>
-    internal FrameTimingProbe Begin(FrameTimingSource source, FrameTimingSpan span, [UnscopedRef] out FrameTimingProbe.Admission root)
+    internal FrameTimingProbe Begin(
+        FrameTimingSource source, FrameTimingSpan span, [UnscopedRef] out FrameTimingProbe.Admission root, FrameTimingRole role = default)
     {
         root = default;
         if (Volatile.Read(ref this.admission) is not FrameTimingSession session || !session.TryAdmit())
@@ -420,7 +456,7 @@ internal sealed class FrameTimingRecorder(
         var operationId = session.NextOperationId();
         if (source != FrameTimingSource.None)
         {
-            var record = new FrameTimingRecord(operationId, entryTick, entryTick, thread, source, span, FrameTimingRecordKind.Cadence);
+            var record = new FrameTimingRecord(operationId, entryTick, entryTick, thread, source, span, FrameTimingRecordKind.Cadence, Role: role);
             // The entry may precede the capture cutoff even when the later live-admission check rejects it.
             captureCadence.Add(record);
             captureCadence.Dispose();
@@ -439,9 +475,9 @@ internal sealed class FrameTimingRecorder(
         root = new(session, operationId);
         // The measured work starts after cadence publication and can enter a capture that did
         // not see that cadence, including an attachment at the same clock tick.
-        var detail = FrameTimingDetail.BeginSpan(session, span, source, operationId);
+        var detail = FrameTimingDetail.BeginSpan(session, span, source, operationId, role);
         var startTick = session.SampleCaptureEntry(out var elapsed, cadenceCapture, source == FrameTimingSource.None ? null : entryTick);
-        return new(session, operationId, source, span, startTick, thread, ref root, true, elapsed, detail);
+        return new(session, operationId, source, span, startTick, thread, ref root, true, elapsed, detail, role);
     }
 
     /// <summary>Measures an operation whose caller has no callback cadence source.</summary>

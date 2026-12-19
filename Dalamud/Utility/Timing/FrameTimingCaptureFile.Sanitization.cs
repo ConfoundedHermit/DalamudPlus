@@ -84,7 +84,7 @@ internal static partial class FrameTimingCaptureFile
 
         internal static void ValidateMetadata(CaptureHeader header)
         {
-            if (header.SanitizationVersion != 1 || header.CollectorVersion is not (CollectorVersion or GpuCollectorVersion) ||
+            if (header.SanitizationVersion != 1 || !SupportsSanitization(header.CollectorVersion) ||
                 header.SessionId != 1 || header.Options.Notes is not { Workload: "", Machine: "" } ||
                 header.Options.Settings != SharedSettings(header.Options.Settings))
                 throw new InvalidDataException("Invalid sanitized metadata.");
@@ -127,7 +127,7 @@ internal static partial class FrameTimingCaptureFile
             var unverified = ValidateCollectorRows(
                 capture.LeadInEvidence.AsSpan(), capture.Summary.Records.CaptureRows, header.ReadValidated || header.CadenceReadValidated == true,
                 losses.Length == 1 ? this.Map(losses[0]) : null, header.CadenceUncertainFromTick, header.CadenceUncertainty,
-                header.ArmedTick, header.StartTick, header.CollectorVersion, token, this);
+                header.ArmedTick, header.StartTick, header.CollectorVersion, capture.Details, token, this);
 
             // Qualification depends only on the order of ticks and generations, snapshot equality and age.
             // Those relations survive translation. Recompute against the original evidence without editing it.
@@ -154,6 +154,8 @@ internal static partial class FrameTimingCaptureFile
 
         internal FrameTimingCaptureCadenceLoss Map(in FrameTimingCaptureCadenceLoss loss) =>
             new(loss.Source, this.Tick(loss.StartTick), this.Tick(loss.EndTick));
+
+        internal FrameTimingRouteChange Map(FrameTimingRouteChange change) => new(this.Tick(change.Tick), change.State);
 
         internal FrameTimingRecord Map(in FrameTimingRecord row) => row with
         {
@@ -209,7 +211,7 @@ internal static partial class FrameTimingCaptureFile
             var revision = settings.Revision is { } hash && GitRevision().IsMatch(hash) ? hash : null;
             return new(settings.TargetRate, settings.EffectivePresentationSource, settings.DrawTrackingEnabled,
                        settings.FrameworkTrackingEnabled, SharedBuildVersion(settings.BuildVersion), revision,
-                       SharedScmVersion(settings.ScmVersion, revision));
+                       SharedScmVersion(settings.ScmVersion, revision)) { Route = settings.Route };
         }
 
         [GeneratedRegex(@"\A[0-9a-fA-F]{40}(?:-dirty)?\z")]
@@ -259,6 +261,12 @@ internal static partial class FrameTimingCaptureFile
             this.Observe(header.CadenceUncertainFromTick);
             foreach (var bound in header.CadenceUncertainty.AsSpan())
                 this.Observe(bound.FromTick);
+            this.Observe(header.Routes?.UncertainFromTick);
+            if (capture.Summary.Routes is { } routes)
+            {
+                foreach (var change in routes.Changes)
+                    this.Observe(change.Tick);
+            }
 
             foreach (var loss in capture.Summary.NonCadenceLosses)
             {
@@ -357,6 +365,7 @@ internal static partial class FrameTimingCaptureFile
                 CutoffTick = this.Tick(header.CutoffTick),
                 CadenceUncertainFromTick = this.Tick(header.CadenceUncertainFromTick),
                 CadenceUncertainty = header.CadenceUncertainty?.Select(bound => new FrameTimingCadenceBound(bound.Source, this.Tick(bound.FromTick))).ToArray(),
+                Routes = header.Routes is { } routes ? routes with { UncertainFromTick = this.Tick(routes.UncertainFromTick) } : null,
                 Details = header.Details is { } details
                               ? details with { OwnerCount = this.plugins.Count, RetainedFromTick = this.Tick(details.RetainedFromTick) }
                               : null,

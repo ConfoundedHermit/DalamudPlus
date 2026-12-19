@@ -6,6 +6,7 @@ internal readonly ref struct FrameTimingProbe
     private readonly FrameTimingSession session;
     private readonly long operationId;
     private readonly FrameTimingSource source;
+    private readonly FrameTimingRole role;
     private readonly FrameTimingSpan span;
     private readonly long startTick;
     private readonly int threadId;
@@ -25,6 +26,7 @@ internal readonly ref struct FrameTimingProbe
     /// <param name="isRoot">Whether this probe releases session ownership when ended.</param>
     /// <param name="elapsed">The reservation target selected at the start of the measured work.</param>
     /// <param name="detail">The independently committed entry, if selected.</param>
+    /// <param name="role">Listener role inherited from the root callback.</param>
     internal FrameTimingProbe(
         FrameTimingSession session,
         long operationId,
@@ -35,11 +37,13 @@ internal readonly ref struct FrameTimingProbe
         ref Admission admission,
         bool isRoot,
         FrameTimingSession.ElapsedTarget elapsed,
-        DetailScope detail = default)
+        DetailScope detail = default,
+        FrameTimingRole role = default)
     {
         this.session = session;
         this.operationId = operationId;
         this.source = source;
+        this.role = role;
         this.span = span;
         this.startTick = startTick;
         this.threadId = threadId;
@@ -66,9 +70,9 @@ internal readonly ref struct FrameTimingProbe
         if (!this.IsActive)
             return default;
 
-        var detail = FrameTimingDetail.BeginSpan(this.session, child, this.source, this.operationId);
+        var detail = FrameTimingDetail.BeginSpan(this.session, child, this.source, this.operationId, this.role);
         var start = this.session.SampleCaptureEntry(out var elapsed);
-        return new(this.session, this.operationId, this.source, child, start, this.threadId, ref this.admission, false, elapsed, detail);
+        return new(this.session, this.operationId, this.source, child, start, this.threadId, ref this.admission, false, elapsed, detail, this.role);
     }
 
     /// <summary>Samples renderer entry for a same-session snapshot without starting the measured draw.</summary>
@@ -81,6 +85,10 @@ internal readonly ref struct FrameTimingProbe
     /// <param name="owner">The session recording the entry.</param>
     /// <returns>The operation ID, or zero if the probe is inactive or belongs to another session.</returns>
     internal long OperationIdFor(FrameTimingSession owner) => this.IsActive && this.session == owner ? this.operationId : 0;
+
+    /// <summary>Gets the source and role associated with the active renderer invocation.</summary>
+    internal (FrameTimingSource Source, FrameTimingRole Role) ReplayAttribution =>
+        this.IsActive && this.source >= FrameTimingSource.DxgiPresent ? (this.source, this.role) : default;
 
     /// <summary>Completes the independent capture point even when the renderer had no live parent.</summary>
     /// <param name="entry">The captured entry for this invocation, or the default value if none was recorded.</param>
@@ -246,7 +254,8 @@ internal readonly ref struct FrameTimingProbe
                 knownSnapshot ? snapshot.Id : null,
                 knownSnapshot ? ageTick - snapshot.RenderedTick : null,
                 SnapshotAgeSampleTick: knownSnapshot && ageTick != this.startTick ? ageTick : 0,
-                CadenceBeforeCaptureTick: this.elapsed.CadenceBeforeCaptureTick);
+                CadenceBeforeCaptureTick: this.elapsed.CadenceBeforeCaptureTick,
+                Role: this.role);
             try
             {
                 if (replayIndex >= 0)
@@ -278,7 +287,8 @@ internal readonly ref struct FrameTimingProbe
     {
         var sequence = this.session.Buffer.ReserveWrite();
         var writer = this.session.SampleCapturePoint(FrameTimingSource.None, out var tick, out _);
-        var record = new FrameTimingRecord(this.operationId, tick, tick, this.threadId, this.source, point, kind, outcome, target, SnapshotId: snapshotId);
+        var record = new FrameTimingRecord(
+            this.operationId, tick, tick, this.threadId, this.source, point, kind, outcome, target, SnapshotId: snapshotId, Role: this.role);
         writer.Add(record);
         writer.Dispose();
         this.session.Buffer.Write(sequence, record);

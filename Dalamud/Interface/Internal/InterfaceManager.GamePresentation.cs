@@ -195,20 +195,24 @@ internal unsafe partial class InterfaceManager
         finally
         {
             if (outer)
-                this.FinishGamePresentation(generation, returned);
+                this.FinishGamePresentation(generation, returned, timing);
 
             timing.End(outcome);
         }
     }
 
-    private void FinishGamePresentation(int generation, bool returned)
+    private void FinishGamePresentation(int generation, bool returned, FrameTimingProbe timing)
     {
         this.publicationThread = 0;
         var admission = this.eventAdmission;
         try
         {
             if (returned && this.pendingDisplayDraw && !this.displayDelivered && this.IsGameFrameCurrent(generation))
+            {
+                timing.RecordPoint(FrameTimingSpan.MainMiss, FrameTimingTarget.Display);
                 this.displayUnavailable = true;
+                this.ReportFrameRoute(true, false);
+            }
 
             if (admission == null)
                 return;
@@ -218,7 +222,14 @@ internal unsafe partial class InterfaceManager
                 !this.MatchesCurrentTarget(live, this.publicationKernel)))
                 admission.Invalidate();
 
-            admission.EndFrame(returned);
+            // Resolve the miss only after native return. A capture that already stopped
+            // keeps this call open, even when the next call uses the game route.
+            var (strike, causes) = admission.EndFrame(returned);
+            if ((causes & ReShadeEventAdmission.Failure.Missing) != 0)
+                timing.RecordPoint(FrameTimingSpan.MainMiss, FrameTimingTarget.Display);
+            if (strike != 0)
+                Log.Information("ReShade delivery strike {Strike}, causes {Causes}", strike, causes);
+
             this.ReportEventRoute();
         }
         catch (Exception ex)
@@ -230,6 +241,7 @@ internal unsafe partial class InterfaceManager
         finally
         {
             this.pendingDisplayDraw = false;
+            this.displayDelivered = false;
             Volatile.Write(ref this.gamePresentActive, 0);
         }
     }
@@ -287,6 +299,8 @@ internal unsafe partial class InterfaceManager
 
         var drawAtEvent = admissionState?.BeginFrame(this.nativeChain, generation) == true;
         var drawAtDisplay = currentRoute && !this.displayUnavailable && this.displayHooks is { IsReady: true };
+        if (!active.IsRenderingTerminated)
+            this.ReportFrameRoute(currentRoute, drawAtDisplay);
 
 #if DEBUG
         // Measure on the game side for every route, even when DXGI supplied the previous result.
@@ -300,40 +314,70 @@ internal unsafe partial class InterfaceManager
         if (!terminal && (step != FrameTimingOutcome.Completed || !active.HasGameSnapshot))
             return step == FrameTimingOutcome.Completed ? FrameTimingOutcome.MissingSnapshot : step;
 
-        using var renderLock = new FrameTimingRenderLock(this.renderDalamudLock, ref this.renderDepth);
-        if (!this.IsGameFrameCurrent(generation) || (!terminal && !this.HasCurrentSnapshot(active, kernel)))
-            return FrameTimingOutcome.Suspended;
-
-        if (!terminal)
+        // Only the route selected before Step gets a draw operation. Step and the native
+        // continuation stay on the kernel probe even when the game draws here.
+        var overlay = terminal || drawAtEvent || drawAtDisplay
+                          ? default
+                          : FrameTimingRecorder.Instance.Begin(
+                              FrameTimingSource.GameOverlay, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Draw);
+        const FrameTimingTarget display = FrameTimingTarget.Display;
+        var outcome = FrameTimingOutcome.Failed;
+        try
         {
-            this.CumulativePresentCalls++;
-            this.publicationKernel = kernel;
-            this.publicationGeneration = generation;
-            if (drawAtEvent || drawAtDisplay)
+            overlay.RecordPoint(FrameTimingSpan.MainDelivery, display);
+            using var check = new FrameTimingSpanScope(overlay.Begin(FrameTimingSpan.MainAdmission), display);
+            using var guard = new FrameTimingSpanScope(overlay.Begin(FrameTimingSpan.MainRenderGuard));
+            using var renderLock = new FrameTimingRenderLock(this.renderDalamudLock, ref this.renderDepth);
+            guard.End();
+            if (!this.IsGameFrameCurrent(generation) || (!terminal && !this.HasCurrentSnapshot(active, kernel)))
             {
-                this.pendingDisplayDraw = drawAtDisplay;
-                this.displayDelivered = false;
-                this.publicationThread = Environment.CurrentManagedThreadId;
-                admissionState?.Publish();
-                return FrameTimingOutcome.Completed;
+                outcome = FrameTimingOutcome.Suspended;
+                check.End(outcome);
+                return outcome;
             }
-        }
 
-        var outcome = this.DrawPublishedFrame(active, kernel, generation);
-        if (outcome == FrameTimingOutcome.Completed && admissionState != null &&
-            this.IsGameFrameCurrent(generation) && this.MatchesCurrentTarget(active, kernel))
+            check.End();
+            if (!terminal)
+            {
+                this.CumulativePresentCalls++;
+                this.publicationKernel = kernel;
+                this.publicationGeneration = generation;
+                if (drawAtEvent || drawAtDisplay)
+                {
+                    this.pendingDisplayDraw = drawAtDisplay;
+                    this.publicationThread = Environment.CurrentManagedThreadId;
+                    admissionState?.Publish();
+                    return FrameTimingOutcome.Completed;
+                }
+            }
+
+            outcome = this.DrawPublishedFrame(active, kernel, generation, overlay);
+            if (outcome == FrameTimingOutcome.Completed && admissionState != null &&
+                this.IsGameFrameCurrent(generation) && this.MatchesCurrentTarget(active, kernel))
+            {
+                this.publicationThread = Environment.CurrentManagedThreadId;
+                admissionState.Publish();
+            }
+
+            return outcome;
+        }
+        finally
         {
-            this.publicationThread = Environment.CurrentManagedThreadId;
-            admissionState.Publish();
+            overlay.End(outcome, display);
         }
-
-        return outcome;
     }
 
     private FrameTimingOutcome DrawPublishedFrame(
-        Dx11Win32Backend active, nint kernel, int generation, ReShadeEventAdmission? admission = null, FrameTimingProbe timing = default, bool display = false)
+        Dx11Win32Backend active, nint kernel, int generation, FrameTimingProbe timing, ReShadeEventAdmission? admission = null)
     {
-        this.ProcessGameQueue(this.runBeforeImGuiRender, active, kernel, generation);
+        const FrameTimingTarget target = FrameTimingTarget.Display;
+        timing.RecordPoint(FrameTimingSpan.MainReadyAttempt, target);
+        using (var before = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.MainPreQueue), target))
+        {
+            this.ProcessGameQueue(this.runBeforeImGuiRender, active, kernel, generation);
+            before.End();
+        }
+
         if (!this.IsGameFrameCurrent(generation))
             return FrameTimingOutcome.Suspended;
 
@@ -343,13 +387,18 @@ internal unsafe partial class InterfaceManager
             if (!this.HasCurrentSnapshot(active, kernel))
                 return FrameTimingOutcome.Suspended;
 
-            outcome = display ? active.Render(timing) : active.RenderGameFrame(admission, generation);
+            outcome = active.RenderGameFrame(timing, admission, generation);
             if (!this.IsGameFrameCurrent(generation) ||
                 (outcome != FrameTimingOutcome.Completed && !active.IsRenderingTerminated))
                 return outcome;
         }
 
-        this.ProcessGameQueue(this.runAfterImGuiRender, active, kernel, generation);
+        using (var after = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.MainPostQueue), target))
+        {
+            this.ProcessGameQueue(this.runAfterImGuiRender, active, kernel, generation);
+            after.End();
+        }
+
         return outcome;
     }
 

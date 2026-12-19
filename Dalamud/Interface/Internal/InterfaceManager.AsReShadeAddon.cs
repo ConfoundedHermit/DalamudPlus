@@ -35,22 +35,23 @@ internal unsafe partial class InterfaceManager
     private void ObserveReShadeLifecycle(ref ReShadeAddonInterface.ApiObject swapChain)
     {
         using var callback = this.callbackLifetime.Enter();
-        if (callback.CanUseBackend)
-            this.eventAdmission?.SwapChainLifecycle(swapChain.GetNative());
+        if (callback.CanUseBackend && this.eventAdmission?.SwapChainLifecycle(swapChain.GetNative()) == true)
+            this.ReportEventRoute();
     }
 
     private void ReShadeAddonInterfaceOnInitEffectRuntime(ref ReShadeAddonInterface.EffectRuntime runtime)
     {
         using var callback = this.callbackLifetime.Enter();
-        if (callback.CanUseBackend && this.eventAdmission is { } admission && runtime.GetNative() == this.nativeChain)
-            admission.RuntimeInitialized((nint)runtime.AsPointer(), runtime.GetCommandQueue(), this.nativeChain);
+        if (callback.CanUseBackend && this.eventAdmission is { } admission && runtime.GetNative() == this.nativeChain &&
+            admission.RuntimeInitialized((nint)runtime.AsPointer(), runtime.GetCommandQueue(), this.nativeChain))
+            this.ReportEventRoute();
     }
 
     private void ReShadeAddonInterfaceOnDestroyEffectRuntime(ref ReShadeAddonInterface.EffectRuntime runtime)
     {
         using var callback = this.callbackLifetime.Enter();
-        if (callback.CanUseBackend)
-            this.eventAdmission?.RuntimeDestroyed((nint)runtime.AsPointer());
+        if (callback.CanUseBackend && this.eventAdmission?.RuntimeDestroyed((nint)runtime.AsPointer()) == true)
+            this.ReportEventRoute();
     }
 
     private void ReShadeAddonInterfaceOnExecuteCommandList(
@@ -87,12 +88,21 @@ internal unsafe partial class InterfaceManager
         if (!callback.CanUseBackend)
             return;
 
-        // Collector 5/6 has no late event source. Never attribute event 75 to the earlier Present.
-        var timing = source == PresentationRoute.Late ? default :
-                         FrameTimingRecorder.Instance.Begin(
-                             source == PresentationRoute.Present ? FrameTimingSource.ReShadePresent : FrameTimingSource.ReShadeOverlay,
-                             FrameTimingSpan.OverlayCallback, out _);
-        var check = timing.Begin(FrameTimingSpan.MainAdmission);
+        // A listener's job is fixed at entry. In particular, event 74 can identify the chain
+        // for a later event without ever being a draw attempt on this route.
+        var role = source == PresentationRoute.Present && this.selectedRoute?.Route != source
+                       ? FrameTimingRole.Correlation
+                       : this.RouteStatus?.Route == source ? FrameTimingRole.Draw : FrameTimingRole.Observation;
+        var timing = FrameTimingRecorder.Instance.Begin(
+            source switch
+            {
+                PresentationRoute.Present => FrameTimingSource.ReShadePresent,
+                PresentationRoute.Late => FrameTimingSource.ReShadeLatePresent,
+                _ => FrameTimingSource.ReShadeOverlay,
+            },
+            FrameTimingSpan.OverlayCallback, out _, role);
+        var check = role == FrameTimingRole.Draw ? timing.Begin(FrameTimingSpan.MainAdmission) : default;
+        var classified = role == FrameTimingRole.Correlation;
         var outcome = FrameTimingOutcome.OtherTarget;
         var target = FrameTimingTarget.Other;
         try
@@ -117,21 +127,42 @@ internal unsafe partial class InterfaceManager
             }
 
             // Reserve once, even on contention, before trying to reacquire the framework guard.
+            if (runtime != null && native == this.nativeChain)
+                queue = runtime->GetCommandQueue();
+
+            // Only this synchronous owner can add a delivery. Take the sample after the
+            // native queries in case a proxy reentered the dispatcher during a query.
+            var deliveries = admission.Deliveries;
+            var duplicates = admission.Duplicates;
             var draw = chain != null
                            ? admission.Present(queue, (nint)chain, native, fullCoverage)
-                           : native == this.nativeChain && admission.RuntimeEvent((nint)runtime, runtime->GetCommandQueue(), native);
+                           : native == this.nativeChain && admission.RuntimeEvent((nint)runtime, queue, native);
+            if (admission.Deliveries != deliveries)
+            {
+                timing.RecordPoint(
+                    admission.Duplicates != duplicates ? FrameTimingSpan.MainDuplicate :
+                    deliveries != duplicates ? FrameTimingSpan.MainAmbiguousRepeat : FrameTimingSpan.MainDelivery,
+                    FrameTimingTarget.Display);
+                classified = true;
+            }
+
             if (!draw)
                 return;
 
+            using var frameworkGuard = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.MainFrameworkGuard));
             using var framework = ThreadSafety.EnterFramework(tryOnly: true);
+            frameworkGuard.End(framework.Acquired ? FrameTimingOutcome.Completed : FrameTimingOutcome.Contended);
             if (!framework.Acquired)
             {
                 admission.Contended();
+                timing.RecordPoint(FrameTimingSpan.MainContention, target);
                 outcome = FrameTimingOutcome.Contended;
                 return;
             }
 
+            using var renderGuard = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.MainRenderGuard));
             using var renderLock = new FrameTimingRenderLock(this.renderDalamudLock, ref this.renderDepth);
+            renderGuard.End();
             if (!admission.CanObserve || !this.IsGameFrameCurrent(this.publicationGeneration) ||
                 !this.HasCurrentSnapshot(active, this.publicationKernel))
             {
@@ -142,7 +173,7 @@ internal unsafe partial class InterfaceManager
 
             check.End(FrameTimingOutcome.Completed, target);
             check = default;
-            outcome = this.DrawPublishedFrame(active, this.publicationKernel, this.publicationGeneration, admission);
+            outcome = this.DrawPublishedFrame(active, this.publicationKernel, this.publicationGeneration, timing, admission);
             // Render can report a failed operation even when the retained device remains healthy.
             // Abort the publication just as on a thrown error, before another event can add a strike.
             if (outcome != FrameTimingOutcome.Completed && admission.CanObserve)
@@ -156,6 +187,8 @@ internal unsafe partial class InterfaceManager
         }
         finally
         {
+            if (!classified)
+                timing.RecordPoint(FrameTimingSpan.MainRejected, target);
             check.End(outcome, target);
             timing.End(outcome, target);
         }

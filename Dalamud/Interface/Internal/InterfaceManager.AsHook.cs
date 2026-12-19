@@ -113,7 +113,7 @@ internal unsafe partial class InterfaceManager
             return FrameTimingOutcome.MissingSnapshot;
 
         this.pendingDisplayDraw = false;
-        return this.DrawPublishedFrame(active, this.publicationKernel, this.publicationGeneration, timing: timing, display: true);
+        return this.DrawPublishedFrame(active, this.publicationKernel, this.publicationGeneration, timing);
     }
 
     private void HandleLegacyPresent(
@@ -123,21 +123,26 @@ internal unsafe partial class InterfaceManager
         uint flags,
         DXGI_PRESENT_PARAMETERS* presentParams)
     {
-        var timing = FrameTimingRecorder.Instance.Begin(FrameTimingSource.LegacyReShadePresent, FrameTimingSpan.OverlayCallback, out _);
+        var timing = FrameTimingRecorder.Instance.Begin(
+            FrameTimingSource.LegacyReShadePresent, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Draw);
         var target = FrameTimingTarget.Unknown;
         var outcome = FrameTimingOutcome.Failed;
         try
         {
             using var callback = this.callbackLifetime.Enter();
             var overlayOutcome = FrameTimingOutcome.Shutdown;
-            if (callback.CanUseBackend)
+            if (!callback.CanUseBackend || presentParams != null)
+            {
+                // The verified game path uses ordinary Present. Forward other regions untouched.
+                timing.RecordPoint(FrameTimingSpan.MainRejected, callback.CanUseBackend ? FrameTimingTarget.Other : FrameTimingTarget.Unknown);
+                if (callback.CanUseBackend)
+                    overlayOutcome = FrameTimingOutcome.Skipped;
+            }
+            else
             {
                 try
                 {
-                    // The verified game path uses ordinary Present. Forward other regions untouched.
-                    overlayOutcome = presentParams == null
-                                         ? this.RenderTimedDalamudDraw(swapChain->AsIDxgiSwapChain(), flags, timing, ref target, route)
-                                         : FrameTimingOutcome.Skipped;
+                    overlayOutcome = this.RenderTimedDalamudDraw(swapChain->AsIDxgiSwapChain(), flags, timing, ref target, route);
                 }
                 catch (Exception ex)
                 {
@@ -162,7 +167,8 @@ internal unsafe partial class InterfaceManager
     private int HandleDisplayPresent(
         DisplayHooks route, DxgiSwapChainPresentDelegate original, IDXGISwapChain* swapChain, uint syncInterval, uint flags)
     {
-        var timing = FrameTimingRecorder.Instance.Begin(FrameTimingSource.DxgiPresent, FrameTimingSpan.OverlayCallback, out _);
+        var timing = FrameTimingRecorder.Instance.Begin(
+            FrameTimingSource.DxgiPresent, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Draw);
         var target = FrameTimingTarget.Unknown;
         var outcome = FrameTimingOutcome.Failed;
         try
@@ -170,7 +176,9 @@ internal unsafe partial class InterfaceManager
             using var callback = this.callbackLifetime.Enter();
 
             var overlayOutcome = FrameTimingOutcome.Shutdown;
-            if (callback.CanUseBackend)
+            if (!callback.CanUseBackend)
+                timing.RecordPoint(FrameTimingSpan.MainRejected);
+            else
             {
                 try
                 {

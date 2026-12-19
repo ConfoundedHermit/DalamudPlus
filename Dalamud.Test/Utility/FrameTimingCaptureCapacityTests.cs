@@ -1,9 +1,12 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
+using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Utility.Timing;
 
 using Xunit;
@@ -85,6 +88,58 @@ public class FrameTimingCaptureCapacityTests
     }
 
     [Fact]
+    public async Task GameFallbackWithObservationAndFrameworkReacquisitionReachesDeadline()
+    {
+        const int cyclesPerSecond = 144;
+        const int cycles = 60 * cyclesPerSecond;
+        var clock = new CycleClock(cyclesPerSecond);
+        var recorder = new FrameTimingRecorder(capacity: 32, captureClock: clock);
+        var options = ManualOptions with { Duration = TimeSpan.FromMinutes(1) };
+        var events = new ReShadeEventAdmission(ReShadeHandlingMode.Default);
+        for (var strike = 1; strike <= 2; strike++)
+        {
+            // Qualify, then miss a selected delivery. Two strikes keep observation on the game route.
+            Assert.False(events.BeginFrame(1, 1));
+            events.Publish();
+            events.ExecuteCommandList(2);
+            events.Present(2, 3, 1, true);
+            events.RuntimeEvent(4, 2, 1);
+            events.EndFrame(true);
+            Assert.True(events.BeginFrame(1, 1));
+            events.Publish();
+            Assert.Equal(strike, events.EndFrame(true).Strike);
+        }
+
+        recorder.SetRoute(new(SwapChainOrder.ReShadeAboveNvPresent, PresentationRoute.Game, RouteReason.Disabled, 2));
+        Assert.True(recorder.SetEnabled(true));
+        Assert.True(recorder.TryStartCapture(options, out var error), error);
+        var status = Assert.IsType<FrameTimingCaptureStatus>(recorder.CaptureStatus);
+        for (var cycle = 0; cycle < cycles; cycle++)
+        {
+            clock.SetTimestamp(status.StartTick + (cycle * TicksPerCycle));
+            RecordCycle(recorder, events);
+        }
+
+        clock.SetTimestamp(status.DeadlineTick!.Value);
+        recorder.StopCapture();
+        var frozen = await WaitForFrozenAsync(recorder);
+        Assert.Equal(FrameTimingCaptureStopReason.Deadline, frozen.StopReason);
+        Assert.Equal(39 * cycles, frozen.Summary.Records.Count);
+        Assert.Equal(cycles * FrameTimingCaptureLimits.PlanningRecordsPerCycle, frozen.Summary.Capacity);
+        Assert.True(frozen.Summary.Capacity > frozen.Summary.Records.Count);
+        Assert.True(frozen.Summary.CoverageComplete);
+        Assert.Empty(frozen.Recovery.Operations);
+        var range = FrameTimingRange.Create(frozen.Summary, status.StartTick, status.DeadlineTick.Value, cyclesPerSecond);
+        Assert.Equal(cycles, range.Presentation.Deliveries);
+        Assert.Equal(cycles, range.Presentation.Admissions);
+        Assert.Equal((RouteReason.Disabled, cycles), Assert.Single(range.Presentation.Fallbacks));
+        Assert.Equal(cycles, frozen.Summary.Records.Count(static r => r.Role == FrameTimingRole.Observation && r.Kind == FrameTimingRecordKind.Cadence));
+        Assert.Equal(cycles, frozen.Summary.Records.Count(static r => r.Role == FrameTimingRole.Correlation && r.Kind == FrameTimingRecordKind.Cadence));
+        Assert.All(frozen.Summary.Records.Where(static r => r.Span == FrameTimingSpan.CaptureReplayEntry),
+                   static r => Assert.Equal(FrameTimingSource.GameOverlay, r.Source));
+    }
+
+    [Fact]
     public async Task RepresentativeCycleRoundTripsWithDistinctTicksAndPairedRendererOutcome()
     {
         var recorder = new FrameTimingRecorder(capacity: 32, captureCapacity: 128, captureClock: new AdvancingClock());
@@ -143,12 +198,14 @@ public class FrameTimingCaptureCapacityTests
     [Fact]
     public void TimedSizingKeepsShortCapturesSmallAndDoesNotIncreaseWithoutBound()
     {
+        // Avoid adding a second memory cost per slot on top of the new route evidence.
+        Assert.True(Unsafe.SizeOf<FrameTimingRecord>() <= 144);
         var recorder = new FrameTimingRecorder();
         Assert.Equal(FrameTimingCaptureLimits.DefaultRecords, recorder.GetCaptureCapacity(null));
         Assert.Equal(FrameTimingCaptureLimits.DefaultRecords, recorder.GetCaptureCapacity(null, expectedCyclesPerSecond: 240));
         Assert.Equal(FrameTimingCaptureLimits.DefaultRecords, recorder.GetCaptureCapacity(TimeSpan.FromSeconds(5)));
-        Assert.Equal(311_040, recorder.GetCaptureCapacity(TimeSpan.FromSeconds(60)));
-        Assert.Equal(518_400, recorder.GetCaptureCapacity(TimeSpan.FromSeconds(60), expectedCyclesPerSecond: 240));
+        Assert.Equal(362_880, recorder.GetCaptureCapacity(TimeSpan.FromSeconds(60)));
+        Assert.Equal(604_800, recorder.GetCaptureCapacity(TimeSpan.FromSeconds(60), expectedCyclesPerSecond: 240));
         Assert.Equal(FrameTimingCaptureLimits.MaximumRecords, recorder.GetCaptureCapacity(TimeSpan.FromDays(1)));
         Assert.Equal(8, new FrameTimingRecorder(captureCapacity: 8).GetCaptureCapacity(TimeSpan.FromMinutes(5)));
     }
@@ -444,10 +501,11 @@ public class FrameTimingCaptureCapacityTests
     private static FrameTimingRecord Entry(long id, long tick) =>
         new(id, tick, tick, 1, FrameTimingSource.DxgiPresent, FrameTimingSpan.OverlayCallback, FrameTimingRecordKind.Cadence);
 
-    private static void RecordSimpleDxgiCycle(FrameTimingRecorder recorder)
+    private static void RecordSimpleDxgiCycle(FrameTimingRecorder recorder) => RecordCycle(recorder, null);
+
+    private static void RecordCycle(FrameTimingRecorder recorder, ReShadeEventAdmission? events)
     {
-        // Mirror the ordinary completed update, kernel/Step, and DXGI/replay probe boundaries. Omit
-        // optional reacquisition, secondary viewports, and one-off capture qualification signals.
+        // Preserve the original 34-row DXGI baseline and exercise the busiest game fallback separately.
         var update = recorder.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _);
         update.Begin(FrameTimingSpan.FrameworkManagedTick).End();
         update.Begin(FrameTimingSpan.FrameworkGuard).End();
@@ -456,6 +514,7 @@ public class FrameTimingCaptureCapacityTests
 
         var kernel = recorder.Begin(FrameTimingSource.KernelPresent, FrameTimingSpan.KernelPresent, out _);
         kernel.Begin(FrameTimingSpan.KernelStepAdmission).End();
+        events?.BeginFrame(1, 1);
         var step = kernel.Begin(FrameTimingSpan.Step);
         step.Begin(FrameTimingSpan.UiBuild).End();
         var finalized = step.Begin(FrameTimingSpan.UiFinalize).End();
@@ -468,15 +527,17 @@ public class FrameTimingCaptureCapacityTests
         var snapshot = step.CreateSnapshot(finalized);
         step.RecordPublication(snapshot);
         step.End();
-        kernel.Begin(FrameTimingSpan.KernelNativePresent).End();
-        kernel.End();
-
-        var overlay = recorder.Begin(FrameTimingSource.DxgiPresent, FrameTimingSpan.OverlayCallback, out _);
+        var overlay = recorder.Begin(
+            events == null ? FrameTimingSource.DxgiPresent : FrameTimingSource.GameOverlay, FrameTimingSpan.OverlayCallback,
+            out _, events == null ? FrameTimingRole.Unknown : FrameTimingRole.Draw);
+        if (events != null)
+            overlay.RecordPoint(FrameTimingSpan.MainDelivery, FrameTimingTarget.Display);
         var admission = overlay.Begin(FrameTimingSpan.MainAdmission);
-        overlay.Begin(FrameTimingSpan.MainFrameworkGuard).End();
+        if (events == null)
+            overlay.Begin(FrameTimingSpan.MainFrameworkGuard).End();
         overlay.Begin(FrameTimingSpan.MainRenderGuard).End();
         admission.End();
-        overlay.RecordPoint(FrameTimingSpan.MainReadyAttempt);
+        overlay.RecordPoint(FrameTimingSpan.MainReadyAttempt, FrameTimingTarget.Display);
         overlay.Begin(FrameTimingSpan.MainPreQueue).End();
         var render = overlay.Begin(FrameTimingSpan.MainRender);
         render.Begin(FrameTimingSpan.ReplayDeviceGuard).End();
@@ -493,8 +554,34 @@ public class FrameTimingCaptureCapacityTests
         render.Begin(FrameTimingSpan.MainReplay).EndReplay(entry, snapshot, entryTick, FrameTimingOutcome.Completed);
         render.End();
         overlay.Begin(FrameTimingSpan.MainPostQueue).End();
-        overlay.Begin(FrameTimingSpan.DxgiNativePresent).End();
-        overlay.End();
+        if (events == null)
+            overlay.Begin(FrameTimingSpan.DxgiNativePresent).End();
+        overlay.End(target: FrameTimingTarget.Display);
+
+        var native = kernel.Begin(FrameTimingSpan.KernelNativePresent);
+        if (events != null)
+        {
+            events.Publish();
+            events.ExecuteCommandList(2);
+            events.ExecuteCommandList(2);
+            var present = recorder.Begin(FrameTimingSource.ReShadePresent, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Correlation);
+            events.Present(2, 3, 1, true);
+            present.End(FrameTimingOutcome.Skipped, FrameTimingTarget.Display);
+            var late = recorder.Begin(FrameTimingSource.ReShadeLatePresent, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Observation);
+            events.RuntimeEvent(4, 2, 1);
+            if (events.Deliveries == 1)
+                late.RecordPoint(FrameTimingSpan.MainDelivery, FrameTimingTarget.Display);
+            late.End(FrameTimingOutcome.Skipped, FrameTimingTarget.Display);
+        }
+
+        native.End();
+        if (events != null)
+        {
+            kernel.Begin(FrameTimingSpan.FrameworkReacquisition).End();
+            events.EndFrame(true);
+        }
+
+        kernel.End();
     }
 
     private static async Task<FrameTimingFrozenCapture> WaitForFrozenAsync(FrameTimingRecorder recorder)

@@ -25,6 +25,31 @@ internal enum FrameTimingSource : byte
 
     /// <summary>Delivery of a ReShade addon overlay event.</summary>
     ReShadeOverlay,
+
+    /// <summary>Drawing the main UI before the game's native Present.</summary>
+    GameOverlay,
+
+    /// <summary>Delivery of ReShade's late event (75).</summary>
+    ReShadeLatePresent,
+}
+
+/// <summary>What an overlay listener was selected to do when the callback entered.</summary>
+internal enum FrameTimingRole : byte
+{
+    /// <summary>No recorded role, including earlier collectors and non-overlay operations.</summary>
+    Unknown,
+
+    /// <summary>The selected draw callback. Target matching is recorded separately.</summary>
+    Draw,
+
+    /// <summary>Checking delivery while drawing in the game.</summary>
+    Observation,
+
+    /// <summary>Establishing the swap chain and queue for a later runtime event.</summary>
+    Correlation,
+
+    /// <summary>A draw listener rejected this entry. Derived for analysis only, never serialized.</summary>
+    Excluded,
 }
 
 /// <summary>A measured phase or event within an operation.</summary>
@@ -152,6 +177,24 @@ internal enum FrameTimingSpan : byte
 
     /// <summary>All live analysis jobs have finished.</summary>
     CaptureLiveAnalysisIdle,
+
+    /// <summary>The first matching delivery for the publication, before framework admission.</summary>
+    MainDelivery,
+
+    /// <summary>A skipped delivery known to repeat the same output.</summary>
+    MainDuplicate,
+
+    /// <summary>A repeat that could represent a separate output.</summary>
+    MainAmbiguousRepeat,
+
+    /// <summary>An overlay listener could not match this entry to an eligible publication.</summary>
+    MainRejected,
+
+    /// <summary>A matched delivery failed to acquire the framework guard.</summary>
+    MainContention,
+
+    /// <summary>Native presentation returned without delivering the selected event.</summary>
+    MainMiss,
 }
 
 /// <summary>The result observed at a measured boundary.</summary>
@@ -255,6 +298,7 @@ internal readonly record struct FrameTimingRecord(
     long? ControlsClosedTick = null,
     bool HasCaptureControls = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ControlsWereVisible = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault), JsonPropertyOrder(1)] FrameTimingRole Role = default,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long ControlsGeneration = 0,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long SnapshotAgeSampleTick = 0,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? CadenceBeforeCaptureTick = null,

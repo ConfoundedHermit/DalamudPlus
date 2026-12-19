@@ -15,6 +15,8 @@ using Dalamud.Bindings.ImPlot;
 using Dalamud.Configuration.Internal;
 using Dalamud.Game;
 using Dalamud.Interface.Internal;
+using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Interface.Internal.Windows;
 using Dalamud.Interface.Windowing;
 using Dalamud.IoC.Internal;
@@ -77,6 +79,68 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                 Assert.True(sawVisibleMonitor);
                 Assert.Equal(!closeInSameDraw, monitor.IsOpen);
                 Assert.Equal(closeInSameDraw, FrameTimingCaptureControls.IsHidden(controls.State));
+            },
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public void OverlayLabelsAndTooltipsDistinguishTheGameAndBothReShadeEvents()
+    {
+        Check(FrameTimingSource.GameOverlay, "Game overlay", "before native Present");
+        Check(FrameTimingSource.ReShadePresent, "ReShade Present (event 74)", "before the normal effects stage");
+        Check(FrameTimingSource.ReShadeLatePresent, "ReShade event 75 (late)", "after the normal effects stage");
+
+        static void Check(FrameTimingSource source, string label, string ordering)
+        {
+            Assert.Equal(label, FrameTimingMonitorWindow.SourceLabel(source));
+            Assert.Contains(ordering, Encoding.UTF8.GetString(FrameTimingMonitorWindow.SourceDescription(source)));
+        }
+    }
+
+    [Fact]
+    public async Task StoppedViewsKeepTheMeasuredRoutesAndSeparateTheCurrentSource()
+    {
+        await Task.Factory.StartNew(
+            () =>
+            {
+                var clock = new ManualClock();
+                clock.Advance(TimeSpan.FromSeconds(1));
+                var route = new ReShadeRoute(SwapChainOrder.ReShadeAboveNvPresent, PresentationRoute.Game, RouteReason.Observing);
+                using var fixture = new NativeFixture(getOverlaySource: () => route.Source, captureClock: clock);
+                var recorder = fixture.Recorder;
+                recorder.SetRoute(route);
+                Assert.True(recorder.SetEnabled(true));
+                RecordDelivery();
+                RecordDelivery();
+                route = route with { Route = PresentationRoute.Late, Reason = RouteReason.Ready };
+                recorder.SetRoute(route);
+                RecordDelivery();
+                RecordDelivery();
+                Assert.True(recorder.SetEnabled(false));
+                fixture.FrameUntil(() => fixture.Controller.Readout is { Summary.IsFinal: true });
+                var readout = fixture.Controller.Readout!;
+                Assert.Equal(4, readout.Presentation.Deliveries);
+                Assert.Equal(2, readout.Cadence.Count(row => row.Samples.Statistics.Count == 1));
+
+                route = route with { Route = PresentationRoute.Present };
+                recorder.SetRoute(route);
+                var text = fixture.LoggedFrame();
+                Assert.Same(readout, fixture.Controller.Readout);
+                Assert.Contains("Session now · ReShade Present (event 74)", text);
+                Assert.Contains("Measured overlay · Mixed routes", text);
+                Assert.Contains("Range start · Game overlay", text);
+                Assert.Contains("At cutoff · ReShade event 75 (late)", text);
+                Assert.Contains("Matched deliveries 4", text);
+
+                void RecordDelivery()
+                {
+                    var callback = recorder.Begin(route.Source, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Draw);
+                    callback.RecordPoint(FrameTimingSpan.MainDelivery, FrameTimingTarget.Display);
+                    callback.End(target: FrameTimingTarget.Display);
+                    clock.Advance(TimeSpan.FromMilliseconds(10));
+                }
             },
             TestContext.Current.CancellationToken,
             TaskCreationOptions.LongRunning,
@@ -1214,6 +1278,7 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
     private static void RunCadenceLegendTest()
     {
         using var fixture = new NativeFixture();
+        fixture.Recorder.SetRoute(new(SwapChainOrder.ReShadeAboveSystem, PresentationRoute.Dxgi, RouteReason.Ready));
         Assert.True(fixture.Recorder.SetEnabled(true));
         var pin = fixture.Recorder.Begin(FrameTimingSpan.FrameworkUpdate, out var admission);
         var session = admission.Session;
@@ -1306,15 +1371,24 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
         void WriteCadence(FrameTimingSource source, FrameTimingSpan span, long tick)
         {
             var entry = new FrameTimingRecord(session.NextOperationId(), tick, tick, Environment.CurrentManagedThreadId,
-                source, span, FrameTimingRecordKind.Cadence);
+                source, span, FrameTimingRecordKind.Cadence, Role: source == FrameTimingSource.DxgiPresent ? FrameTimingRole.Draw : default);
             session.Buffer.BeginWrite(out var sequence);
             session.Buffer.Write(sequence, entry);
+            if (source == FrameTimingSource.DxgiPresent)
+            {
+                session.Buffer.BeginWrite(out sequence);
+                session.Buffer.Write(sequence, entry with
+                {
+                    Span = FrameTimingSpan.MainDelivery, Kind = FrameTimingRecordKind.Point, Target = FrameTimingTarget.Display,
+                });
+            }
         }
     }
 
     private static void RunNarrowCadenceLegendTest()
     {
         using var fixture = new NativeFixture(getOverlaySource: () => FrameTimingSource.ReShadePresent);
+        fixture.Recorder.SetRoute(new(SwapChainOrder.ReShadeAboveSystem, PresentationRoute.Present, RouteReason.Ready));
         Assert.True(fixture.Recorder.SetEnabled(true));
         RecordCallbacks();
         Thread.Sleep(10);
@@ -1327,7 +1401,7 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             Assert.True(plot.Items.Legend.Flags.HasFlag(ImPlotLegendFlags.Horizontal));
         });
 
-        string[] labels = ["Game update", "Kernel Present", "ReShade addon Present", "Frame budget"];
+        string[] labels = ["Game update", "Kernel Present", "ReShade Present (event 74)", "Frame budget"];
         var toggles = new Vector2[labels.Length];
         fixture.WindowWidth = 280;
         fixture.Frame(() =>
@@ -1405,7 +1479,9 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
         {
             fixture.Recorder.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _).End();
             fixture.Recorder.Begin(FrameTimingSource.KernelPresent, FrameTimingSpan.KernelPresent, out _).End();
-            fixture.Recorder.Begin(FrameTimingSource.ReShadePresent, FrameTimingSpan.OverlayCallback, out _).End();
+            var overlay = fixture.Recorder.Begin(FrameTimingSource.ReShadePresent, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Draw);
+            overlay.RecordPoint(FrameTimingSpan.MainDelivery, FrameTimingTarget.Display);
+            overlay.End(target: FrameTimingTarget.Display);
         }
     }
 
@@ -1574,6 +1650,7 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
         const int sampleCount = 1000;
         const int spikeIndex = sampleCount / 2;
         using var fixture = new NativeFixture(capacity: 8192);
+        fixture.Recorder.SetRoute(new(SwapChainOrder.ReShadeAboveSystem, PresentationRoute.Dxgi, RouteReason.Ready));
         fixture.Controller.SetEnabled(true);
         fixture.FrameUntil(() => fixture.Controller.IsEnabled && !fixture.Controller.IsChangingCollection);
         var spikeSpan = RecordDenseHistory(fixture.Recorder, sampleCount, spikeIndex);
@@ -1642,7 +1719,9 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             Write(new(kernel, tick, tick, thread, FrameTimingSource.KernelPresent,
                 FrameTimingSpan.KernelPresent, FrameTimingRecordKind.Cadence));
             Write(new(overlay, tick, tick, thread, FrameTimingSource.DxgiPresent,
-                FrameTimingSpan.OverlayCallback, FrameTimingRecordKind.Cadence));
+                FrameTimingSpan.OverlayCallback, FrameTimingRecordKind.Cadence, Role: FrameTimingRole.Draw));
+            Write(new(overlay, tick, tick, thread, FrameTimingSource.DxgiPresent,
+                FrameTimingSpan.MainDelivery, FrameTimingRecordKind.Point, Target: FrameTimingTarget.Display, Role: FrameTimingRole.Draw));
 
             if (i == spikeIndex)
             {
@@ -1658,7 +1737,7 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             Write(new(kernel, tick, tick + measurement, thread, FrameTimingSource.KernelPresent,
                 FrameTimingSpan.Step, FrameTimingRecordKind.Elapsed, FrameTimingOutcome.Completed));
             Write(new(overlay, tick, tick + spacing, thread, FrameTimingSource.DxgiPresent, FrameTimingSpan.MainReplay,
-                FrameTimingRecordKind.Elapsed, FrameTimingOutcome.Completed, SnapshotId: 1, SnapshotAgeTicks: measurement));
+                FrameTimingRecordKind.Elapsed, FrameTimingOutcome.Completed, SnapshotId: 1, SnapshotAgeTicks: measurement, Role: FrameTimingRole.Draw));
         }
 
         // Wait past the last synthetic entry so the stopped readout includes it.
@@ -1727,7 +1806,7 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
 
         void AssertPreview(int timedCapacity, int cyclesPerSecond)
         {
-            var estimatedRecordsPerSecond = (double)cyclesPerSecond * FrameTimingCaptureLimits.SimpleDxgiRecordsPerCycle;
+            var estimatedRecordsPerSecond = (double)cyclesPerSecond * FrameTimingCaptureLimits.PlanningRecordsPerCycle;
             var text = fixture.LoggedFrame();
             Assert.Contains($"Manual capacity: {manualCapacity:N0} records (~{manualCapacity / estimatedRecordsPerSecond:F1} s at {cyclesPerSecond} cycles/s)", text);
             Assert.Contains($"Timed capacity: {timedCapacity:N0} records (~{timedCapacity / estimatedRecordsPerSecond:F1} s at {cyclesPerSecond} cycles/s)", text);
@@ -1811,6 +1890,7 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             Assert.Contains("Recorded target 120 fps", text);
             Assert.Contains("from capture start", text);
             Assert.Contains("| Main snapshot replay entry |", text);
+            Assert.Contains("Unknown source", text);
         }
 
         void ChangeLiveSlider(bool targetRate)
@@ -1970,6 +2050,8 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             clock.AdvanceRefreshInterval();
             using (var fixture = new NativeFixture(captureClock: clock))
             {
+                var armed = new ReShadeRoute(SwapChainOrder.ReShadeAboveNvPresent, PresentationRoute.Late, RouteReason.Ready);
+                fixture.Recorder.SetRoute(armed);
                 Assert.True(fixture.Recorder.SetEnabled(true));
                 fixture.ClickControl("Inspect##FrameTimingView");
                 fixture.ClickControl("Captures###FrameTimingCaptures");
@@ -1990,8 +2072,14 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                 Assert.Null(fixture.Controller.CaptureError);
                 Assert.Equal(path, fixture.Controller.AutomaticExport?.Path);
                 Assert.Contains(path, fixture.LoggedFrame());
-                clock.Advance(TimeSpan.FromSeconds(10 + 58));
+                clock.Advance(TimeSpan.FromSeconds(5));
+                fixture.Recorder.SetRoute(armed with { Route = PresentationRoute.Game, Reason = RouteReason.Strike, Strikes = 1 });
+                clock.Advance(TimeSpan.FromSeconds(5 + 58));
                 var update = fixture.Recorder.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _);
+                var overlay = fixture.Recorder.Begin(FrameTimingSource.GameOverlay, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Draw);
+                overlay.RecordPoint(FrameTimingSpan.MainDelivery, FrameTimingTarget.Display);
+                using (var observation = fixture.Recorder.BeginCapturePoint())
+                    observation.RecordReplay(default, observation.SampleReplayEntryTick(), overlay);
                 try
                 {
                     clock.Advance(TimeSpan.FromSeconds(2));
@@ -2005,6 +2093,7 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                 }
                 finally
                 {
+                    overlay.End(target: FrameTimingTarget.Display);
                     update.End();
                 }
             }
@@ -2018,8 +2107,15 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             var saved = Assert.IsType<FrameTimingCaptureProjection>(review.Controller.Inspection);
             Assert.Equal(new FrameTimingCaptureNotes("Pause at 58 seconds", "Fixture host", false), saved.Metadata.Notes);
             Assert.Equal(FrameTimingCaptureStopReason.Deadline, saved.Metadata.StopReason);
-            Assert.Equal(2000d, Assert.Single(saved.Metadata.Recovery.Operations).MillisecondsToCutoff);
+            Assert.Equal(2000d, Assert.Single(saved.Metadata.Recovery.Operations, op => op.Span == FrameTimingSpan.FrameworkUpdate).MillisecondsToCutoff);
+            Assert.Equal(FrameTimingSource.GameOverlay, Assert.Single(saved.Metadata.Recovery.Operations, op => op.Span == FrameTimingSpan.CaptureReplayEntry).Source);
             var report = review.LoggedFrame();
+            Assert.Contains("At arming · ReShade event 75 (late)", report);
+            Assert.Contains("Measured overlay · Game overlay", report);
+            Assert.Contains("Game overlay · Matched main delivery", report);
+            Assert.Contains("Game update · Raw callback", report);
+            Assert.Contains("Strikes 1", report);
+            Assert.DoesNotContain("Standalone", report);
             Assert.Contains("Outstanding at cutoff", report);
             Assert.Contains("At least 2000 ms without another entry", report);
             Assert.DoesNotContain("Baseline", report);
@@ -2045,6 +2141,9 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             Assert.Contains($"SCM {settings.ScmVersion ?? "Withheld"}", sanitized);
             Assert.Contains(saved.Metadata.Qualification.Reason, sanitized);
             Assert.Contains("Machine / graphics · Withheld", sanitized);
+            Assert.Contains("Measured overlay · Game overlay", sanitized);
+            Assert.Contains("Game overlay · Matched main delivery", sanitized);
+            Assert.DoesNotContain("Standalone", sanitized);
             Assert.Contains("select Plugin Draw and Update", sanitized);
             Assert.DoesNotContain("Pause at 58 seconds", sanitized);
             Assert.Contains("At least 2000 ms without another entry", sanitized);
@@ -2058,7 +2157,7 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             review.FrameUntil(() => !review.Controller.IsComparingCaptures);
             Assert.Null(review.Controller.ComparisonError);
             Assert.Contains("Renderer completion evidence is unavailable", review.LoggedFrame());
-            Assert.Contains("collector 5 or 6", review.LoggedFrame());
+            Assert.Contains("collector 5, 6, 7 or 8", review.LoggedFrame());
             Assert.Null(review.Controller.Comparison);
             Assert.False(review.Controller.IsEnabled);
         }
@@ -2147,7 +2246,7 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
         var candidatePath = Path.Combine(directory.FullName, "candidate.frametime");
         try
         {
-            WriteCapture(baselinePath, 20, "Baseline fixture");
+            WriteCapture(baselinePath, 20, "Baseline fixture", recordRoute: true);
             WriteCapture(candidatePath, 32, "Candidate fixture", elapsedTicks: 7);
             var candidateLines = File.ReadAllLines(candidatePath);
             candidateLines[1] = candidateLines[1].Replace(
@@ -2189,7 +2288,10 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             Assert.Contains("Candidate fixture", report);
             Assert.Contains("Candidate uses an unrecognized collector version.", report);
             Assert.DoesNotContain("Baseline uses an unrecognized collector version.", report);
-            Assert.Contains("Collector versions differ despite compatible metric definitions.", report);
+            Assert.Contains("Collector versions differ. Check the measure and role for each series.", report);
+            Assert.Contains("DXGI Present · Matched main delivery", report);
+            Assert.Contains("DXGI Present · Raw callback", report);
+            Assert.Contains("These overlay measures have no shared delta.", report);
             Assert.Contains("Full game update (Game update)", report);
             Assert.Contains("+6 ms (+600%)", report);
 
@@ -2209,17 +2311,24 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             directory.Delete();
         }
 
-        static void WriteCapture(string path, long intervalTicks, string workload, long elapsedTicks = 1)
+        static void WriteCapture(string path, long intervalTicks, string workload, long elapsedTicks = 1, bool recordRoute = false)
         {
             const long start = 1000;
             const long cutoff = 2000;
             var first = new FrameTimingRecord(1, 1100, 1100, 1, FrameTimingSource.FrameworkUpdate,
                                               FrameTimingSpan.FrameworkUpdate, FrameTimingRecordKind.Cadence);
             var second = first with { OperationId = 2, StartTick = 1100 + intervalTicks, EndTick = 1100 + intervalTicks };
+            var overlay = new FrameTimingRecord(3, 1200, 1200, 1, FrameTimingSource.DxgiPresent, FrameTimingSpan.OverlayCallback,
+                                                FrameTimingRecordKind.Cadence, Role: recordRoute ? FrameTimingRole.Draw : default);
+            FrameTimingRecord[] overlayRecords = recordRoute
+                ? [overlay, overlay with { Kind = FrameTimingRecordKind.Point, Span = FrameTimingSpan.MainDelivery, Target = FrameTimingTarget.Display }]
+                : [overlay];
             var summary = FrameTimingCaptureSummary.Create(
                 1, start, cutoff, 1000, 8, 0, 0, true,
                 [first, first with { EndTick = first.StartTick + elapsedTicks, Kind = FrameTimingRecordKind.Elapsed, Outcome = FrameTimingOutcome.Completed },
-                 second, second with { EndTick = second.StartTick + elapsedTicks, Kind = FrameTimingRecordKind.Elapsed, Outcome = FrameTimingOutcome.Completed }]);
+                 second, second with { EndTick = second.StartTick + elapsedTicks, Kind = FrameTimingRecordKind.Elapsed, Outcome = FrameTimingOutcome.Completed },
+                 .. overlayRecords],
+                routes: recordRoute ? new([new(start, new(SwapChainOrder.ReShadeAboveSystem, PresentationRoute.Dxgi, RouteReason.Ready))]) : null);
             var settings = new FrameTimingCaptureSettings(60, FrameTimingSource.DxgiPresent, false, false, "fixture", "fixture", null);
             var options = new FrameTimingCaptureOptions(TimeSpan.Zero, null, settings, new(workload, "", false));
             FrameTimingCaptureFile.Write(path, new(options, FrameTimingCaptureStopReason.Manual, summary, start, [], true));

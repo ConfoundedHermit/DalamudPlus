@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -11,6 +12,7 @@ using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Utility;
+using Dalamud.Utility.Timing;
 
 using TerraFX.Interop.DirectX;
 
@@ -20,6 +22,121 @@ namespace Dalamud.Test.Interface;
 
 public partial class SecondaryViewportPresentationTests
 {
+    [Theory]
+    [InlineData((int)ReShadeHandlingMode.Default, (int)PresentationRoute.Late, (int)FrameTimingSource.ReShadeLatePresent)]
+    [InlineData((int)ReShadeHandlingMode.ReShadeAddonPresent, (int)PresentationRoute.Present, (int)FrameTimingSource.ReShadePresent)]
+    [InlineData((int)ReShadeHandlingMode.ReShadeAddonReShadeOverlay, (int)PresentationRoute.Overlay, (int)FrameTimingSource.ReShadeOverlay)]
+    public void EventTimingSeparatesCorrelationObservationRepeatsAndMisses(int setting, int choice, int source)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var events = new GameReShadeFixture(target, route, (ReShadeHandlingMode)setting, (PresentationRoute)choice)
+            {
+                RepeatProbe = true,
+            };
+            route.BeforeNative += () =>
+            {
+                events.Foreign = route.NativeCalls == 4;
+                events.Dispatch();
+                if (route.NativeCalls == 2)
+                    events.Dispatch();
+            };
+
+            var details = CaptureOptionalWork(DetailGroup.All, () =>
+            {
+                route.Present(); // Qualify.
+                route.Present(); // First delivery draws, repeat causes one strike.
+                route.Present(); // Requalify.
+                route.Present(); // Foreign-only delivery leaves a miss at native return.
+            });
+
+            Assert.Equal(2, events.Admission.Strikes);
+            var records = FrameTimingRecorder.Instance.FrozenCapture!.Summary.Records;
+            var callbacks = records.Where(row => row.Span == FrameTimingSpan.OverlayCallback && row.Kind == FrameTimingRecordKind.Cadence).ToArray();
+            var selected = (FrameTimingSource)source;
+            var correlations = selected == FrameTimingSource.ReShadePresent ? 0 : 5;
+            Assert.Equal(7 + correlations, callbacks.Length);
+            Assert.Equal(correlations, callbacks.Count(row => row.Role == FrameTimingRole.Correlation && row.Source == FrameTimingSource.ReShadePresent));
+            Assert.Equal(2, callbacks.Count(row => row.Role == FrameTimingRole.Observation && row.Source == selected));
+            Assert.Equal(3, callbacks.Count(row => row.Role == FrameTimingRole.Draw && row.Source == selected));
+            Assert.Equal(2, callbacks.Count(row => row.Role == FrameTimingRole.Draw && row.Source == FrameTimingSource.GameOverlay));
+            Assert.Equal(callbacks.Length, details.Count(row => row.Phase == DetailPhase.OverlayCallback));
+            Assert.Equal(2, records.Count(row => row.Span == FrameTimingSpan.MainDelivery && row.Role == FrameTimingRole.Observation));
+            var matched = Assert.Single(records, row => row.Span == FrameTimingSpan.MainDelivery && row.Source == selected && row.Role == FrameTimingRole.Draw);
+            var admitted = Assert.Single(records, row => row.Span == FrameTimingSpan.MainReadyAttempt && row.Source == selected);
+            var replay = Assert.Single(records, row => row.Span == FrameTimingSpan.CaptureReplayEntry && row.Source == selected);
+            Assert.Equal(matched.OperationId, admitted.OperationId);
+            Assert.Equal(matched.OperationId, replay.ReplayParentId);
+            Assert.Equal(selected, Assert.Single(records, row => row.Span == FrameTimingSpan.MainAmbiguousRepeat).Source);
+            Assert.Equal(FrameTimingTarget.Other, Assert.Single(records, row => row.Span == FrameTimingSpan.MainRejected).Target);
+            Assert.Equal(FrameTimingSource.KernelPresent, Assert.Single(records, row => row.Span == FrameTimingSpan.MainMiss).Source);
+            Assert.All(records, row => Assert.Null(row.NativeStatus));
+        });
+    }
+
+    [Fact]
+    public void InFlightGamePresentCannotBackfillAMissInAFrozenCapture()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var events = new GameReShadeFixture(target, route);
+            route.BeforeNative += events.Dispatch;
+            route.Present();
+            Assert.True(events.Admission.IsActive);
+
+            events.Foreign = true;
+            var capture = InspectWhileBlocked(stall =>
+            {
+                route.BeforeNative += stall;
+                route.Present();
+            });
+
+            Assert.Equal(ReShadeEventAdmission.Failure.Missing, events.Admission.LastStrike);
+            Assert.Contains(capture.Recovery.Operations, row => row.Source == FrameTimingSource.KernelPresent);
+            Assert.Contains(capture.Summary.Records, row => row.Span == FrameTimingSpan.MainRejected);
+            Assert.DoesNotContain(capture.Summary.Records, row => row.Span is FrameTimingSpan.MainMiss or FrameTimingSpan.MainDelivery);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BlockedOverlayRetainsAdmissionAndRendererSourceAtCutoff(bool lateEvent)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var events = new GameReShadeFixture(target, route);
+            route.BeforeNative += events.Dispatch;
+            if (lateEvent)
+                route.Present();
+
+            var saved = InspectWhileBlocked(stall =>
+            {
+                DrawCallback callback = (_, _) => stall();
+                target.Backend.BuildUi += () => AddCallback(
+                    NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport())), Marshal.GetFunctionPointerForDelegate(callback), 1);
+                route.Present();
+                GC.KeepAlive(callback);
+            });
+
+            var source = lateEvent ? FrameTimingSource.ReShadeLatePresent : FrameTimingSource.GameOverlay;
+            var delivery = Assert.Single(saved.Summary.Records, row => row.Span == FrameTimingSpan.MainDelivery);
+            var attempt = Assert.Single(saved.Summary.Records, row => row.Span == FrameTimingSpan.MainReadyAttempt);
+            var operation = Assert.Single(saved.Recovery.Operations, row => row.Span == FrameTimingSpan.CaptureReplayEntry);
+            Assert.Equal(source, operation.Source);
+            Assert.Equal(delivery.OperationId, operation.ParentOperationId);
+            Assert.Equal(delivery.OperationId, attempt.OperationId);
+            Assert.Equal(FrameTimingRole.Draw, delivery.Role);
+            Assert.Equal(source, Assert.Single(saved.Details!.Records, row => row.Phase == DetailPhase.CustomCallback).Source);
+        });
+    }
+
     [Fact]
     public void OnlyConfirmedGameBufferReplacementResetsDisabledEvents()
     {
@@ -164,7 +281,22 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(1, admission.Deliveries);
             Assert.False(target.Backend.HasGameSnapshot);
             var deferred = manager.RunAfterImGuiRender(() => draws.Count);
-            route.Present(); // Missing or contended.
+            if (contended && choice == PresentationRoute.Late)
+            {
+                CaptureOptionalWork(DetailGroup.Synchronization, route.Present);
+                var records = FrameTimingRecorder.Instance.FrozenCapture!.Summary.Records;
+                var delivery = Assert.Single(records, row => row.Span == FrameTimingSpan.MainDelivery);
+                var contention = Assert.Single(records, row => row.Span == FrameTimingSpan.MainContention);
+                var repeat = Assert.Single(records, row => row.Span == FrameTimingSpan.MainAmbiguousRepeat);
+                Assert.Equal(delivery.OperationId, contention.OperationId);
+                Assert.NotEqual(delivery.OperationId, repeat.OperationId);
+                Assert.DoesNotContain(records, row => row.Span is FrameTimingSpan.MainMiss or FrameTimingSpan.MainReadyAttempt);
+            }
+            else
+            {
+                route.Present(); // Missing or contended.
+            }
+
             events.Dispatch(); // A late callback cannot recover the expired publication.
             Assert.False(deferred.IsCompleted);
             Assert.Equal(2, draws.Count);
@@ -447,8 +579,8 @@ public partial class SecondaryViewportPresentationTests
             this.present = Bind<ReShadeAddonInterface.PresentDelegate>("Present");
             this.runtime = choice == PresentationRoute.Present ? null :
                 Bind<ReShadeAddonInterface.RuntimeDelegate>(choice == PresentationRoute.Late ? "ReShadePresent" : "ReShadeOverlay");
-            this.chainApi.SetCallback(0, new ReShadeObjectMethod(_ => native));
-            this.runtimeApi.SetCallback(0, new ReShadeObjectMethod(_ => native));
+            this.chainApi.SetCallback(0, new ReShadeObjectMethod(_ => this.Foreign ? native + 1 : native));
+            this.runtimeApi.SetCallback(0, new ReShadeObjectMethod(_ => this.Foreign ? native + 1 : native));
             this.runtimeApi.SetCallback(8, new ReShadeObjectMethod(_ => Marshal.UnsafeAddrOfPinnedArrayElement(this.objects, 0)));
             this.objects[2] = Marshal.ReadIntPtr(this.chainApi.Address);
             this.objects[3] = Marshal.ReadIntPtr(this.runtimeApi.Address);
@@ -461,10 +593,16 @@ public partial class SecondaryViewportPresentationTests
 
         public PresentationRoute Source { get; set; }
 
+        public bool Foreign { get; set; }
+
+        public bool RepeatProbe { get; set; }
+
         public void Dispatch()
         {
             var api = MemoryMarshal.Cast<nint, ReShadeAddonInterface.ApiObject>(this.objects.AsSpan());
             this.execute(ref api[0], ref api[1]);
+            if (this.RepeatProbe)
+                this.execute(ref api[0], ref api[1]);
             this.Source = PresentationRoute.Present;
             this.present(ref api[0], ref api[2], [], [], []);
             this.Source = this.choice;

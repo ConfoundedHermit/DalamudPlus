@@ -1,4 +1,5 @@
 using Dalamud.Interface.Internal.Unwrapper;
+using Dalamud.Utility.Timing;
 
 namespace Dalamud.Interface.Internal.ReShadeHandling;
 
@@ -91,15 +92,71 @@ internal enum RouteReason
     Disabled,
 }
 
-/// <summary>One immutable status for Settings and logging, independent of the timing collector.</summary>
-internal sealed record ReShadeRoute(
-    SwapChainOrder Order, PresentationRoute Route, RouteReason Reason, int Strikes = 0)
+/// <summary>How the published renderer handles main-viewport callbacks.</summary>
+internal enum CallbackPolicy
 {
+    /// <summary>The renderer has yet to publish its policy.</summary>
+    Unknown,
+
+    /// <summary>Run callbacks during the main draw.</summary>
+    Direct,
+
+    /// <summary>Capture callbacks during Step for a Debug comparison.</summary>
+    Capture,
+}
+
+/// <summary>The verified edition of the selected ReShade module. Delivery requires separate evidence.</summary>
+internal enum ReShadeCapability
+{
+    /// <summary>No verified binding.</summary>
+    Unknown,
+
+    /// <summary>Limited add-on support.</summary>
+    Limited,
+
+    /// <summary>Full add-on support.</summary>
+    Full,
+}
+
+/// <summary>One immutable decision for Settings, logging and timing. Never retain module or native identities here.</summary>
+internal sealed record ReShadeRoute(
+    SwapChainOrder Order, PresentationRoute Route, RouteReason Reason, int Strikes = 0,
+    CallbackPolicy Policy = CallbackPolicy.Unknown, ReShadeCapability Capability = ReShadeCapability.Unknown,
+    bool? Recognized = null, NvPresentDetector.DetectionResult NvPresent = NvPresentDetector.DetectionResult.Unknown)
+{
+    /// <summary>Gets the timed source of the selected main draw.</summary>
+    internal FrameTimingSource Source => this.Route switch
+    {
+        PresentationRoute.Game => FrameTimingSource.GameOverlay,
+        PresentationRoute.Unwrap or PresentationRoute.Dxgi => FrameTimingSource.DxgiPresent,
+        PresentationRoute.Legacy => FrameTimingSource.LegacyReShadePresent,
+        PresentationRoute.Present => FrameTimingSource.ReShadePresent,
+        PresentationRoute.Late => FrameTimingSource.ReShadeLatePresent,
+        PresentationRoute.Overlay => FrameTimingSource.ReShadeOverlay,
+        _ => FrameTimingSource.None,
+    };
+
+    /// <summary>Gets the active draw event, excluding observation and correlation listeners.</summary>
+    internal int? Event => this.Route switch
+    {
+        PresentationRoute.Present => (int)ReShadeAddonInterface.AddonEvent.Present,
+        PresentationRoute.Late => (int)ReShadeAddonInterface.AddonEvent.ReShadePresent,
+        PresentationRoute.Overlay => (int)ReShadeAddonInterface.AddonEvent.ReShadeOverlay,
+        _ => null,
+    };
+
     /// <summary>Gets a value indicating whether this route requires observed ReShade events.</summary>
     internal bool IsEvent => this.Route is PresentationRoute.Present or PresentationRoute.Late or PresentationRoute.Overlay;
 
     /// <summary>Gets a value indicating whether this route installs display hooks.</summary>
     internal bool IsDisplay => this.Route is PresentationRoute.Dxgi or PresentationRoute.Unwrap or PresentationRoute.Legacy;
+
+    /// <summary>Checks whether a verified limited edition prevented an explicit add-on request at startup.</summary>
+    /// <param name="request">The frozen session request.</param>
+    /// <returns>Whether to show the limited-support notice.</returns>
+    internal bool NotifyLimitedSupport(ReShadeHandlingMode request) =>
+        this.Reason == RouteReason.Limited &&
+        request is ReShadeHandlingMode.ReShadeAddonPresent or ReShadeHandlingMode.ReShadeAddonReShadeOverlay;
 
     /// <summary>Checks the pending choice without changing the active session.</summary>
     /// <param name="pending">Pending ReShade choice.</param>

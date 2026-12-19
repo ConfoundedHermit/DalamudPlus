@@ -17,6 +17,147 @@ public partial class FrameTimingCaptureTests
         Enum.GetValues<DetailPhase>().Where(phase => phase is not (DetailPhase.None or DetailPhase.Publication))
             .Select(phase => new object[] { phase.ToString() });
 
+    [Fact]
+    public async Task ContributorDistributionsSeparateDrawingFromCorrelationAndObservation()
+    {
+        var clock = new CaptureClock();
+        var recorder = new FrameTimingRecorder(capacity: 64, captureCapacity: 64, captureClock: clock);
+        Assert.True(recorder.SetEnabled(true));
+        Assert.True(recorder.TryStartCapture(ManualOptions with { Details = DetailGroup.Core }, out _));
+
+        var present = recorder.Begin(FrameTimingSource.KernelPresent, FrameTimingSpan.KernelPresent, out _);
+        Callback(FrameTimingSource.ReShadePresent, FrameTimingRole.Draw, 1010);
+        present.End();
+        var late = recorder.Begin(FrameTimingSource.KernelPresent, FrameTimingSpan.KernelPresent, out _);
+        Callback(FrameTimingSource.ReShadePresent, FrameTimingRole.Correlation, 1011);
+        Callback(FrameTimingSource.ReShadeLatePresent, FrameTimingRole.Draw, 1020);
+        late.End();
+        var game = recorder.Begin(FrameTimingSource.KernelPresent, FrameTimingSpan.KernelPresent, out _);
+        Callback(FrameTimingSource.GameOverlay, FrameTimingRole.Draw, 1040);
+        Callback(FrameTimingSource.ReShadePresent, FrameTimingRole.Correlation, 1041);
+        Callback(FrameTimingSource.ReShadeLatePresent, FrameTimingRole.Observation, 1043);
+        FrameTimingDetail.Begin(DetailPhase.FrameworkReacquire, DetailGroup.Synchronization).End();
+        game.End();
+        clock.AdvanceTo(1050);
+        Assert.True(recorder.StopCapture());
+        var frozen = await WaitForFrozenAsync(recorder);
+        var distributions = frozen.DetailView!.Distributions;
+        var callbacks = distributions.Where(series => series.Longest.Phase == DetailPhase.OverlayCallback).ToArray();
+        Assert.Equal(5, callbacks.Length);
+        Assert.All(callbacks, series => Assert.Equal(series.Longest.Role == FrameTimingRole.Correlation ? 2 : 1, series.Statistics.Count));
+        Assert.Equal(10d, Assert.Single(callbacks, series => series.Longest is
+            { Source: FrameTimingSource.ReShadePresent, Role: FrameTimingRole.Draw }).Statistics.Max);
+        Assert.Equal(1d, Assert.Single(callbacks, series => series.Longest.Role == FrameTimingRole.Correlation).Statistics.Max);
+        Assert.Equal(2d, Assert.Single(callbacks, series => series.Longest.Role == FrameTimingRole.Observation).Statistics.Max);
+        var children = frozen.Details!.Records.Where(row => row.Phase == DetailPhase.DeviceHold).ToArray();
+        Assert.Equal([FrameTimingSource.ReShadePresent, FrameTimingSource.ReShadeLatePresent, FrameTimingSource.GameOverlay],
+                     children.Select(row => row.Source));
+        Assert.All(children, row => Assert.Equal(FrameTimingRole.Draw, row.Role));
+        var resumed = Assert.Single(frozen.Details.Records, row => row.Phase == DetailPhase.FrameworkReacquire);
+        Assert.Equal(FrameTimingSource.KernelPresent, resumed.Source);
+        Assert.Equal(FrameTimingRole.Unknown, resumed.Role);
+
+        void Callback(FrameTimingSource source, FrameTimingRole role, long end)
+        {
+            var root = recorder.Begin(source, FrameTimingSpan.OverlayCallback, out _, role);
+            if (role == FrameTimingRole.Draw)
+            {
+                root.RecordPoint(FrameTimingSpan.MainDelivery, FrameTimingTarget.Display);
+                var render = root.Begin(FrameTimingSpan.MainRender);
+                FrameTimingDetail.BeginDetached(DetailPhase.DeviceHold, DetailGroup.Synchronization).End();
+                render.End();
+            }
+
+            clock.AdvanceTo(end);
+            root.End();
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DisplayGuardDistributionsSeparateTestsAndRepeatsFromMainDraws(bool repeat)
+    {
+        var clock = new CaptureClock();
+        var recorder = new FrameTimingRecorder(capacity: 64, captureCapacity: 64, captureClock: clock);
+        Assert.True(recorder.SetEnabled(true));
+        Assert.True(recorder.TryStartCapture(ManualOptions with { Details = DetailGroup.Core }, out _));
+        var kernel = recorder.Begin(FrameTimingSource.KernelPresent, FrameTimingSpan.KernelPresent, out _);
+        Callback(FrameTimingSpan.MainDelivery, 1010);
+        Callback(repeat ? FrameTimingSpan.MainAmbiguousRepeat : FrameTimingSpan.MainRejected, 1040);
+        kernel.End();
+        clock.AdvanceTo(1050);
+        Assert.True(recorder.StopCapture());
+        var frozen = await WaitForFrozenAsync(recorder);
+        foreach (var phase in new[] { DetailPhase.OverlayCallback, DetailPhase.FrameworkTry, DetailPhase.FrameworkHold })
+        {
+            var series = frozen.DetailView!.Distributions.Where(row => row.Longest.Phase == phase).ToArray();
+            Assert.Equal(2, series.Length);
+            Assert.Equal(10, Assert.Single(series, row => row.Longest.Role == FrameTimingRole.Draw).Statistics.Max);
+            Assert.Equal(30, Assert.Single(series, row => row.Longest.Role == FrameTimingRole.Excluded).Statistics.Max);
+            Assert.All(frozen.Details!.Records.Where(row => row.Phase == phase), row => Assert.Equal(FrameTimingRole.Draw, row.Role));
+        }
+
+        // A completed callback can be recycled before the lock rows it enclosed.
+        var details = frozen.Details!;
+        var missing = details.Records.Last(row => row.Phase == DetailPhase.OverlayCallback);
+        var partial = FrameTimingDetailProjection.Create(
+            details with { Records = details.Records.Remove(missing), Evicted = 1 }, frozen.Summary);
+        foreach (var phase in new[] { DetailPhase.FrameworkTry, DetailPhase.FrameworkHold })
+        {
+            var series = partial.Distributions.Where(row => row.Longest.Phase == phase).ToArray();
+            Assert.Equal(10, Assert.Single(series, row => row.Longest.Role == FrameTimingRole.Draw).Statistics.Max);
+            Assert.Equal(30, Assert.Single(series, row => row.Longest.Role == FrameTimingRole.Unknown).Statistics.Max);
+        }
+
+        void Callback(FrameTimingSpan decision, long end)
+        {
+            var overlay = recorder.Begin(FrameTimingSource.DxgiPresent, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Draw);
+            overlay.RecordPoint(decision, decision == FrameTimingSpan.MainRejected ? FrameTimingTarget.Other : FrameTimingTarget.Display);
+            var guard = FrameTimingDetail.Begin(DetailPhase.FrameworkTry, DetailGroup.Synchronization);
+            var hold = FrameTimingDetail.BeginDetached(DetailPhase.FrameworkHold, DetailGroup.Synchronization);
+            clock.AdvanceTo(end);
+            guard.End();
+            hold.End();
+            overlay.End();
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReplayContributorsUsePriorAdmissionOrStayUnknown(bool admitted)
+    {
+        var clock = new CaptureClock();
+        var recorder = new FrameTimingRecorder(capacity: 16, captureCapacity: 16, captureClock: clock);
+        Assert.True(recorder.SetEnabled(true));
+        var root = admitted ? recorder.Begin(FrameTimingSource.GameOverlay, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Draw) : default;
+        clock.AdvanceTo(1010);
+        Assert.True(recorder.TryStartCapture(ManualOptions with { Details = DetailGroup.Core }, out _));
+
+        // An unlinked replay cannot borrow its source from an enclosing kernel operation.
+        var kernel = admitted ? default : recorder.Begin(FrameTimingSource.KernelPresent, FrameTimingSpan.KernelPresent, out _);
+        var entry = RecordEntry(recorder, root, default);
+        var detail = FrameTimingDetail.BeginReplay(entry, default);
+        var replay = root.Begin(FrameTimingSpan.MainReplay);
+        FrameTimingDetail.Begin(DetailPhase.CustomCallback, DetailGroup.Renderer, DetailPass.Direct).End();
+        replay.EndReplay(entry, default, clock.GetTimestamp(), FrameTimingOutcome.Completed, detail);
+        root.End();
+        kernel.End();
+        clock.AdvanceTo(1020);
+        Assert.True(recorder.StopCapture());
+        var frozen = await WaitForFrozenAsync(recorder);
+        var rows = frozen.Details!.Records.Where(row => row.Phase != DetailPhase.KernelPresent).ToArray();
+        Assert.Equal(2, rows.Length);
+        Assert.Equal(entry.OperationId, rows[0].Link);
+        Assert.Equal(rows[0].Id, rows[1].ParentId);
+        Assert.All(rows, row =>
+        {
+            Assert.Equal(admitted ? FrameTimingSource.GameOverlay : FrameTimingSource.None, row.Source);
+            Assert.Equal(admitted ? FrameTimingRole.Draw : FrameTimingRole.Unknown, row.Role);
+        });
+    }
+
     [Theory]
     [MemberData(nameof(ContributorBoundaries))]
     public async Task ContributorReturnsFailuresAndStallsSurviveAutomaticRecovery(string name)

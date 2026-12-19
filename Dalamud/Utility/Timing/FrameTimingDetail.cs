@@ -118,7 +118,7 @@ internal static class FrameTimingDetail
     internal static DetailScope BeginReplay(FrameTimingActiveCapture.Replay entry, FrameTimingSnapshot snapshot)
     {
         var buffer = entry.Capture is { } capture ? capture.Details : Active;
-        return buffer?.Begin(DetailPhase.MainReplay, link: entry.OperationId, snapshot: snapshot) ?? default;
+        return buffer?.Begin(DetailPhase.MainReplay, link: entry.OperationId, source: entry.Source, snapshot: snapshot, role: entry.Role) ?? default;
     }
 
     /// <summary>Starts contributor tracking at a selected Summary boundary.</summary>
@@ -126,10 +126,12 @@ internal static class FrameTimingDetail
     /// <param name="span">The measured phase.</param>
     /// <param name="source">The enclosing callback source.</param>
     /// <param name="operation">The Summary operation ID used to link callback roots.</param>
+    /// <param name="role">The callback's role at admission.</param>
     /// <returns>The contributor scope, or an inactive scope for an unobserved boundary.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static DetailScope BeginSpan(FrameTimingSession session, FrameTimingSpan span, FrameTimingSource source, long operation)
-        => session.Capture?.Details is { } buffer ? BeginSelected(buffer, span, source, operation) : default;
+    internal static DetailScope BeginSpan(
+        FrameTimingSession session, FrameTimingSpan span, FrameTimingSource source, long operation, FrameTimingRole role = default)
+        => session.Capture?.Details is { } buffer ? BeginSelected(buffer, span, source, operation, role) : default;
 
     /// <summary>Looks up synchronous ancestry within one capture.</summary>
     /// <param name="buffer">The capture receiving a new entry.</param>
@@ -158,7 +160,8 @@ internal static class FrameTimingDetail
             current = previous;
     }
 
-    private static DetailScope BeginSelected(DetailBuffer buffer, FrameTimingSpan span, FrameTimingSource source, long operation)
+    private static DetailScope BeginSelected(
+        DetailBuffer buffer, FrameTimingSpan span, FrameTimingSource source, long operation, FrameTimingRole role)
     {
         // Admission and lock attempts have separate wait and ownership probes. Renderer entry is
         // sampled inside the renderer, where the snapshot and independent replay ID are both known.
@@ -183,6 +186,6 @@ internal static class FrameTimingDetail
             _ => DetailPhase.None,
         };
         var link = phase is DetailPhase.FrameworkUpdate or DetailPhase.KernelPresent or DetailPhase.OverlayCallback ? operation : 0;
-        return phase != DetailPhase.None ? buffer.Begin(phase, source: source, link: link) : default;
+        return phase != DetailPhase.None ? buffer.Begin(phase, source: source, link: link, role: role) : default;
     }
 }

@@ -14,6 +14,8 @@ using Dalamud.Configuration.Internal;
 using Dalamud.Interface.ImGuiBackend.Delegates;
 using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Interface.Internal;
+using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Interface.ManagedFontAtlas;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.Internal;
@@ -224,13 +226,28 @@ public partial class SecondaryViewportPresentationTests
                 var publication = Assert.Single(records, entry => entry.Kind == FrameTimingRecordKind.Publication);
                 var replay = Assert.Single(records, entry => entry.Span == FrameTimingSpan.MainReplay);
                 var native = Assert.Single(records, entry => entry.Span == FrameTimingSpan.KernelNativePresent);
-                Assert.DoesNotContain(records, entry => entry.Span == FrameTimingSpan.OverlayCallback);
+                var entry = Assert.Single(records, row => row is { Span: FrameTimingSpan.OverlayCallback, Kind: FrameTimingRecordKind.Cadence });
+                var delivery = Assert.Single(records, row => row.Span == FrameTimingSpan.MainDelivery);
+                var admitted = Assert.Single(records, row => row.Span == FrameTimingSpan.MainReadyAttempt);
+                var renderer = Assert.Single(records, row => row.Span == FrameTimingSpan.CaptureReplayEntry);
+                Assert.Equal(FrameTimingSource.GameOverlay, entry.Source);
+                Assert.Equal(FrameTimingRole.Draw, entry.Role);
+                Assert.Equal(entry.OperationId, delivery.OperationId);
+                Assert.Equal(entry.OperationId, admitted.OperationId);
+                Assert.Equal(entry.OperationId, replay.OperationId);
+                Assert.Equal(entry.OperationId, renderer.ReplayParentId);
+                Assert.Equal(entry.Source, renderer.Source);
+                Assert.Equal(entry.Source, replay.Source);
+                Assert.Equal(FrameTimingSource.KernelPresent, native.Source);
+                Assert.Null(native.NativeStatus);
                 Assert.Equal(FrameTimingSource.KernelPresent, publication.Source);
                 Assert.NotNull(publication.SnapshotId);
                 Assert.Equal(publication.SnapshotId, replay.SnapshotId);
                 Assert.True(publication.EndTick <= replay.StartTick && replay.EndTick <= native.StartTick);
                 var command = Assert.Single(saved.Details!.Records, row => row.Phase == DetailPhase.CustomCallback);
                 Assert.Equal(DetailPass.Direct, command.Pass);
+                Assert.Equal(FrameTimingSource.GameOverlay, command.Source);
+                Assert.Equal(FrameTimingRole.Draw, command.Role);
             }
             finally
             {
@@ -702,6 +719,7 @@ public partial class SecondaryViewportPresentationTests
         {
             this.hooks.SelectDisplayRoute(this.target.SwapChain);
             this.hooks.SetField("routeChain", this.target.SwapChain);
+            this.hooks.SetField("selectedRoute", new ReShadeRoute(SwapChainOrder.ReShadeAboveSystem, PresentationRoute.Dxgi, RouteReason.Ready));
             this.hooks.InstallHook(
                 "dxgiSwapChainPresentHook", "dxgiSwapChainPresentFallback", () => { },
                 () => Assert.Fail("Unexpected display Present fallback."), status);

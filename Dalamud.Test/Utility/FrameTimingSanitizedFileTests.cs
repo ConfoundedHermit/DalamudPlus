@@ -55,7 +55,7 @@ public sealed class FrameTimingSanitizedFileTests : IDisposable
         Assert.Equal("Dalamud Frame Timing Capture 1", lines[0]);
         var header = JsonSerializer.Deserialize<JsonElement>(lines[1]);
         Assert.Equal(1, header.GetProperty("sanitizationVersion").GetInt32());
-        Assert.Equal(5, header.GetProperty("collectorVersion").GetInt32());
+        Assert.Equal(7, header.GetProperty("collectorVersion").GetInt32());
         Assert.Equal(1, header.GetProperty("sessionId").GetInt64());
         Assert.Equal(1, header.GetProperty("armedTick").GetInt64());
         Assert.Equal(501, header.GetProperty("startTick").GetInt64());
@@ -367,9 +367,9 @@ public sealed class FrameTimingSanitizedFileTests : IDisposable
     [InlineData(Marker, "\"sanitizationVersion\":")]
     [InlineData(Marker, Marker + ",\"other\":\"private\"")]
     [InlineData("\"metricVersion\":1", "\"metricVersion\":2")]
-    [InlineData("\"collectorVersion\":5", "\"collectorVersion\":4")]
-    [InlineData("\"collectorVersion\":5", "\"collectorVersion\":6")]
-    [InlineData("\"collectorVersion\":5", "\"collectorVersion\":999")]
+    [InlineData("\"collectorVersion\":7", "\"collectorVersion\":4")]
+    [InlineData("\"collectorVersion\":7", "\"collectorVersion\":8")]
+    [InlineData("\"collectorVersion\":7", "\"collectorVersion\":999")]
     [InlineData("\"sessionId\":1", "\"sessionId\":77")]
     [InlineData("\"workload\":\"\"", "\"workload\":\"private\"")]
     [InlineData("\"machine\":\"\"", "\"machine\":\"private\"")]

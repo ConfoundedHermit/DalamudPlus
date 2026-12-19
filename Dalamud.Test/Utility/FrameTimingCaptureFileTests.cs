@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
+using System.Text.Json.Nodes;
 
 using Dalamud.Utility.Timing;
 
@@ -2362,6 +2363,118 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         File.WriteAllLines(path, lines);
 
         Assert.Contains("single entry tick", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+    }
+
+    [Theory]
+    [InlineData("routes")]
+    [InlineData("route")]
+    [InlineData("settings")]
+    [InlineData("role")]
+    [InlineData("loss")]
+    [InlineData("bound")]
+    [InlineData("leadIn")]
+    [InlineData("measured")]
+    [InlineData("replay")]
+    public void LegacyFilesRejectNewFieldsAndSourcesEvenWhenExplicitlyEmpty(string change)
+    {
+        var path = this.PathFor("legacy.frametime");
+        var original = MakeCapture(true) with
+        {
+            CollectorVersion = 5,
+            LeadInEvidence = [new(20, Start - 2, Start - 2, 1, FrameTimingSource.DxgiPresent,
+                                  FrameTimingSpan.OverlayCallback, FrameTimingRecordKind.Cadence)],
+        };
+        FrameTimingCaptureFile.Write(path, original);
+        var token = TestContext.Current.CancellationToken;
+        var (document, digest) = FrameTimingCaptureFile.ReadForInspection(path, token);
+        Assert.True(document.CanSanitize);
+        var rows = File.ReadAllLines(path);
+        var header = JsonNode.Parse(rows[1])!;
+        var settings = header["options"]!["settings"]!;
+        var loss = JsonNode.Parse(rows[2])!;
+        var first = JsonNode.Parse(rows[3])!;
+        var last = JsonNode.Parse(rows[^1])!;
+        switch (change)
+        {
+            case "routes": header["routes"] = null; break;
+            case "route": settings["route"] = null; break;
+            case "settings": settings["effectivePresentationSource"] = "GameOverlay"; break;
+            case "role": first["role"] = "Unknown"; break;
+            case "loss": loss["source"] = "ReShadeLatePresent"; break;
+            case "bound":
+                header["readValidated"] = false;
+                header["cadenceReadValidated"] = true;
+                header["cadenceUncertainty"] = new JsonArray(new JsonObject { ["source"] = "GameOverlay", ["fromTick"] = Start });
+                break;
+            case "leadIn": first["source"] = "ReShadeLatePresent"; break;
+            case "measured":
+                last["source"] = "GameOverlay";
+                last["span"] = "OverlayCallback";
+                break;
+            case "replay":
+                first["source"] = "DxgiPresent";
+                first["span"] = "CaptureReplayEntry";
+                first["kind"] = "Point";
+                break;
+            default: throw new ArgumentOutOfRangeException(nameof(change));
+        }
+
+        rows[1] = header.ToJsonString();
+        rows[2] = loss.ToJsonString();
+        rows[3] = first.ToJsonString();
+        rows[^1] = last.ToJsonString();
+        File.WriteAllLines(path, rows);
+        Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.ReadForInspection(path, token));
+        var output = this.PathFor("converted.frametime");
+        Assert.Throws<FrameTimingSourceChangedException>(() => FrameTimingCaptureFile.ConvertToSanitized(path, digest, output, token));
+        Assert.False(File.Exists(output));
+    }
+
+    [Theory]
+    [InlineData(nameof(FrameTimingRole.Correlation), nameof(FrameTimingSpan.MainReadyAttempt))]
+    [InlineData(nameof(FrameTimingRole.Observation), nameof(FrameTimingSpan.MainContention))]
+    [InlineData(nameof(FrameTimingRole.Observation), nameof(FrameTimingSpan.MainRender))]
+    public void AListenerWithoutDrawAdmissionCannotSupplyDrawWork(string listener, string work)
+    {
+        var role = Enum.Parse<FrameTimingRole>(listener);
+        var span = Enum.Parse<FrameTimingSpan>(work);
+        var entry = new FrameTimingRecord(1, Start, Start, 1, FrameTimingSource.ReShadePresent,
+                                         FrameTimingSpan.OverlayCallback, FrameTimingRecordKind.Cadence, Role: role);
+        var invalid = entry with
+        {
+            Span = span, Target = FrameTimingTarget.Display,
+            Kind = span == FrameTimingSpan.MainRender ? FrameTimingRecordKind.Elapsed : FrameTimingRecordKind.Point,
+            Outcome = span == FrameTimingSpan.MainRender ? FrameTimingOutcome.Completed : FrameTimingOutcome.Unknown,
+        };
+        var fixture = MakeCapture(false);
+        var summary = FrameTimingCaptureSummary.Create(2, Start, Cutoff, 1000, 32, 0, 0, true, [entry, invalid]);
+        var capture = new FrameTimingFrozenCapture(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true);
+        var path = this.PathFor("non-drawing.frametime");
+        FrameTimingCaptureFile.Write(path, capture);
+        var token = TestContext.Current.CancellationToken;
+        Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.ReadForInspection(path, token));
+        Assert.Throws<FrameTimingSourceChangedException>(() =>
+            FrameTimingCaptureFile.ConvertToSanitized(path, [], this.PathFor("copy.frametime"), token));
+        Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Write(this.PathFor("shared.frametime"), capture, sanitize: true));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ARendererEntryMustAgreeWithRetainedParentEvidenceIncludingLeadIn(bool parentInLeadIn)
+    {
+        var fixture = MakeCapture(false);
+        var tick = parentInLeadIn ? Start - 1 : Start;
+        var parent = new FrameTimingRecord(1, tick, tick, 2, FrameTimingSource.ReShadeLatePresent,
+                                           FrameTimingSpan.OverlayCallback, FrameTimingRecordKind.Cadence, Role: FrameTimingRole.Draw);
+        var replay = new FrameTimingRecord(2, Start + 10, Start + 10, 2, FrameTimingSource.GameOverlay,
+                                           FrameTimingSpan.CaptureReplayEntry, FrameTimingRecordKind.Point, ReplayParentId: 1);
+        var summary = FrameTimingCaptureSummary.Create(2, Start, Cutoff, 1000, 32, 0, 0, true, parentInLeadIn ? [replay] : [parent, replay]);
+        var capture = new FrameTimingFrozenCapture(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, parentInLeadIn ? [parent] : [], true);
+        var path = this.PathFor("wrong-source.frametime");
+        FrameTimingCaptureFile.Write(path, capture);
+        Assert.Contains("parent operation", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Write(this.PathFor("shared.frametime"), capture, sanitize: true));
     }
 
     [Fact]

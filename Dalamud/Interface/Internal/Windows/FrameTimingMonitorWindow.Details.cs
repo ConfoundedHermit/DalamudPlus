@@ -60,7 +60,7 @@ internal sealed partial class FrameTimingMonitorWindow
         using var table = ImRaii.Table(
             "Contributor progress"u8, 10, TableFlags | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
             new Vector2(0, (2 + (2 * Math.Min(data.Progress.Length, 6))) * ImGui.GetTextLineHeightWithSpacing()),
-            Math.Max(ImGui.GetContentRegionAvail().X, 128 * ImGui.GetFontSize()));
+            Math.Max(ImGui.GetContentRegionAvail().X, 142 * ImGui.GetFontSize()));
         if (!table)
             return;
 
@@ -71,7 +71,7 @@ internal sealed partial class FrameTimingMonitorWindow
         ImGui.TableSetupColumn("Owner / generation"u8);
         ImGui.TableSetupColumn("Operation / parent"u8);
         ImGui.TableSetupColumn("Root / link"u8);
-        ImGui.TableSetupColumn("Source / snapshot"u8);
+        ImGui.TableSetupColumn("Source and role / snapshot"u8, ImGuiTableColumnFlags.WidthFixed, 24 * ImGui.GetFontSize());
         ImGui.TableSetupColumn("Start / end"u8);
         ImGui.TableSetupColumn("Target / possible holder"u8);
         ImGui.TableSetupColumn("Ordinal or depth / layer"u8);
@@ -108,7 +108,7 @@ internal sealed partial class FrameTimingMonitorWindow
             ImGui.TextUnformatted($"Root #{row.RootId}");
             ImGui.TextUnformatted(row.Link == 0 ? "—" : $"Link #{row.Link}");
             ImGui.TableNextColumn();
-            ImGui.TextUnformatted(SourceLabel(row.Source));
+            ImGui.TextUnformatted(PhaseSource(row.Source, row.Role));
             ImGui.TextUnformatted(row.SnapshotId == 0 ? "Unknown snapshot" : $"Snapshot #{row.SnapshotId}");
             ImGui.TableNextColumn();
             ImGui.TextUnformatted($"{(row.StartTick - data.StartTick) * scale:F3}");
@@ -132,8 +132,9 @@ internal sealed partial class FrameTimingMonitorWindow
 
         ImGui.TextWrapped("Recent Summary publications and renderer entries, newest first. Repeated replay can be normal. Advancing snapshots cannot prove a visible change."u8);
         using var table = ImRaii.Table(
-            "Recent snapshots"u8, 7, TableFlags | ImGuiTableFlags.ScrollY,
-            new Vector2(0, (2 + Math.Min(data.Snapshots.Length, 5)) * ImGui.GetTextLineHeightWithSpacing()));
+            "Recent snapshots"u8, 8, TableFlags | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
+            new Vector2(0, (2 + Math.Min(data.Snapshots.Length, 5)) * ImGui.GetTextLineHeightWithSpacing()),
+            Math.Max(ImGui.GetContentRegionAvail().X, 95 * ImGui.GetFontSize()));
         if (!table)
             return;
 
@@ -142,6 +143,7 @@ internal sealed partial class FrameTimingMonitorWindow
         ImGui.TableSetupColumn("Operation"u8);
         ImGui.TableSetupColumn("Thread"u8);
         ImGui.TableSetupColumn("Boundary"u8);
+        ImGui.TableSetupColumn("Source"u8, ImGuiTableColumnFlags.WidthFixed, 18 * ImGui.GetFontSize());
         ImGui.TableSetupColumn("Snapshot"u8);
         ImGui.TableSetupColumn("Age (ms)"u8);
         ImGui.TableSetupColumn("Outcome"u8);
@@ -159,6 +161,8 @@ internal sealed partial class FrameTimingMonitorWindow
             ImGui.TableNextColumn();
             ImGui.TextUnformatted(row.Kind == FrameTimingRecordKind.Publication ? "Publication"u8 : "Replay entry"u8);
             ImGui.TableNextColumn();
+            ImGui.TextUnformatted(OperationSource(row.Source, row.Span));
+            ImGui.TableNextColumn();
             ImGui.TextUnformatted(row.SnapshotId is { } snapshot ? $"#{snapshot}" : "Unknown");
             DrawStatistic(row.SnapshotAgeTicks * scale);
             ImGui.TableNextColumn();
@@ -174,14 +178,15 @@ internal sealed partial class FrameTimingMonitorWindow
         ImGui.TextWrapped("Contributor measurements in ms with both endpoints in range. Elapsed spans include children. Queue delay runs from request entry to execution or promotion. Secondary age starts at UI finalization in the same Step."u8);
         ImGui.TextWrapped("The final columns describe the maximum sample. Scan values show ranges and commands. Geometry copy values show vertices and indices. Readback copy counts bytes."u8);
         using var table = ImRaii.Table(
-            "Contributor distributions"u8, 13, TableFlags | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
+            "Contributor distributions"u8, 14, TableFlags | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
             new Vector2(0, (2 + Math.Min(data.Distributions.Length, 8)) * ImGui.GetTextLineHeightWithSpacing()),
-            Math.Max(ImGui.GetContentRegionAvail().X, 147 * ImGui.GetFontSize()));
+            Math.Max(ImGui.GetContentRegionAvail().X, 171 * ImGui.GetFontSize()));
         if (!table)
             return;
 
         ImGui.TableSetupScrollFreeze(1, 1);
         ImGui.TableSetupColumn("Boundary"u8);
+        ImGui.TableSetupColumn("Source and role"u8, ImGuiTableColumnFlags.WidthFixed, 24 * ImGui.GetFontSize());
         ImGui.TableSetupColumn("Measurement"u8);
         ImGui.TableSetupColumn("Pass"u8);
         ImGui.TableSetupColumn("Owner / load"u8);
@@ -197,6 +202,8 @@ internal sealed partial class FrameTimingMonitorWindow
             ImGui.TableNextRow();
             ImGui.TableNextColumn();
             ImGui.TextUnformatted(row.Phase.ToString());
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(PhaseSource(row.Source, row.Role));
             ImGui.TableNextColumn();
             ImGui.TextUnformatted(series.Measurement.ToString());
             ImGui.TableNextColumn();

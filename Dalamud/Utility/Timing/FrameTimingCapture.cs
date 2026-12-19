@@ -58,7 +58,7 @@ internal static class FrameTimingCaptureTicks
     internal static long Add(long tick, long delta) => tick > long.MaxValue - delta ? long.MaxValue : tick + delta;
 }
 
-/// <summary>Bounds capture allocation and estimates capacity for a simple DXGI workload.</summary>
+/// <summary>Bounds capture allocation and estimates capacity across presentation routes.</summary>
 internal static class FrameTimingCaptureLimits
 {
     /// <summary>The record budget for manual and short timed captures.</summary>
@@ -79,9 +79,10 @@ internal static class FrameTimingCaptureLimits
     /// <summary>The upper bound for the timed storage planning rate.</summary>
     internal const int MaximumPlanningCyclesPerSecond = 1000;
 
-    private const int PlanningRecordsPerCycle = SimpleDxgiRecordsPerCycle + 2;
+    /// <summary>Allow for game fallback, both ReShade listeners and framework reacquisition, plus headroom.</summary>
+    internal const int PlanningRecordsPerCycle = 42;
 
-    /// <summary>Budgets timed storage with modest headroom over a basic DXGI workload.</summary>
+    /// <summary>Budgets timed storage for the busiest supported single-delivery path.</summary>
     /// <param name="duration">The measured duration, or null for a manual capture.</param>
     /// <param name="expectedCyclesPerSecond">The planning rate, not the chart's analysis target.</param>
     /// <returns>The fixed allocation for this capture, subject to the same hard cap at all rates.</returns>
@@ -123,6 +124,9 @@ internal sealed record FrameTimingFrozenCapture(
 
     /// <summary>Gets the recorder's identity for this capture, or zero for a capture not frozen by the recorder.</summary>
     internal long Identity { get; init; }
+
+    /// <summary>Gets the original file collector, or zero for a local capture.</summary>
+    internal int CollectorVersion { get; init; }
 
     /// <summary>Gets the independently bounded contributor evidence, if requested.</summary>
     internal FrameTimingDetails? Details { get; init; }

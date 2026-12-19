@@ -104,7 +104,6 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     private int renderDepth;
     private bool servicingDisplayQueues;
     private IWin32Backend? backend;
-    private volatile FrameTimingSource frameTimingOverlaySource;
     // Recursive presentation locks allow reentry, so construction needs a separate guard.
     private bool isInitializingBackend;
 
@@ -321,7 +320,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     }
 
     /// <summary>Gets the installed overlay callback source, or <see cref="FrameTimingSource.None"/> when unavailable.</summary>
-    internal FrameTimingSource FrameTimingOverlaySource => this.frameTimingOverlaySource;
+    internal FrameTimingSource FrameTimingOverlaySource => this.RouteStatus?.Source ?? FrameTimingSource.None;
 
     /// <summary>
     /// Drains interface callbacks and releases resources while allowing the framework thread to progress.
@@ -655,11 +654,11 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
                 return this.hookCleanupTask;
 
             this.callbackLifetime.Stop();
-            this.frameTimingOverlaySource = FrameTimingSource.None;
             this.framework.Update -= this.FrameworkOnUpdate;
             this.wndProcHookManager.PreWndProc -= this.WndProcHookManagerOnPreWndProc;
             this.framework.Update -= this.RefreshPresentationRoute;
             this.StopPresentationRoute();
+            this.routeStatus = null;
 
             // Disable without freeing trampolines or clearing fields still used by admitted callbacks.
             this.kernelDeviceSwapchainPresentHook?.Disable();
@@ -827,14 +826,29 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     {
         // Delivery is distinct from successful framework admission. A missing display callback
         // invalidates the optional hook without charging an add-on strike.
+        var delivery = FrameTimingSpan.MainRejected;
         if (nativePresentDepth == 1 && Volatile.Read(ref this.gamePresentActive) == Environment.CurrentManagedThreadId &&
             (flags & DXGI.DXGI_PRESENT_TEST) == 0 && route != null && this.MatchesDisplayRoute(route, swapChain))
         {
             // A contended draw can still supply the native result for this game call.
             target = FrameTimingTarget.Display;
+            if (this.displayDelivered)
+            {
+                // The first delivery owns the only attempt, even if framework admission failed.
+                timing.RecordPoint(FrameTimingSpan.MainAmbiguousRepeat, target);
+                return this.backend?.IsRenderingTerminated == true ? FrameTimingOutcome.Suspended : FrameTimingOutcome.Skipped;
+            }
+
             if (this.pendingDisplayDraw)
+            {
                 this.displayDelivered = true;
+                delivery = FrameTimingSpan.MainDelivery;
+            }
         }
+
+        // A test, foreign chain or call outside native handoff cannot deliver this
+        // publication even if the display check itself must wait for framework admission.
+        timing.RecordPoint(delivery, target == FrameTimingTarget.Unknown ? FrameTimingTarget.Other : target);
 
         // Middleware may hold the device lock needed by Step; waiting here can deadlock.
         // Reject contention before backend initialization, counters, or queued work.
@@ -850,6 +864,8 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
 
             if (!framework.Acquired)
             {
+                if (delivery == FrameTimingSpan.MainDelivery)
+                    timing.RecordPoint(FrameTimingSpan.MainContention, target);
                 admission.End(FrameTimingOutcome.Contended, target);
                 admission = default;
                 return FrameTimingOutcome.Contended;

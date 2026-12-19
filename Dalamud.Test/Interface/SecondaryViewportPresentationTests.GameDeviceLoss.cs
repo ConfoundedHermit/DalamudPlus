@@ -185,14 +185,17 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
-    [Fact]
-    public void ContendedDisplayPresentStillChecksTheNativeDeviceLossResult()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ContendedDisplayPresentChecksTheNativeResultWithoutRetryingTheDraw(bool deviceLost)
     {
         RunOnOwner(() =>
         {
             using var target = new GameTargetFixture();
             using var route = new GameRouteFixture(target);
-            var present = route.InstallDisplayPresent(DXGI.DXGI_ERROR_DEVICE_REMOVED);
+            var status = deviceLost ? DXGI.DXGI_ERROR_DEVICE_REMOVED : 0;
+            var present = route.InstallDisplayPresent(status);
             var checks = 0;
             using var other = new BackendConstructionTests.NativeComObject(18);
             using var device = new BackendConstructionTests.NativeComObject(40);
@@ -213,24 +216,48 @@ public partial class SecondaryViewportPresentationTests
                 try
                 {
                     Assert.True(entered.Wait(Limit));
-                    Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, present(target.SwapChain, 0, DXGI.DXGI_PRESENT_TEST));
-                    Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, present(other.Address, 0, 0));
-                    Assert.Equal(1, checks);
-                    Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, present(target.SwapChain, 0, 0));
-                    Assert.True(target.Backend.IsDeviceLost);
-                    Assert.Equal(2, checks);
+                    if (deviceLost)
+                    {
+                        Assert.Equal(status, present(target.SwapChain, 0, DXGI.DXGI_PRESENT_TEST));
+                        Assert.Equal(status, present(other.Address, 0, 0));
+                        Assert.Equal(1, checks);
+                    }
+
+                    Assert.Equal(status, present(target.SwapChain, 0, 0));
+                    Assert.Equal(deviceLost, target.Backend.IsDeviceLost);
+                    if (deviceLost)
+                        Assert.Equal(2, checks);
                 }
                 finally
                 {
                     release.Set();
                     Assert.True(owner.Join(Limit));
                 }
+
+                if (!deviceLost)
+                    Assert.Equal(status, present(target.SwapChain, 0, 0));
             };
 
             try
             {
-                write(target.Backend, device.Address);
-                route.Present();
+                if (deviceLost)
+                {
+                    write(target.Backend, device.Address);
+                    route.Present();
+                }
+                else
+                {
+                    CaptureOptionalWork(DetailGroup.Synchronization, route.Present);
+                    var records = FrameTimingRecorder.Instance.FrozenCapture!.Summary.Records;
+                    var delivery = Assert.Single(records, row => row.Span == FrameTimingSpan.MainDelivery);
+                    var contention = Assert.Single(records, row => row.Span == FrameTimingSpan.MainContention);
+                    var repeat = Assert.Single(records, row => row.Span == FrameTimingSpan.MainAmbiguousRepeat);
+                    Assert.Equal(delivery.OperationId, contention.OperationId);
+                    Assert.NotEqual(delivery.OperationId, repeat.OperationId);
+                    Assert.DoesNotContain(records, row => row.Span is FrameTimingSpan.MainReadyAttempt or FrameTimingSpan.MainReplay);
+                    Assert.Equal(2, records.Count(row => row.Span == FrameTimingSpan.DxgiNativePresent && row.NativeStatus == 0));
+                }
+
                 Assert.Equal(1, route.NativeCalls);
                 Assert.False(timedOut);
             }

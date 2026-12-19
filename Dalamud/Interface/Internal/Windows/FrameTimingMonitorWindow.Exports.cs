@@ -31,13 +31,13 @@ internal sealed partial class FrameTimingMonitorWindow
         ImGui.TextUnformatted("Sanitized files omit workload, machine and graphics notes, local build timestamps and custom build text. Original IDs are replaced within each file. Your local original and earlier files keep their details."u8);
         ImGui.TextUnformatted("The file keeps the qualification explanation, recorded plugin names, Dalamud version, recognized release tags and Git hashes. A unique revision can identify a private build. Clock frequencies and timing patterns can link runs. Filenames, logs and screenshots can also identify you."u8);
         ImGui.TextUnformatted("For plugin diagnosis, open Contributor probes and select Plugin Draw and Update before starting. Summary with probes off shows cadence and elapsed times without plugin attribution."u8);
-        ImGui.TextUnformatted("Check the Sanitized v1 label, build and plugins in Inspect before sharing. Recipients need an updated Phase 6 reader."u8);
+        ImGui.TextUnformatted("Check the Sanitized v1 label, presentation routes, build and plugins in Inspect before sharing. Recipients need a reader that supports the recorded collector version."u8);
         if (ImGui.Button("Close"u8))
             ImGui.CloseCurrentPopup();
     }
 
     private static void DrawSanitizedDisclosure() =>
-        ImGui.TextWrapped("Sanitized copies omit user notes and replace original IDs. They keep recorded plugin names, the Dalamud version, recognized release tags, Git hashes, qualification and timings. Review the build and plugins before sharing."u8);
+        ImGui.TextWrapped("Sanitized copies omit user notes and replace original IDs. They keep recorded plugin names, presentation routes, the Dalamud version, recognized release tags, Git hashes, qualification and timings. Review the build and plugins before sharing."u8);
 
     private static void DrawSharedPluginNames(FrameTimingDetailProjection? data)
     {
@@ -151,7 +151,7 @@ internal sealed partial class FrameTimingMonitorWindow
         if (!this.controller.IsConvertingInspection)
         {
             DrawSanitizedDisclosure();
-            ImGui.TextWrapped("A unique build or timing pattern can identify a run. Check the copy in Inspect before sharing. Recipients need an updated Phase 6 reader."u8);
+            ImGui.TextWrapped("A unique build or timing pattern can identify a run. Check the copy in Inspect before sharing. Recipients need a reader that supports this collector version."u8);
             var destination = this.conversion ??= this.NewSanitizedDestination();
             if (destination.Draw("Sanitized copy path"u8, sanitize: true))
                 this.controller.ClearConversionResult();

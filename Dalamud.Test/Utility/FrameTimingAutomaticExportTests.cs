@@ -4,6 +4,8 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
+using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Utility.Timing;
 
 using Xunit;
@@ -59,6 +61,45 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
         await WaitForIdleAsync(recorder);
         Assert.Single(this.directory.GetFileSystemInfos());
         Assert.Equal(1, writes);
+    }
+
+    [Fact]
+    public async Task ExhaustedRouteStoragePreservesUncertaintyThroughAutomaticExportAndSharing()
+    {
+        var recorder = this.CreateRecorder();
+        var game = new ReShadeRoute(SwapChainOrder.ReShadeAboveNvPresent, PresentationRoute.Game, RouteReason.NoRuntime,
+                                    Policy: CallbackPolicy.Direct, Capability: ReShadeCapability.Full, Recognized: true,
+                                    NvPresent: NvPresentDetector.DetectionResult.Detected);
+        var late = game with { Route = PresentationRoute.Late, Reason = RouteReason.Ready };
+        recorder.SetRoute(game);
+        Assert.True(recorder.TryStartCapture(Timed, out var error, automaticExportPath: this.Destination), error);
+        for (var i = 1; i <= FrameTimingRoutes.MaximumChanges + 1; i++)
+        {
+            this.clock.SetTick(1000 + i);
+            recorder.SetRoute(i % 2 == 0 ? game : late);
+        }
+
+        this.clock.SetTick(61000);
+        recorder.StopCapture();
+        await WaitForIdleAsync(recorder);
+        Assert.Null(recorder.AutomaticExport!.Error);
+        var token = TestContext.Current.CancellationToken;
+        var (document, digest) = FrameTimingCaptureFile.ReadForInspection(this.Destination, token);
+        var routes = Assert.IsType<FrameTimingRoutes>(document.Capture.Summary.Routes);
+        Assert.Equal(FrameTimingRoutes.MaximumChanges, routes.Changes.Length);
+        Assert.Equal(1000 + FrameTimingRoutes.MaximumChanges, routes.UncertainFromTick);
+        Assert.Equal(game, document.Capture.Options.Settings.Route);
+        Assert.Equal(late, routes.Changes[1].State);
+        var shared = Path.Combine(this.directory.FullName, "shared.frametime");
+        FrameTimingCaptureFile.ConvertToSanitized(this.Destination, digest, shared, token);
+        var copy = FrameTimingCaptureFile.Read(shared, token);
+        var shifted = Assert.IsType<FrameTimingRoutes>(copy.Capture.Summary.Routes);
+        Assert.Equal(game, copy.Capture.Options.Settings.Route);
+        Assert.Equal(1, shifted.Changes[0].Tick);
+        Assert.Equal(2, shifted.Changes[1].Tick);
+        Assert.Equal(1 + FrameTimingRoutes.MaximumChanges, shifted.UncertainFromTick);
+        Assert.True(FrameTimingCaptureComparison.Inspect(shared, token).Metadata.Presentation.Uncertain);
+        Assert.True(FrameTimingCaptureComparison.Inspect(this.Destination, token).Metadata.Presentation.Uncertain);
     }
 
     [Fact]

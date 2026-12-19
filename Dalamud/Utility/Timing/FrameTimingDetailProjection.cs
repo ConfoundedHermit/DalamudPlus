@@ -54,11 +54,13 @@ internal sealed record FrameTimingDetailProjection(
         var start = summary.RetainedFromTick;
         var last = new Dictionary<int, DetailRecord>();
         var open = new List<DetailRecord>();
-        var samples = new Dictionary<(DetailMeasurement, DetailPhase, DetailPass, int, DetailResult), Samples>();
+        var samples = new Dictionary<(DetailMeasurement, DetailPhase, DetailPass, int, DetailResult, FrameTimingSource, FrameTimingRole), Samples>();
         var truncated = false;
         var missingLinks = 0;
         var needQueue = false;
         var needSecondary = false;
+        bool? filterChildren = null;
+        Links? parents = null;
         DetailRecord? callbackDeviceLoss = null;
         for (var i = 0; i < rows.Length; i++)
         {
@@ -104,7 +106,9 @@ internal sealed record FrameTimingDetailProjection(
 
         if (needQueue || needSecondary)
         {
-            var links = new Links(rows, needSecondary, validatedIndex, cancellationToken);
+            var links = parents ?? new Links(rows, needSecondary, validatedIndex, cancellationToken);
+            if (needSecondary)
+                parents = links;
             for (var i = 0; i < rows.Length; i++)
             {
                 if ((i & 1023) == 0)
@@ -141,7 +145,8 @@ internal sealed record FrameTimingDetailProjection(
 
         void Add(DetailMeasurement measurement, in DetailRecord row, long ticks)
         {
-            var key = (measurement, row.Phase, row.Pass, row.Owner, row.Result);
+            var role = row.Role == FrameTimingRole.Draw && summary.Routes != null ? DrawRole(in row) : row.Role;
+            var key = (measurement, row.Phase, row.Pass, row.Owner, row.Result, row.Source, role);
             if (!samples.TryGetValue(key, out var series))
             {
                 if (samples.Count >= MaximumDistributions)
@@ -153,7 +158,34 @@ internal sealed record FrameTimingDetailProjection(
                 samples.Add(key, series = new());
             }
 
-            series.Add(in row, ticks);
+            series.Add(in row, ticks, role);
+        }
+
+        FrameTimingRole DrawRole(in DetailRecord row)
+        {
+            ref readonly var current = ref row;
+            for (var depth = 0; depth < 32; depth++)
+            {
+                if (current.Phase == DetailPhase.OverlayCallback)
+                    return summary.DrawRole(current.Source, current.Link);
+                // Only an admitted invocation enters the renderer. Its callback can predate measurement.
+                if (current.Phase is DetailPhase.MainRender or DetailPhase.MainReplay)
+                    return current.Role;
+
+                // Only children need an index, and only if a rejected callback or missing
+                // parent could make their inherited draw role misleading.
+                filterChildren ??= details.Evicted != 0 || details.Pending != 0 || details.Dropped != 0 ||
+                                   HasUnmatchedDraws(rows, summary, cancellationToken);
+                if (!filterChildren.Value)
+                    return row.Role;
+
+                parents ??= new Links(rows, true, validatedIndex, cancellationToken);
+                if (!parents.TryGetPosition(current.ParentId, out var position))
+                    break;
+                current = ref rows.ItemRef(position);
+            }
+
+            return FrameTimingRole.Unknown;
         }
     }
 
@@ -184,6 +216,24 @@ internal sealed record FrameTimingDetailProjection(
         }
 
         return null;
+    }
+
+    private static bool HasUnmatchedDraws(ImmutableArray<DetailRecord> rows, FrameTimingSummary summary, CancellationToken token)
+    {
+        if (summary.Routes == null)
+            return false;
+
+        for (var i = 0; i < rows.Length; i++)
+        {
+            if ((i & 1023) == 0)
+                token.ThrowIfCancellationRequested();
+            ref readonly var row = ref rows.ItemRef(i);
+            if (row is { Phase: DetailPhase.OverlayCallback, Role: FrameTimingRole.Draw } &&
+                summary.DrawRole(row.Source, row.Link) != FrameTimingRole.Draw)
+                return true;
+        }
+
+        return false;
     }
 
     private static bool IsQueue(in DetailRecord row) =>
@@ -221,11 +271,11 @@ internal sealed record FrameTimingDetailProjection(
         private DetailRecord longest;
         private long maximum;
 
-        public void Add(in DetailRecord row, long value)
+        public void Add(in DetailRecord row, long value, FrameTimingRole role)
         {
             if (this.ticks.Count == 0 || value > this.maximum)
             {
-                this.longest = row;
+                this.longest = row with { Role = role };
                 this.maximum = value;
             }
 
@@ -247,11 +297,11 @@ internal sealed record FrameTimingDetailProjection(
         private readonly Dictionary<long, int> index;
         private readonly Dictionary<long, long> finalized = new(FrameTimingDetails.IdComparer);
 
-        public Links(ImmutableArray<DetailRecord> rows, bool secondary, Dictionary<long, int>? validatedIndex, CancellationToken cancellationToken)
+        public Links(ImmutableArray<DetailRecord> rows, bool fullIndex, Dictionary<long, int>? validatedIndex, CancellationToken cancellationToken)
         {
             this.rows = rows;
-            this.index = validatedIndex ?? new(secondary ? rows.Length : 0, FrameTimingDetails.IdComparer);
-            if (validatedIndex is not null && !secondary)
+            this.index = validatedIndex ?? new(fullIndex ? rows.Length : 0, FrameTimingDetails.IdComparer);
+            if (validatedIndex is not null && !fullIndex)
                 return;
 
             for (var i = 0; i < rows.Length; i++)
@@ -260,7 +310,7 @@ internal sealed record FrameTimingDetailProjection(
                     cancellationToken.ThrowIfCancellationRequested();
 
                 ref readonly var row = ref rows.ItemRef(i);
-                if (!secondary && row.Phase is not (DetailPhase.EnqueueBefore or DetailPhase.EnqueueAfter or DetailPhase.RetireRequest))
+                if (!fullIndex && row.Phase is not (DetailPhase.EnqueueBefore or DetailPhase.EnqueueAfter or DetailPhase.RetireRequest))
                     continue;
 
                 if (row.Phase == DetailPhase.UiFinalize && row.ParentId != 0 && row.Result == DetailResult.Completed)
@@ -270,6 +320,8 @@ internal sealed record FrameTimingDetailProjection(
                     this.index.Add(row.Id, i);
             }
         }
+
+        public bool TryGetPosition(long id, out int position) => this.index.TryGetValue(id, out position);
 
         public long? FindOrigin(in DetailRecord row, out DetailMeasurement measurement)
         {

@@ -88,11 +88,12 @@ internal sealed class DetailBuffer(
     /// <param name="detached">Whether to leave the thread's current parent unchanged.</param>
     /// <param name="plugin">The plugin load to resolve in the capture's owner table.</param>
     /// <param name="snapshot">The snapshot being replayed, if any.</param>
+    /// <param name="role">The callback's role at admission, inherited together with its source.</param>
     /// <returns>A scope for reporting the return, or an inactive scope if entry failed.</returns>
     internal DetailScope Begin(
         DetailPhase phase, DetailPass pass = default, int ordinal = -1, int layer = -1, uint target = 0,
         long link = 0, FrameTimingSource source = default, bool detached = false,
-        DetailOwner plugin = default, FrameTimingSnapshot snapshot = default)
+        DetailOwner plugin = default, FrameTimingSnapshot snapshot = default, FrameTimingRole role = default)
     {
         if (!this.TryPin(out var storage))
             return default;
@@ -114,11 +115,18 @@ internal sealed class DetailBuffer(
             var snapshotId = phase == DetailPhase.MainReplay
                                  ? snapshot.SessionId == this.SessionId && snapshot.RenderedTick <= tick ? snapshot.Id : 0
                                  : nested && phase != DetailPhase.Step ? ancestor.SnapshotId : 0;
+
+            // A linked replay has its own admission evidence, even when its parent predates the capture.
+            if (nested && source == FrameTimingSource.None && (phase != DetailPhase.MainReplay || link == 0))
+            {
+                source = ancestor.Source;
+                role = ancestor.Role;
+            }
+
             ref var slot = ref storage[index];
             slot.Entry = new(
                 id, nested ? parent.Id : 0, nested ? ancestor.RootId : id, tick, 0, snapshotId, link,
-                Environment.CurrentManagedThreadId, 0, target, ordinal, layer, owner, 0, 0, phase,
-                nested && source == FrameTimingSource.None ? ancestor.Source : source, pass, DetailResult.Unknown);
+                Environment.CurrentManagedThreadId, 0, target, ordinal, layer, owner, 0, 0, phase, source, pass, DetailResult.Unknown, role);
             slot.Publication = 0;
             slot.PublishedSnapshot = 0;
             Volatile.Write(ref slot.State, id);

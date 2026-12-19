@@ -337,6 +337,9 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     /// </summary>
     public HWND WindowHandle { get; }
 
+    /// <summary>Gets a value indicating whether this renderer captures callbacks during Step.</summary>
+    internal bool CaptureCallbacks => this.forceGameThreadCallbackCapture;
+
     /// <summary>Gets the current shared protection state without changing it, or null if unavailable.</summary>
     internal bool? MultithreadProtected =>
         this.deviceMultithread.IsEmpty() ? null : (bool)this.deviceMultithread.Get()->GetMultithreadProtected();
@@ -362,7 +365,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     public FrameTimingOutcome Step(FrameTimingProbe probe) => this.MeasureStep(probe.Begin(FrameTimingSpan.Step));
 
     /// <inheritdoc/>
-    public void Render() => this.RenderGameFrame();
+    public void Render() => this.MeasureRender(FrameTimingRecorder.Instance.Begin(FrameTimingSpan.MainRender, out _));
 
     /// <inheritdoc/>
     public FrameTimingOutcome Render(FrameTimingProbe probe) => this.MeasureRender(probe.Begin(FrameTimingSpan.MainRender));
@@ -484,12 +487,13 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     }
 #endif
 
-    /// <summary>Draws once with an independent timing span and returns the outcome to the game route.</summary>
+    /// <summary>Draws once under the callback that admitted this publication.</summary>
+    /// <param name="timing">The active game or presentation callback.</param>
     /// <param name="admission">Optional event reservation to consume inside the snapshot reader.</param>
     /// <param name="generation">Game generation assigned to this publication.</param>
     /// <returns>The outcome of this draw attempt.</returns>
-    internal FrameTimingOutcome RenderGameFrame(ReShadeEventAdmission? admission = null, int generation = 0) =>
-        this.MeasureRender(FrameTimingRecorder.Instance.Begin(FrameTimingSpan.MainRender, out _), admission, generation);
+    internal FrameTimingOutcome RenderGameFrame(FrameTimingProbe timing, ReShadeEventAdmission? admission, int generation) =>
+        this.MeasureRender(timing.Begin(FrameTimingSpan.MainRender), admission, generation);
 
     /// <summary>Releases an unpublished backend and restores the caller's current contexts on the owner thread.</summary>
     internal void DisposeUnpublished()

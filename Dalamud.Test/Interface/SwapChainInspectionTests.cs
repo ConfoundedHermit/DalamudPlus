@@ -33,6 +33,9 @@ public class SwapChainInspectionTests
             Assert.Equal(!nvidia, result.DisplayMethodsVerified);
             Assert.Equal(proxy.GetSlot(8), result.GameMethods.Present);
             Assert.Equal(proxy.GetSlot(13), result.GameMethods.ResizeBuffers);
+            Assert.Equal(("ReShade", "ReShade"), result.GameOwners);
+            Assert.Equal(nvidia ? null : "dxgi.dll", result.SystemOwners.Present);
+            Assert.Equal(nvidia ? null : "dxgi.dll", result.SystemOwners.ResizeBuffers);
             Assert.Equal(nvidia ? 0 : terminal.GetSlot(8), result.TerminalMethods.Present);
             Assert.Equal(nvidia ? 0 : terminal.GetSlot(13), result.TerminalMethods.ResizeBuffers);
             Assert.Equal(!nvidia, result.IsDirectReShadeMethod(proxy.GetSlot(8)));
@@ -72,6 +75,8 @@ public class SwapChainInspectionTests
         Assert.False(result.ReShadeRecognized);
         Assert.False(result.GameMethods.Verified);
         Assert.False(result.TerminalMethods.Verified);
+        Assert.Null(result.GameOwners.Present);
+        Assert.Null(result.GameOwners.ResizeBuffers);
         Assert.Equal(0, nvidia.Queries);
         Assert.Equal(0, proxy.Queries);
     }
@@ -91,6 +96,7 @@ public class SwapChainInspectionTests
         Assert.Equal(SwapChainOrder.Unknown, result.Order);
         Assert.False(result.GameMethods.Verified);
         Assert.False(result.TerminalMethods.Verified);
+        Assert.Equal(("NvPresent64.dll", "ReShade"), result.GameOwners);
         Assert.Equal(0, terminal.Queries);
     }
 

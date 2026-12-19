@@ -64,6 +64,12 @@ internal sealed unsafe class SwapChainInspection : IDisposable
     /// <summary>Gets the verified system method pair. No NvPresent methods are returned.</summary>
     internal SwapChainMethods TerminalMethods { get; private set; }
 
+    /// <summary>Gets the observed game-facing method owners, even when one slot is intercepted.</summary>
+    internal (string? Present, string? ResizeBuffers) GameOwners { get; private set; }
+
+    /// <summary>Gets the method owners on a system terminal, if reached. NVIDIA slots are never inspected.</summary>
+    internal (string? Present, string? ResizeBuffers) SystemOwners { get; private set; }
+
     /// <summary>Gets a value indicating whether both sides of a retained display path have verified methods.</summary>
     internal bool DisplayMethodsVerified =>
         this.Order == SwapChainOrder.ReShadeAboveSystem && this.TraversalDepth == 1 &&
@@ -172,8 +178,14 @@ internal sealed unsafe class SwapChainInspection : IDisposable
             // Continue safe proxy discovery for NvPresent detection even when a display slot is intercepted.
             var present = table[8];
             var resize = table[13];
-            var methods = present != resize && this.Owner(chain, present).Module == module &&
-                          this.Owner(chain, resize).Module == module &&
+            var presentOwner = this.Owner(chain, present);
+            var resizeOwner = this.Owner(chain, resize);
+            if (this.TraversalDepth == 0)
+                this.GameOwners = (Name(presentOwner), Name(resizeOwner));
+            if (system)
+                this.SystemOwners = (Name(presentOwner), Name(resizeOwner));
+
+            var methods = present != resize && presentOwner.Module == module && resizeOwner.Module == module &&
                           SwapChainMethods.IsDirect(present) && SwapChainMethods.IsDirect(resize)
                               ? new SwapChainMethods(table, present, resize)
                               : default;
@@ -208,6 +220,9 @@ internal sealed unsafe class SwapChainInspection : IDisposable
             chain = this.inner.Get();
             this.TraversalDepth++;
         }
+
+        string? Name((nint Module, string? Path) owner) =>
+            owner.Module != 0 && owner.Module == this.reShadeModule ? "ReShade" : Path.GetFileName(owner.Path);
     }
 
     private (nint Module, string? Path) Owner(IDXGISwapChain* chain, nint address)

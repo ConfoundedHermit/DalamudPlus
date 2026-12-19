@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Threading;
 
@@ -31,16 +32,18 @@ internal static class FrameTimingCaptureSummary
     /// <param name="cadenceReadValidated">Whether cadence remains verifiable even if other records are uncertain.</param>
     /// <param name="cadenceUncertainFromTick">The legacy uncertainty bound shared by all cadence sources, if present.</param>
     /// <param name="cadenceUncertainty">Per-source bounds that override the shared bound for the listed sources.</param>
+    /// <param name="routes">Measured route history, when recorded by this collector.</param>
     /// <returns>A final summary of the records wholly within the measured range, their coverage and outstanding operations.</returns>
     internal static FrameTimingSummary Create(
         long sessionId, long startTick, long cutoffTick, long clockFrequency, int capacity, long droppedRecords,
         int unreadRecords, bool readValidated, FrameTimingRecord[] records,
         ImmutableArray<FrameTimingRecordLoss> nonCadenceLosses = default,
         ImmutableArray<FrameTimingCaptureCadenceLoss> cadenceLosses = default, bool cadenceReadValidated = false,
-        long? cadenceUncertainFromTick = null, ImmutableArray<FrameTimingCadenceBound> cadenceUncertainty = default) =>
+        long? cadenceUncertainFromTick = null, ImmutableArray<FrameTimingCadenceBound> cadenceUncertainty = default,
+        FrameTimingRoutes? routes = null) =>
         CreateOwned(
             sessionId, startTick, cutoffTick, clockFrequency, capacity, droppedRecords, unreadRecords, readValidated, records.AsSpan().ToArray(),
-            nonCadenceLosses, cadenceLosses, cadenceReadValidated, cadenceUncertainFromTick, cadenceUncertainty, CancellationToken.None);
+            nonCadenceLosses, cadenceLosses, cadenceReadValidated, cadenceUncertainFromTick, cadenceUncertainty, CancellationToken.None, routes: routes);
 
     /// <summary>Builds a frozen summary using an array owned by the freeze or import worker.</summary>
     /// <param name="sessionId">The recording session that supplied the capture.</param>
@@ -60,6 +63,7 @@ internal static class FrameTimingCaptureSummary
     /// <param name="cancellationToken">Cancels processing of the capture.</param>
     /// <param name="hasReplayEvidence">Whether the collector recorded renderer outcomes for individual replay entries.</param>
     /// <param name="completionReadValidated">Whether return evidence can be validated despite pending cadence entries.</param>
+    /// <param name="routes">Measured route history, when recorded by this collector.</param>
     /// <returns>A final summary of the records wholly within the measured range, their coverage and outstanding operations.</returns>
     internal static FrameTimingSummary CreateOwned(
         long sessionId, long startTick, long cutoffTick, long clockFrequency, int capacity, long droppedRecords,
@@ -67,7 +71,8 @@ internal static class FrameTimingCaptureSummary
         ImmutableArray<FrameTimingRecordLoss> nonCadenceLosses = default,
         ImmutableArray<FrameTimingCaptureCadenceLoss> cadenceLosses = default, bool cadenceReadValidated = false,
         long? cadenceUncertainFromTick = null, ImmutableArray<FrameTimingCadenceBound> cadenceUncertainty = default,
-        CancellationToken cancellationToken = default, bool hasReplayEvidence = true, bool completionReadValidated = false)
+        CancellationToken cancellationToken = default, bool hasReplayEvidence = true, bool completionReadValidated = false,
+        FrameTimingRoutes? routes = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (cadenceLosses.IsDefault)
@@ -100,7 +105,7 @@ internal static class FrameTimingCaptureSummary
         var cadence = BuildCadence(
             retained, cutoffTick, startTick, cadenceReadValidated, cadenceReadValidated,
             cadenceReadValidated && cutoffTick > startTick, cadenceLosses.AsSpan(), cadenceUncertainFromTick, cadenceUncertainty.AsSpan(),
-            cancellationToken);
+            cancellationToken, routes);
         var recovery = FrameTimingRecovery.Create(retained, cutoffTick, clockFrequency, complete, completionReadValidated,
                                                   nonCadenceLosses, hasReplayEvidence, cancellationToken);
         return new(
@@ -108,6 +113,7 @@ internal static class FrameTimingCaptureSummary
             complete, FrameTimingHistory.TakeOwnership(records, cancellationToken), cadence)
         {
             ClockFrequency = clockFrequency,
+            Routes = routes,
             Recovery = recovery,
             IsFinal = true,
             ReadValidated = readValidated,
@@ -145,25 +151,28 @@ internal static class FrameTimingCaptureSummary
     /// <param name="losses">Inclusive bounds for lost entries by source.</param>
     /// <param name="legacyUncertainFromTick">The first tick of uncertainty shared by all sources, if present.</param>
     /// <param name="uncertainty">Source-specific overrides for the first uncertain tick.</param>
+    /// <param name="routes">Measured route history, when recorded by this collector.</param>
     /// <returns>Observed entries, confirmed intervals and coverage for each callback source.</returns>
     /// <remarks>A lost entry at either endpoint breaks adjacency.</remarks>
     internal static ImmutableArray<FrameTimingCadence> BuildCadence(
         ReadOnlySpan<FrameTimingRecord> records, long cutoff, long retainedFrom, bool canEstablishAdjacency,
         bool readValidated, bool readComplete, ReadOnlySpan<FrameTimingCaptureCadenceLoss> losses, long? legacyUncertainFromTick = null,
-        ReadOnlySpan<FrameTimingCadenceBound> uncertainty = default) =>
+        ReadOnlySpan<FrameTimingCadenceBound> uncertainty = default, FrameTimingRoutes? routes = null) =>
         BuildCadence(
             records, cutoff, retainedFrom, canEstablishAdjacency, readValidated, readComplete, losses, legacyUncertainFromTick,
-            uncertainty, CancellationToken.None);
+            uncertainty, CancellationToken.None, routes);
 
     private static ImmutableArray<FrameTimingCadence> BuildCadence(
         ReadOnlySpan<FrameTimingRecord> records, long cutoff, long retainedFrom, bool canEstablishAdjacency,
         bool readValidated, bool readComplete, ReadOnlySpan<FrameTimingCaptureCadenceLoss> losses, long? legacyUncertainFromTick,
-        ReadOnlySpan<FrameTimingCadenceBound> uncertainty, CancellationToken cancellationToken)
+        ReadOnlySpan<FrameTimingCadenceBound> uncertainty, CancellationToken cancellationToken, FrameTimingRoutes? routes)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var cadence = ImmutableArray.CreateBuilder<FrameTimingCadence>(Sources.Length - 1);
         Span<int> entryCounts = stackalloc int[(int)Sources[^1] + 1];
         entryCounts.Clear();
+        Dictionary<long, FrameTimingRole>? decisions = null;
+        var hasAttribution = routes is { Changes.IsEmpty: false } or { UncertainFromTick: not null };
         for (var i = 0; i < records.Length; i++)
         {
             if ((i & CancellationCheckMask) == 0)
@@ -175,6 +184,43 @@ internal static class FrameTimingCaptureSummary
 
             if (record.Kind == FrameTimingRecordKind.Cadence && (int)record.Source < entryCounts.Length)
                 entryCounts[(int)record.Source]++;
+
+            if (routes is null || record.Role == FrameTimingRole.Unknown)
+                continue;
+
+            hasAttribution = true;
+            if (record is { Role: FrameTimingRole.Draw, Kind: FrameTimingRecordKind.Point,
+                            Span: FrameTimingSpan.MainDelivery or FrameTimingSpan.MainDuplicate or
+                                  FrameTimingSpan.MainAmbiguousRepeat or FrameTimingSpan.MainRejected })
+            {
+                decisions ??= new();
+                decisions[record.OperationId] = record switch
+                {
+                    { Target: FrameTimingTarget.Unknown } => FrameTimingRole.Unknown,
+                    { Span: FrameTimingSpan.MainDelivery, Target: FrameTimingTarget.Display } => FrameTimingRole.Draw,
+                    _ => FrameTimingRole.Excluded,
+                };
+            }
+        }
+
+        // Distribute entries in one pass, independent of the number of listeners that fired.
+        var bySource = new ImmutableArray<FrameTimingRecord>.Builder?[entryCounts.Length];
+        for (var i = 1; i < entryCounts.Length; i++)
+        {
+            if (entryCounts[i] > 0)
+                bySource[i] = ImmutableArray.CreateBuilder<FrameTimingRecord>(entryCounts[i]);
+        }
+
+        for (var i = 0; i < records.Length; i++)
+        {
+            if ((i & CancellationCheckMask) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
+
+            ref readonly var record = ref records[i];
+            if (record.StartTick >= cutoff)
+                break;
+            if (record.Kind == FrameTimingRecordKind.Cadence && (int)record.Source < bySource.Length)
+                bySource[(int)record.Source]?.Add(record);
         }
 
         foreach (var source in Sources)
@@ -187,21 +233,6 @@ internal static class FrameTimingCaptureSummary
             {
                 if (bound.Source == source)
                     uncertainFromTick = bound.FromTick;
-            }
-
-            var entryCount = entryCounts[(int)source];
-            var entries = ImmutableArray.CreateBuilder<FrameTimingRecord>(entryCount);
-            if (entryCount > 0)
-            {
-                for (var i = 0; i < records.Length; i++)
-                {
-                    if ((i & CancellationCheckMask) == 0)
-                        cancellationToken.ThrowIfCancellationRequested();
-
-                    ref readonly var record = ref records[i];
-                    if (record.Kind == FrameTimingRecordKind.Cadence && record.Source == source && record.StartTick < cutoff)
-                        entries.Add(record);
-                }
             }
 
             var lossRanges = ImmutableArray<FrameTimingInterval>.Empty;
@@ -224,35 +255,15 @@ internal static class FrameTimingCaptureSummary
                 lossRanges = sourceLosses.ToImmutable();
             }
 
-            var intervals = ImmutableArray.CreateBuilder<FrameTimingInterval>(canEstablishAdjacency ? Math.Max(0, entryCount - 1) : 0);
-            if (canEstablishAdjacency)
+            var rawEntries = bySource[(int)source]?.MoveToImmutable() ?? [];
+            var intervals = BuildIntervals(rawEntries, lossRanges, uncertainFromTick, canEstablishAdjacency, cancellationToken);
+            var matched = hasAttribution && routes is not null && source >= FrameTimingSource.DxgiPresent
+                              ? FrameTimingMatchedCadence.Create(source, rawEntries, decisions, routes, lossRanges, uncertainFromTick,
+                                                                canEstablishAdjacency, cancellationToken)
+                              : null;
+            cadence.Add(new(source, readComplete && uncertainFromTick is null && lossRanges.IsEmpty, rawEntries, intervals)
             {
-                var nextLoss = 0;
-                for (var i = 1; i < entries.Count; i++)
-                {
-                    if ((i & CancellationCheckMask) == 0)
-                        cancellationToken.ThrowIfCancellationRequested();
-
-                    var previousTick = entries[i - 1].StartTick;
-                    var currentTick = entries[i].StartTick;
-                    if (currentTick >= uncertainFromTick)
-                        break;
-
-                    while (nextLoss < lossRanges.Length && lossRanges[nextLoss].EndTick < previousTick)
-                    {
-                        if ((nextLoss & CancellationCheckMask) == 0)
-                            cancellationToken.ThrowIfCancellationRequested();
-
-                        nextLoss++;
-                    }
-
-                    if (nextLoss == lossRanges.Length || lossRanges[nextLoss].StartTick > currentTick)
-                        intervals.Add(new(previousTick, currentTick));
-                }
-            }
-
-            cadence.Add(new(source, readComplete && uncertainFromTick is null && lossRanges.IsEmpty, entries.MoveToImmutable(), intervals.DrainToImmutable())
-            {
+                Matched = matched,
                 ReadValidated = readValidated,
                 UncertainFromTick = uncertainFromTick,
                 LossRanges = lossRanges,
@@ -261,5 +272,56 @@ internal static class FrameTimingCaptureSummary
 
         cancellationToken.ThrowIfCancellationRequested();
         return cadence.MoveToImmutable();
+    }
+
+    /// <summary>Builds intervals only within a single uninterrupted active period and outside known losses.</summary>
+    /// <param name="entries">Time-ordered raw callbacks or matched deliveries.</param>
+    /// <param name="losses">Ordered inclusive bounds on lost entries.</param>
+    /// <param name="uncertainFromTick">The first tick of unresolved cadence.</param>
+    /// <param name="canEstablishAdjacency">Whether the read can establish consecutive entries.</param>
+    /// <param name="cancellationToken">Cancels the scan.</param>
+    /// <param name="periods">Half-open active periods, or a default array for continuous cadence.</param>
+    /// <returns>The confirmed adjacent intervals.</returns>
+    internal static ImmutableArray<FrameTimingInterval> BuildIntervals(
+        ImmutableArray<FrameTimingRecord> entries, ImmutableArray<FrameTimingInterval> losses, long? uncertainFromTick,
+        bool canEstablishAdjacency, CancellationToken cancellationToken, ImmutableArray<FrameTimingInterval> periods = default)
+    {
+        if (!canEstablishAdjacency || entries.Length < 2)
+            return [];
+
+        var intervals = ImmutableArray.CreateBuilder<FrameTimingInterval>(entries.Length - 1);
+        var nextLoss = 0;
+        var period = 0;
+        for (var i = 1; i < entries.Length; i++)
+        {
+            if ((i & CancellationCheckMask) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
+
+            var previousTick = entries.ItemRef(i - 1).StartTick;
+            var currentTick = entries.ItemRef(i).StartTick;
+            if (currentTick >= uncertainFromTick)
+                break;
+
+            if (!periods.IsDefault)
+            {
+                while (period < periods.Length && periods[period].EndTick <= currentTick)
+                    period++;
+                if (period == periods.Length || periods[period].StartTick > previousTick)
+                    continue;
+            }
+
+            while (nextLoss < losses.Length && losses[nextLoss].EndTick < previousTick)
+            {
+                if ((nextLoss & CancellationCheckMask) == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                nextLoss++;
+            }
+
+            if (nextLoss == losses.Length || losses[nextLoss].StartTick > currentTick)
+                intervals.Add(new(previousTick, currentTick));
+        }
+
+        return intervals.DrainToImmutable();
     }
 }

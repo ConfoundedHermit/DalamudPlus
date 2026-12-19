@@ -26,7 +26,7 @@ public sealed class FrameTimingDetailFileTests : IDisposable
         var document = FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken);
         var actual = Assert.IsType<FrameTimingDetails>(document.Capture.Details);
         var expected = capture.Details!;
-        Assert.Equal(5, document.CollectorVersion);
+        Assert.Equal(7, document.CollectorVersion);
         Assert.False(document.HasReducedCollectorValidation);
         Assert.Equal(capture.Options, document.Capture.Options);
         Assert.Equal<DetailOwner>(expected.Owners, actual.Owners);
@@ -41,7 +41,7 @@ public sealed class FrameTimingDetailFileTests : IDisposable
 
         var lines = File.ReadAllLines(path);
         var fullBlockBytes = Encoding.UTF8.GetByteCount(lines[^2]) + 2;
-        Assert.Equal(62812, fullBlockBytes);
+        Assert.Equal(63492, fullBlockBytes);
         Assert.All(lines, line => Assert.InRange(line.Length, 1, 64 * 1024));
         const long maximumSummaryBytes = 403L * 1024 * 1024;
         var maximumBlocks = (DetailBuffer.Capacity + 511) / 512;
@@ -60,7 +60,7 @@ public sealed class FrameTimingDetailFileTests : IDisposable
         var capture = new FrameTimingFrozenCapture(
             fixture.Options with { Details = default }, fixture.StopReason, summary, fixture.ArmedTick, [], true);
         var lines = File.ReadAllLines(this.Write(capture));
-        lines[1] = lines[1].Replace("\"collectorVersion\":5", "\"collectorVersion\":4", StringComparison.Ordinal);
+        lines[1] = lines[1].Replace("\"collectorVersion\":7", "\"collectorVersion\":4", StringComparison.Ordinal);
         var document = Read(lines);
         Assert.Equal(4, document.CollectorVersion);
         Assert.False(document.HasReducedCollectorValidation);
@@ -99,7 +99,7 @@ public sealed class FrameTimingDetailFileTests : IDisposable
         Assert.Throws<InvalidDataException>(() => Read([.. lines, lines[^1]]));
         Assert.Throws<InvalidDataException>(() => Read([.. lines[..^1], lines[^1][..^4]]));
         Assert.Throws<InvalidDataException>(() => Read([.. lines[..^1], lines[^1].Insert(1, "?").Remove(2, 1)]));
-        lines[1] = lines[1].Replace("\"collectorVersion\":5", "\"collectorVersion\":4", StringComparison.Ordinal);
+        lines[1] = lines[1].Replace("\"collectorVersion\":7", "\"collectorVersion\":4", StringComparison.Ordinal);
         Assert.Throws<InvalidDataException>(() => Read(lines));
     }
 

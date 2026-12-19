@@ -373,13 +373,14 @@ internal readonly record struct DetailOwner(string Label, long Generation)
 /// <remarks>
 /// Parent and root describe synchronous nesting. Link identifies a submission, or the corresponding
 /// Summary invocation for callback roots and renderer entries. Zero denotes an unknown identity.
+/// Source and role identify the enclosing callback at entry, even if its return uses a different route.
 /// Owner is one-based, with 0 unknown, -1 ambiguous, -2 unmapped and -3 unloaded. Ordinal and
 /// layer are -1 when unknown. Value and Count are phase-specific results of completed operations.
 /// </remarks>
 internal readonly record struct DetailRecord(
     long Id, long ParentId, long RootId, long StartTick, long EndTick, long SnapshotId, long Link,
     int ThreadId, int EndThreadId, uint Target, int Ordinal, int Layer, int Owner, int Value, int Count,
-    DetailPhase Phase, FrameTimingSource Source, DetailPass Pass, DetailResult Result);
+    DetailPhase Phase, FrameTimingSource Source, DetailPass Pass, DetailResult Result, FrameTimingRole Role = default);
 
 /// <summary>The retained detail window. A pending write can hide a return, unlike an evicted completed pair.</summary>
 internal sealed record FrameTimingDetails(

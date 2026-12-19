@@ -802,7 +802,7 @@ public partial class SecondaryViewportPresentationTests
         private readonly nint swapChain;
         private readonly bool comInitialized;
 
-        public BackendFixture(TestWindow? borrowedWindow = null)
+        public BackendFixture(TestWindow? borrowedWindow = null, Action<ImFontAtlasPtr>? configureFonts = null)
         {
             stage = "loading native bindings";
             PrepareNativeLibraries();
@@ -826,6 +826,7 @@ public partial class SecondaryViewportPresentationTests
             ImGuizmo.SetImGuiContext(guiContext);
             ImGui.GetIO().ConfigFlags |= ImGuiConfigFlags.ViewportsEnable;
             ImGui.GetIO().BackendFlags |= ImGuiBackendFlags.PlatformHasViewports | ImGuiBackendFlags.RendererHasViewports;
+            configureFonts?.Invoke(ImGui.GetIO().Fonts);
             ImGui.GetIO().Fonts.Build();
             var rendererConstructor = typeof(Dx11Renderer).GetConstructors()[0];
             var adapter = new DynamicMethod("CreatePresentationTestRenderer", typeof(Dx11Renderer), [typeof(nint), typeof(nint), typeof(nint)], typeof(SecondaryViewportPresentationTests), true);

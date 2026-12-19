@@ -29,7 +29,7 @@ namespace Dalamud.Interface.Textures.Internal;
 /// <summary>Service responsible for loading and disposing ImGui texture wraps.</summary>
 [ServiceManager.EarlyLoadedService]
 internal sealed partial class TextureManager
-    : IInternalDisposableService,
+    : IInternalAsyncDisposableService,
       ITextureProvider,
       ITextureSubstitutionProvider,
       ITextureReadbackProvider
@@ -55,6 +55,8 @@ internal sealed partial class TextureManager
     private readonly InterfaceManager interfaceManager = Service<InterfaceManager>.Get();
 
     private readonly CancellationTokenSource disposeCts = new();
+    private TaskCompletionSource? renderDrained;
+    private int activeRenderOperations;
 
     private DynamicPriorityQueueLoader? dynamicPriorityTextureLoader;
     private SharedTextureManager? sharedTextureManager;
@@ -109,14 +111,26 @@ internal sealed partial class TextureManager
     }
 
     /// <inheritdoc/>
-    void IInternalDisposableService.DisposeService()
+    async Task IInternalAsyncDisposableService.DisposeServiceAsync()
     {
-        if (this.disposeCts.IsCancellationRequested)
-            return;
+        lock (this.disposeCts)
+        {
+            if (this.renderDrained is not null)
+                return;
 
+            this.renderDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (this.activeRenderOperations == 0)
+                this.renderDrained.SetResult();
+        }
+
+        // A loader worker can be waiting on the last missed Present. Stop both queues before
+        // joining workers and let already admitted draws restore their caller's state.
+        this.interfaceManager.CloseRenderQueues();
         this.disposeCts.Cancel();
 
-        Interlocked.Exchange(ref this.dynamicPriorityTextureLoader, null)?.Dispose();
+        if (Interlocked.Exchange(ref this.dynamicPriorityTextureLoader, null) is { } loader)
+            await Task.Run(loader.Dispose).ConfigureAwait(false);
+        await this.renderDrained.Task.ConfigureAwait(false);
         Interlocked.Exchange(ref this.simpleDrawer, null)?.Dispose();
         Interlocked.Exchange(ref this.sharedTextureManager, null)?.Dispose();
         Interlocked.Exchange(ref this.wicManager, null)?.Dispose();
@@ -319,6 +333,7 @@ internal sealed partial class TextureManager
     {
         { IsDeviceLost: true } => new("The texture rendering device was lost."),
         { IsTargetIncompatible: true } => new("The current target is incompatible with the texture rendering device."),
+        { IsRenderingTerminated: true } => new("The renderer stopped after an interrupted frame."),
         _ => null,
     };
 
@@ -327,6 +342,22 @@ internal sealed partial class TextureManager
     {
         if (GetRenderDeviceError(this.interfaceManager.Backend) is { } error)
             throw error;
+    }
+
+    /// <summary>Retains the device and drawer for one synchronous operation, including conversion setup.</summary>
+    /// <param name="cancellationToken">The request's cancellation token.</param>
+    /// <returns>A scope to release before waiting for presentation.</returns>
+    internal RenderOperation EnterRenderOperation(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        this.CheckRenderDevice();
+        lock (this.disposeCts)
+        {
+            this.interfaceManager.RenderQueueShutdown.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(this.renderDrained is not null, this);
+            this.activeRenderOperations++;
+            return new(this);
+        }
     }
 
     /// <summary>Propagates an offscreen device check before a plugin can catch the draw failure.</summary>
@@ -429,34 +460,39 @@ internal sealed partial class TextureManager
 
     private void ReleaseUnmanagedResources() => this.device.Reset();
 
-    /// <summary>Runs the action inline for the presentation owner, otherwise queues it before rendering.</summary>
-    /// <param name="action">The action to run.</param>
-    private async Task RunDuringPresent(Action action)
-    {
-        this.CheckRenderDevice();
-        if (this.interfaceManager.IsCurrentThreadInPresent)
+    private Task RunDuringPresent(Action action, CancellationToken cancellationToken = default) =>
+        this.RunDuringPresent(() =>
+        {
             action();
-        else
-            await this.interfaceManager.RunBeforeImGuiRender(() =>
-            {
-                this.CheckRenderDevice();
-                action();
-            });
+            return true;
+        }, cancellationToken);
+
+    private async Task<T> RunDuringPresent<T>(Func<T> func, CancellationToken cancellationToken = default)
+    {
+        if (this.interfaceManager.IsCurrentThreadInPresent)
+            return Execute();
+
+        this.CheckRenderDevice();
+        return await this.interfaceManager.RunBeforeImGuiRender(Execute, cancellationToken).ConfigureAwait(false);
+
+        T Execute()
+        {
+            using var operation = this.EnterRenderOperation(cancellationToken);
+            return func();
+        }
     }
 
-    /// <summary>Runs the function inline for the presentation owner, otherwise queues it before rendering.</summary>
-    /// <typeparam name="T">The type of the return value.</typeparam>
-    /// <param name="func">The function to run.</param>
-    /// <returns>The return value from the function.</returns>
-    private async Task<T> RunDuringPresent<T>(Func<T> func)
+    /// <summary>Protects active texture work without holding an admission lock across GPU calls.</summary>
+    internal readonly ref struct RenderOperation(TextureManager owner)
     {
-        this.CheckRenderDevice();
-        if (this.interfaceManager.IsCurrentThreadInPresent)
-            return func();
-        return await this.interfaceManager.RunBeforeImGuiRender(() =>
+        /// <summary>Releases the resources for shutdown after the last operation returns.</summary>
+        public void Dispose()
         {
-            this.CheckRenderDevice();
-            return func();
-        });
+            lock (owner.disposeCts)
+            {
+                if (--owner.activeRenderOperations == 0)
+                    owner.renderDrained?.SetResult();
+            }
+        }
     }
 }

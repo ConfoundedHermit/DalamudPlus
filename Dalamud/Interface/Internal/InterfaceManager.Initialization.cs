@@ -50,6 +50,7 @@ internal partial class InterfaceManager
                 candidate.PostCopy += this.PostImGuiCopy;
                 candidate.RendererDeviceLost += this.OnRendererDeviceLost;
                 candidate.TargetIncompatible += this.OnTargetIncompatible;
+                candidate.FrameInterrupted += this.OnFrameInterrupted;
             }
 
             var scene = Service<InterfaceManagerWithScene>.GetAsync();
@@ -96,6 +97,7 @@ internal partial class InterfaceManager
                 candidate.PostCopy -= this.PostImGuiCopy;
                 candidate.RendererDeviceLost -= this.OnRendererDeviceLost;
                 candidate.TargetIncompatible -= this.OnTargetIncompatible;
+                candidate.FrameInterrupted -= this.OnFrameInterrupted;
 
                 // Dispose synchronously on the thread that created the native window and contexts.
                 Cleanup(this.assertHandler.Shutdown);

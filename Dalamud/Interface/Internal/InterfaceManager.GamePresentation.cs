@@ -83,7 +83,7 @@ internal unsafe partial class InterfaceManager
         if (this.isInitializingBackend || this.backendInitializationFailed || !this.IsGameFrameCurrent(generation))
             return null;
 
-        if (this.backend is Dx11Win32Backend terminal && (terminal.IsDeviceLost || terminal.IsTargetIncompatible))
+        if (this.backend is Dx11Win32Backend { IsRenderingTerminated: true } terminal)
             return this.getResizingChain() == kernel ? terminal : null;
 
         var target = this.getGameTarget();
@@ -106,7 +106,7 @@ internal unsafe partial class InterfaceManager
             using var replacement = backend.BeginResize();
             backend.OnPreResize();
             if (this.IsGameFrameCurrent(generation) && this.getGameTarget() == target &&
-                (backend.TryUpdateGameTarget(chain, texture) || backend.IsTargetIncompatible || backend.IsDeviceLost))
+                (backend.TryUpdateGameTarget(chain, texture) || backend.IsRenderingTerminated))
                 return backend;
 
             return null;
@@ -195,28 +195,42 @@ internal unsafe partial class InterfaceManager
         finally
         {
             if (outer)
-            {
-                if (returned && this.pendingDisplayDraw && !this.displayDelivered && this.IsGameFrameCurrent(generation))
-                    this.displayUnavailable = true;
-
-                this.publicationThread = 0;
-                this.pendingDisplayDraw = false;
-                var admission = this.eventAdmission;
-                if (admission != null)
-                {
-                    if (admission.CanObserve && (!this.IsGameFrameCurrent(generation) ||
-                        this.backend is not Dx11Win32Backend { IsDeviceLost: false, IsTargetIncompatible: false } live ||
-                        !this.MatchesCurrentTarget(live, this.publicationKernel)))
-                        admission.Invalidate();
-
-                    admission.EndFrame(returned);
-                    this.ReportEventRoute();
-                }
-
-                Volatile.Write(ref this.gamePresentActive, 0);
-            }
+                this.FinishGamePresentation(generation, returned);
 
             timing.End(outcome);
+        }
+    }
+
+    private void FinishGamePresentation(int generation, bool returned)
+    {
+        this.publicationThread = 0;
+        var admission = this.eventAdmission;
+        try
+        {
+            if (returned && this.pendingDisplayDraw && !this.displayDelivered && this.IsGameFrameCurrent(generation))
+                this.displayUnavailable = true;
+
+            if (admission == null)
+                return;
+
+            if (returned && admission.CanObserve && (!this.IsGameFrameCurrent(generation) ||
+                this.backend is not Dx11Win32Backend { IsRenderingTerminated: false } live ||
+                !this.MatchesCurrentTarget(live, this.publicationKernel)))
+                admission.Invalidate();
+
+            admission.EndFrame(returned);
+            this.ReportEventRoute();
+        }
+        catch (Exception ex)
+        {
+            // An overlay failure must neither replace the native result nor strand the next game call.
+            admission?.Invalidate();
+            Log.Error(ex, "Failed to assess game presentation");
+        }
+        finally
+        {
+            this.pendingDisplayDraw = false;
+            Volatile.Write(ref this.gamePresentActive, 0);
         }
     }
 
@@ -252,7 +266,7 @@ internal unsafe partial class InterfaceManager
             }
         }
 
-        var target = active.IsDeviceLost || active.IsTargetIncompatible ? default : this.getGameTarget();
+        var target = active.IsRenderingTerminated ? default : this.getGameTarget();
         var currentRoute = target.Chain != 0 && target.Chain == this.routeChain;
         var admissionState = currentRoute ? this.eventAdmission : null;
         if (!currentRoute)
@@ -282,7 +296,7 @@ internal unsafe partial class InterfaceManager
 
         // Texture dispatch uses render-lock ownership as permission to execute inline. Never hold it in BuildUi.
         var step = active.Step(timing);
-        var terminal = active.IsDeviceLost || active.IsTargetIncompatible;
+        var terminal = active.IsRenderingTerminated;
         if (!terminal && (step != FrameTimingOutcome.Completed || !active.HasGameSnapshot))
             return step == FrameTimingOutcome.Completed ? FrameTimingOutcome.MissingSnapshot : step;
 
@@ -324,14 +338,14 @@ internal unsafe partial class InterfaceManager
             return FrameTimingOutcome.Suspended;
 
         var outcome = FrameTimingOutcome.Suspended;
-        if (!active.IsDeviceLost && !active.IsTargetIncompatible)
+        if (!active.IsRenderingTerminated)
         {
             if (!this.HasCurrentSnapshot(active, kernel))
                 return FrameTimingOutcome.Suspended;
 
             outcome = display ? active.Render(timing) : active.RenderGameFrame(admission, generation);
             if (!this.IsGameFrameCurrent(generation) ||
-                (outcome != FrameTimingOutcome.Completed && !active.IsDeviceLost && !active.IsTargetIncompatible))
+                (outcome != FrameTimingOutcome.Completed && !active.IsRenderingTerminated))
                 return outcome;
         }
 
@@ -343,7 +357,7 @@ internal unsafe partial class InterfaceManager
     {
         // A read or conversion can reenter resize. Leave the rest of the queue for the next valid frame.
         while (!queue.IsEmpty && this.IsGameFrameCurrent(generation) &&
-               (active.IsDeviceLost || active.IsTargetIncompatible || this.MatchesCurrentTarget(active, kernel)) &&
+               (active.IsRenderingTerminated || this.MatchesCurrentTarget(active, kernel)) &&
                queue.TryDequeue(out var action))
             action.InvokeSafely();
     }

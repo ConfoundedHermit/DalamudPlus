@@ -169,6 +169,7 @@ public partial class SecondaryViewportPresentationTests
                     SetField(manager, "renderDalamudLock", renderLock);
                     var textures = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
                     GC.SuppressFinalize(textures);
+                    SetField(textures, "disposeCts", new CancellationTokenSource());
                     SetField(textures, "interfaceManager", manager);
                     using var scope = renderLock.EnterScope();
                     var one = textures.GetRawImageAsync(texture, new TextureModificationArgs(), leaveWrapOpen: true).GetAwaiter().GetResult();

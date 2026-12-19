@@ -37,7 +37,7 @@ internal sealed unsafe partial class Dx11Win32Backend
     internal bool HasGameSnapshot =>
         this.hasSnapshot && !this.RenderingSuspended && Volatile.Read(ref this.gameTextureId) != 0;
 
-    private bool RenderingSuspended => this.IsDeviceLost || this.IsTargetIncompatible || this.IsResizeInProgress;
+    private bool RenderingSuspended => this.IsRenderingTerminated || this.IsResizeInProgress;
 
     /// <summary>Compares COM identities for diagnostics. A different forwarder can still share the renderer's device.</summary>
     /// <param name="forwarder">The kernel's borrowed D3D11 forwarder, if available.</param>
@@ -100,7 +100,7 @@ internal sealed unsafe partial class Dx11Win32Backend
     /// <returns>Whether this backend can use the live target.</returns>
     internal bool TryUpdateGameTarget(IDXGISwapChain* swapChain, ID3D11Texture2D* gameTexture)
     {
-        if (this.getGameTarget is null || this.IsDeviceLost || this.IsTargetIncompatible)
+        if (this.getGameTarget is null || this.IsRenderingTerminated)
             return false;
 
         if (this.MatchesGameTarget(swapChain, gameTexture))

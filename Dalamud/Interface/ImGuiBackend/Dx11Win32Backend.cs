@@ -62,6 +62,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     private bool imguizmoContextSet;
     private bool implotImGuiContextSet;
     private bool disposed;
+    private volatile bool frameInterrupted;
 
     // Protected by drawDataLock. Timing metadata belongs to the same published draw data.
     private volatile bool hasSnapshot;
@@ -271,6 +272,17 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     /// <summary>Raised on the game thread if a replacement requires a different renderer device.</summary>
     internal event Action? TargetIncompatible;
 
+    /// <summary>Raised on the game thread when ImGui cannot safely start another frame.</summary>
+    internal event Action? FrameInterrupted;
+
+    private enum FrameProgress
+    {
+        Idle,
+        InsideNativeCall,
+        Building,
+        AwaitingPlatformUpdate,
+    }
+
     /// <inheritdoc/>
     public bool UpdateCursor
     {
@@ -296,6 +308,9 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
 
     /// <inheritdoc/>
     public bool IsDeviceLost => this.RemovalReason != 0;
+
+    /// <inheritdoc/>
+    public bool IsRenderingTerminated => this.IsDeviceLost || this.IsTargetIncompatible || this.frameInterrupted;
 
     /// <summary>
     /// Gets the pointer to an instance of <see cref="IDXGISwapChain"/>.
@@ -452,7 +467,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     /// <summary>Samples outside native presentation, before Step can reassert protection.</summary>
     internal void ObserveProtectionBeforeStep()
     {
-        if (this.IsDeviceLost || this.IsTargetIncompatible || this.MultithreadProtected is not { } enabled)
+        if (this.IsRenderingTerminated || this.MultithreadProtected is not { } enabled)
             return;
 
         if (enabled)
@@ -499,7 +514,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     /// <param name="gpu">Optional capture receiving the observation.</param>
     internal void ObserveBeforeStep(FrameTimingGpuBuffer? gpu)
     {
-        if (!this.IsDeviceLost && !this.IsTargetIncompatible && this.Device != null)
+        if (!this.IsRenderingTerminated && this.Device != null)
             this.ObserveDevice(gpu, RendererDeviceCheck.BeforeStep);
     }
 
@@ -703,45 +718,122 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     private FrameTimingOutcome MeasureStep(FrameTimingProbe step)
     {
         using var span = new FrameTimingSpanScope(step);
+        var progress = FrameProgress.Idle;
         try
         {
-            var outcome = this.StepCore(step);
+            var outcome = this.StepCore(step, ref progress);
             if (outcome == FrameTimingOutcome.Completed && this.DetectDeviceLoss(step.Gpu, RendererDeviceCheck.KernelHandoff))
                 outcome = FrameTimingOutcome.Suspended;
 
             span.End(outcome);
             return outcome;
         }
-        catch (Exception e) when (Dx11Renderer.GpuQueries.IsDeviceLost(e.HResult))
+        catch (Exception e)
         {
-            this.CheckDeviceLoss();
-            throw;
+            if (Dx11Renderer.GpuQueries.IsDeviceLost(e.HResult))
+                this.CheckDeviceLoss();
+
+            if (progress == FrameProgress.Idle)
+                throw;
+
+            this.hasSnapshot = false;
+            if (!this.IsRenderingTerminated && this.TryFinishInterruptedFrame(progress))
+                throw;
+
+            // A partially executed native call cannot be retried. Keep the ordinary loss
+            // classification if a device check already established the cause.
+            this.frameInterrupted = !this.IsRenderingTerminated;
+            Log.Error(e, "Could not safely finish the interrupted ImGui frame.");
+            if (ImGui.GetCurrentContext() != this.imguiContext)
+                this.SetCurrentImGuiContext(this.imguiContext);
+            this.SuspendRendering(step);
+            span.End(FrameTimingOutcome.Suspended);
+            return FrameTimingOutcome.Suspended;
         }
     }
 
-    private FrameTimingOutcome StepCore(FrameTimingProbe step)
+    private bool TryFinishInterruptedFrame(FrameProgress progress)
+    {
+        try
+        {
+            var context = ImGui.GetCurrentContext();
+            if (progress == FrameProgress.InsideNativeCall || context != this.imguiContext)
+                return false;
+
+            using var device = new DeviceLock(this);
+            using var writer = new SnapshotLock(this, write: true);
+            if (context.WithinFrameScope)
+            {
+                if (progress != FrameProgress.Building || !CanEndFrame(context))
+                    return false;
+
+                // EndFrame balances the implicit window without rendering interrupted draw data.
+                ImGui.EndFrame();
+            }
+
+            if (context.WithinFrameScope || context.FrameCountEnded != context.FrameCount || this.IsRenderingTerminated)
+                return false;
+
+            // ImGui records platform completion on entry. Never repeat an update that already started.
+            if (context.FrameCountPlatformEnded < context.FrameCount)
+                ImGui.UpdatePlatformWindows();
+            return context.FrameCountPlatformEnded == context.FrameCount && !this.IsRenderingTerminated;
+        }
+        catch (Exception e)
+        {
+            if (Dx11Renderer.GpuQueries.IsDeviceLost(e.HResult))
+                this.CheckDeviceLoss();
+            Log.Error(e, "Error completing the interrupted ImGui frame.");
+            return false;
+        }
+
+        static bool CanEndFrame(ImGuiContextPtr context)
+        {
+            // End() pops the inner clip rectangle and reads the underlying host rectangle.
+            if (!context.WithinFrameScopeWithImplicitWindow || context.FrameCountEnded >= context.FrameCount ||
+                context.CurrentWindowStack.Size != 1 || context.CurrentWindow.Handle is null ||
+                context.CurrentWindowStack[0].Window != context.CurrentWindow.Handle || !context.CurrentWindow.IsFallbackWindow ||
+                context.CurrentWindow.DrawList.Handle is null || context.CurrentWindow.DrawList.ClipRectStack.Size != 2 ||
+                context.DragDropWithinSource || context.DragDropWithinTarget || context.TablesTempDataStacked != 0 ||
+                context.CurrentTabBarStack.Size != 0 || context.ClipperTempDataStacked != 0)
+                return false;
+
+            // Compare all stacks checked by ImGui::End() without triggering its native assertions.
+            var sizes = default(ImGuiStackSizes);
+            ImGuiP.SetToCurrentState(ref sizes);
+            return sizes.Equals(context.CurrentWindowStack[0].StackSizesOnBegin);
+        }
+    }
+
+    private void SuspendRendering(FrameTimingProbe step)
+    {
+        // Release input on the game thread before acquiring the non-recursive writer.
+        if (this.imguiInput.SuspendForDeviceLoss())
+        {
+            if (this.IsDeviceLost)
+                this.RendererDeviceLost?.Invoke(this.RemovalReason);
+            else if (this.IsTargetIncompatible)
+                this.TargetIncompatible?.Invoke();
+            else
+                this.FrameInterrupted?.Invoke();
+        }
+
+        using var device = new DeviceLock(this);
+        using var snapshotWriter = new SnapshotLock(this, write: true);
+        this.hasSnapshot = false;
+        this.RetireFrame(step);
+    }
+
+    private FrameTimingOutcome StepCore(FrameTimingProbe step, ref FrameProgress progress)
     {
         ThreadSafety.AssertMainThread();
 
         if (this.IsGameBackend)
             this.hasSnapshot = false;
 
-        if (this.IsDeviceLost || this.IsTargetIncompatible)
+        if (this.IsRenderingTerminated)
         {
-            // Leave ImGui and window operations on the game thread. Stop generating plugin
-            // draw packets, but keep retiring deferred releases under writer exclusion.
-            if (this.imguiInput.SuspendForDeviceLoss())
-            {
-                if (this.IsDeviceLost)
-                    this.RendererDeviceLost?.Invoke(this.RemovalReason);
-                else
-                    this.TargetIncompatible?.Invoke();
-            }
-
-            using var device = new DeviceLock(this);
-            using var snapshotWriter = new SnapshotLock(this, write: true);
-            this.hasSnapshot = false;
-            this.RetireFrame(step);
+            this.SuspendRendering(step);
             return FrameTimingOutcome.Suspended;
         }
 
@@ -772,7 +864,9 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             this.imguiInput.NewFrame(this.targetWidth, this.targetHeight);
             this.NewInputFrame?.Invoke();
 
+            progress = FrameProgress.InsideNativeCall;
             ImGui.NewFrame();
+            progress = FrameProgress.Building;
             ImGuizmo.BeginFrame();
 
             // Build live UI before acquiring snapshot write access. Resources referenced by the previous snapshot
@@ -785,7 +879,9 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
         long finalizedTick;
         using (var uiFinalize = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.UiFinalize)))
         {
+            progress = FrameProgress.InsideNativeCall;
             ImGui.Render();
+            progress = FrameProgress.AwaitingPlatformUpdate;
             finalizedTick = uiFinalize.End();
         }
 
@@ -806,8 +902,9 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             this.hasSnapshot = false;
 
             // A plugin can catch an offscreen failure during BuildUi. A terminal frame never starts another NewFrame.
-            if (this.IsDeviceLost || this.IsTargetIncompatible)
+            if (this.IsRenderingTerminated)
             {
+                progress = FrameProgress.Idle;
                 this.RetireFrame(step);
                 return FrameTimingOutcome.Suspended;
             }
@@ -815,8 +912,16 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             // ImGui requires platform completion before the next NewFrame, even if resize discards this capture.
             using (var platform = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.Platform)))
             {
+                progress = FrameProgress.InsideNativeCall;
                 ImGui.UpdatePlatformWindows();
+                progress = FrameProgress.Idle;
                 platform.End();
+            }
+
+            if (this.IsDeviceLost)
+            {
+                this.RetireFrame(step);
+                return FrameTimingOutcome.Suspended;
             }
 
             // Discard construction overlapping resize without publishing or advancing resource retirement.
@@ -876,7 +981,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
                         continue;
                     }
 
-                    this.imguiRenderer.RenderViewport(rendererUserData, viewport.DrawData, secondary);
+                    var secondaryResult = this.imguiRenderer.RenderViewport(rendererUserData, viewport.DrawData, secondary);
                     if (this.IsDeviceLost)
                     {
                         submission.End(DetailResult.Suspended);
@@ -885,7 +990,12 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
                         return FrameTimingOutcome.Suspended;
                     }
 
-                    submission.End();
+                    submission.End(secondaryResult switch
+                    {
+                        FrameTimingOutcome.Completed => DetailResult.Completed,
+                        FrameTimingOutcome.Failed => DetailResult.Failed,
+                        _ => DetailResult.Skipped,
+                    });
                 }
 
                 secondaryWork.End();

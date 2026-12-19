@@ -7,6 +7,8 @@ using Dalamud.Interface.ImGuiBackend.Helpers;
 using Dalamud.Utility;
 using Dalamud.Utility.Timing;
 
+using Serilog;
+
 using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
 
@@ -27,13 +29,12 @@ internal unsafe partial class Dx11Renderer
     /// <summary>Acquires an owned reference to a secondary viewport's current back buffer.</summary>
     /// <remarks>The caller must exclude viewport destruction, resize, and other renderer operations.</remarks>
     /// <param name="rendererUserData">The live viewport's renderer GCHandle.</param>
-    /// <returns>An independently retained texture reference.</returns>
+    /// <returns>An independently retained texture reference, or an empty reference during recovery.</returns>
     public ComPtr<ID3D11Texture2D> GetViewportBackBuffer(nint rendererUserData)
     {
-        if (rendererUserData == nint.Zero)
-            throw new InvalidOperationException("The viewport renderer is not initialized.");
-
-        return ViewportData.Attach((void*)rendererUserData).GetBackBuffer(this);
+        var data = ViewportData.TryAttach((void*)rendererUserData)
+                   ?? throw new InvalidOperationException("The viewport renderer is not initialized.");
+        return data.GetBackBuffer(this);
     }
 
     private class ViewportHandler : IDisposable
@@ -76,23 +77,29 @@ internal unsafe partial class Dx11Renderer
         [UnmanagedCallersOnly]
         private static void OnDestroyWindow(ImGuiViewportPtr viewport)
         {
-            if (viewport.RendererUserData == null)
-                return;
-            ViewportData.Attach(viewport.RendererUserData).Dispose();
+            var data = ViewportData.TryAttach(viewport.RendererUserData);
             viewport.RendererUserData = null;
+            try
+            {
+                data?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(ex, "Failed to release a secondary viewport.");
+            }
         }
 
         [UnmanagedCallersOnly]
         private static void OnSetWindowSize(ImGuiViewportPtr viewport, Vector2 size) =>
-            ViewportData.Attach(viewport.RendererUserData).ResizeBuffers((int)size.X, (int)size.Y, true);
+            ViewportData.TryAttach(viewport.RendererUserData)?.RequestResize(size);
 
         [UnmanagedCallersOnly]
         private static void OnRenderWindow(ImGuiViewportPtr viewport, nint v) =>
-            ViewportData.Attach(viewport.RendererUserData).Draw(viewport.DrawData, true);
+            ViewportData.TryAttach(viewport.RendererUserData)?.DrawSecondary(viewport.DrawData);
 
         [UnmanagedCallersOnly]
         private static void OnSwapBuffers(ImGuiViewportPtr viewport, nint v) =>
-            ViewportData.Attach(viewport.RendererUserData).PresentIfSwapChainAvailable();
+            ViewportData.TryAttach(viewport.RendererUserData)?.PresentSecondary();
 
         private void OnCreateWindow(ImGuiViewportPtr viewport)
         {
@@ -101,13 +108,20 @@ internal unsafe partial class Dx11Renderer
             var hWnd = viewport.PlatformHandleRaw;
             if (hWnd == null)
                 hWnd = viewport.PlatformHandle;
+            if (this.renderer.removalReason != 0)
+                return;
+
             try
             {
-                viewport.RendererUserData = ViewportData.CreateDComposition(this.renderer, (HWND)hWnd).Handle;
+                // ImGui marks the window created even on failure. Keep the pending request
+                // on the viewport itself so destroying the window also cancels any retry.
+                var data = new ViewportData(this.renderer, (HWND)hWnd);
+                viewport.RendererUserData = data.Handle;
+                data.TryPrepare();
             }
-            catch
+            catch (Exception ex)
             {
-                viewport.RendererUserData = ViewportData.Create(this.renderer, (HWND)hWnd).Handle;
+                Log.Warning(ex, "Failed to initialize secondary viewport data.");
             }
         }
     }
@@ -116,6 +130,7 @@ internal unsafe partial class Dx11Renderer
     {
         private readonly Dx11Renderer parent;
         private readonly bool gameMain;
+        private readonly HWND window;
 
         private GCHandle selfGcHandle;
         private ComPtr<IDXGISwapChain> swapChain;
@@ -126,25 +141,32 @@ internal unsafe partial class Dx11Renderer
 
         private int width;
         private int height;
+        private Vector2? requestedSize;
+        private int? failedFrame;
+        private bool stopped;
 
-        public ViewportData(
-            Dx11Renderer parent,
-            IDXGISwapChain* swapChain,
-            int width,
-            int height,
-            IDCompositionVisual* dcompVisual,
-            IDCompositionTarget* dcompTarget,
-            bool gameMain = false)
+        public ViewportData(Dx11Renderer parent, HWND window)
         {
             this.parent = parent;
-            this.gameMain = gameMain;
-            this.swapChain = new(swapChain);
-            this.width = width;
-            this.height = height;
-            if (dcompVisual is not null)
-                this.dcompVisual = new(dcompVisual);
-            if (dcompTarget is not null)
-                this.dcompTarget = new(dcompTarget);
+            this.window = window;
+            this.selfGcHandle = GCHandle.Alloc(this);
+        }
+
+        public ViewportData(Dx11Renderer parent, IDXGISwapChain* swapChain, D3D11_TEXTURE2D_DESC? gameTarget)
+        {
+            this.parent = parent;
+            if (gameTarget is { } target)
+            {
+                this.gameMain = true;
+                this.swapChain = new(swapChain);
+                this.width = (int)target.Width;
+                this.height = (int)target.Height;
+            }
+            else
+            {
+                this.SetChain(swapChain, null, null);
+            }
+
             this.selfGcHandle = GCHandle.Alloc(this);
         }
 
@@ -154,138 +176,21 @@ internal unsafe partial class Dx11Renderer
 
         private DXGI_FORMAT RtvFormat => this.parent.rtvFormat;
 
-        public static ViewportData Attach(void* handle) =>
-            (ViewportData)GCHandle.FromIntPtr(new IntPtr(handle)).Target ?? throw new InvalidOperationException();
+        private bool FailedThisFrame => this.failedFrame.HasValue && this.failedFrame == ImGui.GetFrameCount();
 
-        public static ViewportData Create(
-            Dx11Renderer renderer,
-            IDXGISwapChain* swapChain,
-            IDCompositionVisual* dcompVisual,
-            IDCompositionTarget* dcompTarget)
+        public static ViewportData? TryAttach(void* handle)
         {
-            DXGI_SWAP_CHAIN_DESC desc;
-            swapChain->GetDesc(&desc).ThrowOnError();
-            return new(
-                renderer,
-                swapChain,
-                (int)desc.BufferDesc.Width,
-                (int)desc.BufferDesc.Height,
-                dcompVisual,
-                dcompTarget);
-        }
+            if (handle == null)
+                return null;
 
-        public static ViewportData CreateDComposition(Dx11Renderer renderer, HWND hWnd)
-        {
-            if (renderer.dcompDevice.IsEmpty())
-                throw new NotSupportedException();
-
-            var mvsd = default(DXGI_SWAP_CHAIN_DESC);
-            renderer.mainViewport.SwapChain->GetDesc(&mvsd).ThrowOnError();
-
-            using var dxgiFactory = default(ComPtr<IDXGIFactory4>);
-            fixed (Guid* piidFactory = &IID.IID_IDXGIFactory4)
+            try
             {
-#if DEBUG
-                DirectX.CreateDXGIFactory2(
-                    DXGI.DXGI_CREATE_FACTORY_DEBUG,
-                    piidFactory,
-                    (void**)dxgiFactory.GetAddressOf()).ThrowOnError();
-#else
-                DirectX.CreateDXGIFactory1(piidFactory, (void**)dxgiFactory.GetAddressOf()).ThrowOnError();
-#endif
+                return GCHandle.FromIntPtr((nint)handle).Target as ViewportData;
             }
-
-            RECT rc;
-            if (!GetWindowRect(hWnd, &rc) || rc.right == rc.left || rc.bottom == rc.top)
-                rc = new(0, 0, 4, 4);
-
-            using var swapChain1 = default(ComPtr<IDXGISwapChain1>);
-            var sd1 = new DXGI_SWAP_CHAIN_DESC1
+            catch (InvalidOperationException)
             {
-                Width = (uint)(rc.right - rc.left),
-                Height = (uint)(rc.bottom - rc.top),
-                Format = renderer.rtvFormat,
-                Stereo = false,
-                SampleDesc = new(1, 0),
-                BufferUsage = DXGI.DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount = Math.Max(2u, mvsd.BufferCount),
-                Scaling = DXGI_SCALING.DXGI_SCALING_STRETCH,
-                SwapEffect = DXGI_SWAP_EFFECT.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode = DXGI_ALPHA_MODE.DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags = 0,
-            };
-            dxgiFactory.Get()->CreateSwapChainForComposition(
-                (IUnknown*)renderer.device.Get(),
-                &sd1,
-                null,
-                swapChain1.GetAddressOf()).ThrowOnError();
-
-            if (ReShadePeeler.PeelSwapChain(&swapChain1))
-            {
-                swapChain1.Get()->ResizeBuffers(sd1.BufferCount, sd1.Width, sd1.Height, sd1.Format, sd1.Flags)
-                    .ThrowOnError();
+                return null;
             }
-
-            using var dcTarget = default(ComPtr<IDCompositionTarget>);
-            renderer.dcompDevice.Get()->CreateTargetForHwnd(hWnd, BOOL.TRUE, dcTarget.GetAddressOf());
-
-            using var dcVisual = default(ComPtr<IDCompositionVisual>);
-            renderer.dcompDevice.Get()->CreateVisual(dcVisual.GetAddressOf()).ThrowOnError();
-
-            dcVisual.Get()->SetContent((IUnknown*)swapChain1.Get()).ThrowOnError();
-            dcTarget.Get()->SetRoot(dcVisual).ThrowOnError();
-            renderer.dcompDevice.Get()->Commit().ThrowOnError();
-
-            using var swapChain = default(ComPtr<IDXGISwapChain>);
-            swapChain1.As(&swapChain).ThrowOnError();
-            return Create(renderer, swapChain, dcVisual, dcTarget);
-        }
-
-        public static ViewportData Create(Dx11Renderer renderer, HWND hWnd)
-        {
-            using var dxgiFactory = default(ComPtr<IDXGIFactory>);
-            fixed (Guid* piidFactory = &IID.IID_IDXGIFactory)
-            {
-#if DEBUG
-                DirectX.CreateDXGIFactory2(
-                    DXGI.DXGI_CREATE_FACTORY_DEBUG,
-                    piidFactory,
-                    (void**)dxgiFactory.GetAddressOf()).ThrowOnError();
-#else
-                DirectX.CreateDXGIFactory(piidFactory, (void**)dxgiFactory.GetAddressOf()).ThrowOnError();
-#endif
-            }
-
-            // Create swapchain
-            using var swapChain = default(ComPtr<IDXGISwapChain>);
-            var desc = new DXGI_SWAP_CHAIN_DESC
-            {
-                BufferDesc =
-                {
-                    Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
-                },
-                SampleDesc = new(1, 0),
-                BufferUsage = DXGI.DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount = 1,
-                OutputWindow = hWnd,
-                Windowed = true,
-                SwapEffect = DXGI_SWAP_EFFECT.DXGI_SWAP_EFFECT_DISCARD,
-            };
-            dxgiFactory.Get()->CreateSwapChain((IUnknown*)renderer.device.Get(), &desc, swapChain.GetAddressOf())
-                .ThrowOnError();
-
-            if (ReShadePeeler.PeelSwapChain(&swapChain))
-            {
-                swapChain.Get()->ResizeBuffers(
-                        desc.BufferCount,
-                        desc.BufferDesc.Width,
-                        desc.BufferDesc.Height,
-                        desc.BufferDesc.Format,
-                        desc.Flags)
-                    .ThrowOnError();
-            }
-
-            return Create(renderer, swapChain, null, null);
         }
 
         public void Dispose()
@@ -293,6 +198,7 @@ internal unsafe partial class Dx11Renderer
             if (!this.selfGcHandle.IsAllocated)
                 return;
 
+            this.stopped = true;
             this.ResetBuffers();
             this.dcompVisual.Reset();
             this.dcompTarget.Reset();
@@ -304,6 +210,10 @@ internal unsafe partial class Dx11Renderer
         {
             if (!ReferenceEquals(this.parent, renderer))
                 throw new InvalidOperationException("The viewport belongs to another renderer.");
+            if (this.stopped)
+                throw new InvalidOperationException("The viewport renderer is no longer available.");
+            if (this.failedFrame.HasValue || this.requestedSize.HasValue)
+                return default;
             if (this.width < 1 || this.height < 1)
                 throw new InvalidOperationException("The viewport has no drawable back buffer.");
 
@@ -352,18 +262,98 @@ internal unsafe partial class Dx11Renderer
             this.parent.RenderDrawDataInternal(texture, view, drawData, false, this.parent.MainCallbackPass);
         }
 
-        public void PresentIfSwapChainAvailable(FrameTimingProbe probe = default)
+        public void RequestResize(Vector2 size)
         {
-            if (this.width < 1 || this.height < 1)
-                return;
+            this.requestedSize = size;
+            this.TryPrepare();
+        }
 
-            if (this.swapChain.IsEmpty())
-                return;
+        public bool TryPrepare()
+        {
+            if (this.stopped || this.parent.removalReason != 0 || this.FailedThisFrame)
+                return false;
 
-            using var present = new FrameTimingSpanScope(probe.Begin(FrameTimingSpan.SecondaryPresent));
-            var status = this.swapChain.Get()->Present(0, 0);
-            present.End(status.FAILED ? FrameTimingOutcome.Failed : FrameTimingOutcome.Completed, (int)status);
-            status.ThrowOnError();
+            try
+            {
+                if (this.swapChain.IsEmpty())
+                {
+                    if (!this.parent.dcompDevice.IsEmpty())
+                    {
+                        try
+                        {
+                            this.CreateDComposition();
+                        }
+                        catch (Exception)
+                        {
+                            if (this.CheckRemoval())
+                                return false;
+                        }
+                    }
+
+                    if (this.swapChain.IsEmpty())
+                        this.CreateWindowChain();
+                }
+
+                if (this.requestedSize is { } size)
+                {
+                    // A minimized window has no new drawable size. Keep the old dimensions
+                    // private until a positive request succeeds.
+                    if (size.X < 1 || size.Y < 1)
+                        return false;
+
+                    this.ResizeBuffers((int)size.X, (int)size.Y, true);
+                    this.requestedSize = null;
+                }
+
+                return this.width > 0 && this.height > 0;
+            }
+            catch (Exception ex)
+            {
+                this.FailSecondary(ex);
+                return false;
+            }
+        }
+
+        public FrameTimingOutcome DrawSecondary(ImDrawDataPtr drawData, FrameTimingProbe probe = default)
+        {
+            if (!this.TryPrepare())
+                return FrameTimingOutcome.Skipped;
+
+            try
+            {
+                using var draw = new FrameTimingSpanScope(probe.Begin(FrameTimingSpan.SecondaryDraw));
+                this.Draw(drawData, true);
+                var outcome = this.parent.removalReason == 0 ? FrameTimingOutcome.Completed : FrameTimingOutcome.Suspended;
+                draw.End(outcome);
+                return outcome;
+            }
+            catch (Exception ex)
+            {
+                this.FailSecondary(ex);
+                return FrameTimingOutcome.Failed;
+            }
+        }
+
+        public FrameTimingOutcome PresentSecondary(FrameTimingProbe probe = default)
+        {
+            if (this.FailedThisFrame || this.stopped || this.requestedSize.HasValue || this.parent.removalReason != 0 ||
+                this.width < 1 || this.height < 1 || this.swapChain.IsEmpty())
+                return FrameTimingOutcome.Skipped;
+
+            try
+            {
+                using var present = new FrameTimingSpanScope(probe.Begin(FrameTimingSpan.SecondaryPresent));
+                var status = this.swapChain.Get()->Present(0, 0);
+                present.End(status.FAILED ? FrameTimingOutcome.Failed : FrameTimingOutcome.Completed, (int)status);
+                status.ThrowOnError();
+                this.failedFrame = null;
+                return FrameTimingOutcome.Completed;
+            }
+            catch (Exception ex)
+            {
+                this.FailSecondary(ex);
+                return FrameTimingOutcome.Failed;
+            }
         }
 
         public void ResetBuffers()
@@ -376,12 +366,7 @@ internal unsafe partial class Dx11Renderer
         {
             this.ResetBuffers();
 
-            this.width = newWidth;
-            this.height = newHeight;
-            if (this.width < 1 || this.height < 1)
-                return;
-
-            if (resizeSwapChain && !this.swapChain.IsEmpty())
+            if (resizeSwapChain && newWidth > 0 && newHeight > 0 && !this.swapChain.IsEmpty())
             {
                 DXGI_SWAP_CHAIN_DESC desc;
                 this.swapChain.Get()->GetDesc(&desc).ThrowOnError();
@@ -392,6 +377,159 @@ internal unsafe partial class Dx11Renderer
                     DXGI_FORMAT.DXGI_FORMAT_UNKNOWN,
                     desc.Flags).ThrowOnError();
             }
+
+            this.width = newWidth;
+            this.height = newHeight;
+        }
+
+        private void CreateDComposition()
+        {
+            var renderer = this.parent;
+            var hWnd = this.window;
+            var mvsd = default(DXGI_SWAP_CHAIN_DESC);
+            renderer.mainViewport.SwapChain->GetDesc(&mvsd).ThrowOnError();
+
+            using var dxgiFactory = default(ComPtr<IDXGIFactory4>);
+            fixed (Guid* piidFactory = &IID.IID_IDXGIFactory4)
+            {
+#if DEBUG
+                DirectX.CreateDXGIFactory2(
+                    DXGI.DXGI_CREATE_FACTORY_DEBUG,
+                    piidFactory,
+                    (void**)dxgiFactory.GetAddressOf()).ThrowOnError();
+#else
+                DirectX.CreateDXGIFactory1(piidFactory, (void**)dxgiFactory.GetAddressOf()).ThrowOnError();
+#endif
+            }
+
+            RECT rc;
+            if (!GetWindowRect(hWnd, &rc) || rc.right == rc.left || rc.bottom == rc.top)
+                rc = new(0, 0, 4, 4);
+
+            using var swapChain1 = default(ComPtr<IDXGISwapChain1>);
+            var sd1 = new DXGI_SWAP_CHAIN_DESC1
+            {
+                Width = (uint)(rc.right - rc.left),
+                Height = (uint)(rc.bottom - rc.top),
+                Format = renderer.rtvFormat,
+                Stereo = false,
+                SampleDesc = new(1, 0),
+                BufferUsage = DXGI.DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount = Math.Max(2u, mvsd.BufferCount),
+                Scaling = DXGI_SCALING.DXGI_SCALING_STRETCH,
+                SwapEffect = DXGI_SWAP_EFFECT.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode = DXGI_ALPHA_MODE.DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags = 0,
+            };
+            dxgiFactory.Get()->CreateSwapChainForComposition(
+                (IUnknown*)renderer.device.Get(),
+                &sd1,
+                null,
+                swapChain1.GetAddressOf()).ThrowOnError();
+
+            if (ReShadePeeler.PeelSwapChain(&swapChain1))
+            {
+                swapChain1.Get()->ResizeBuffers(sd1.BufferCount, sd1.Width, sd1.Height, sd1.Format, sd1.Flags)
+                    .ThrowOnError();
+            }
+
+            using var dcTarget = default(ComPtr<IDCompositionTarget>);
+            renderer.dcompDevice.Get()->CreateTargetForHwnd(hWnd, BOOL.TRUE, dcTarget.GetAddressOf()).ThrowOnError();
+            if (dcTarget.IsEmpty())
+                throw new InvalidOperationException("DirectComposition returned an empty window target.");
+
+            using var dcVisual = default(ComPtr<IDCompositionVisual>);
+            renderer.dcompDevice.Get()->CreateVisual(dcVisual.GetAddressOf()).ThrowOnError();
+
+            dcVisual.Get()->SetContent((IUnknown*)swapChain1.Get()).ThrowOnError();
+            dcTarget.Get()->SetRoot(dcVisual).ThrowOnError();
+            renderer.dcompDevice.Get()->Commit().ThrowOnError();
+
+            using var swapChain = default(ComPtr<IDXGISwapChain>);
+            swapChain1.As(&swapChain).ThrowOnError();
+            this.SetChain(swapChain, dcVisual, dcTarget);
+        }
+
+        private void CreateWindowChain()
+        {
+            using var dxgiFactory = default(ComPtr<IDXGIFactory>);
+            fixed (Guid* piidFactory = &IID.IID_IDXGIFactory)
+            {
+#if DEBUG
+                DirectX.CreateDXGIFactory2(
+                    DXGI.DXGI_CREATE_FACTORY_DEBUG,
+                    piidFactory,
+                    (void**)dxgiFactory.GetAddressOf()).ThrowOnError();
+#else
+                DirectX.CreateDXGIFactory(piidFactory, (void**)dxgiFactory.GetAddressOf()).ThrowOnError();
+#endif
+            }
+
+            // Create swapchain
+            using var swapChain = default(ComPtr<IDXGISwapChain>);
+            var desc = new DXGI_SWAP_CHAIN_DESC
+            {
+                BufferDesc =
+                {
+                    Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
+                },
+                SampleDesc = new(1, 0),
+                BufferUsage = DXGI.DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount = 1,
+                OutputWindow = this.window,
+                Windowed = true,
+                SwapEffect = DXGI_SWAP_EFFECT.DXGI_SWAP_EFFECT_DISCARD,
+            };
+            dxgiFactory.Get()->CreateSwapChain((IUnknown*)this.parent.device.Get(), &desc, swapChain.GetAddressOf())
+                .ThrowOnError();
+
+            if (ReShadePeeler.PeelSwapChain(&swapChain))
+            {
+                swapChain.Get()->ResizeBuffers(
+                        desc.BufferCount,
+                        desc.BufferDesc.Width,
+                        desc.BufferDesc.Height,
+                        desc.BufferDesc.Format,
+                        desc.Flags)
+                    .ThrowOnError();
+            }
+
+            this.SetChain(swapChain, null, null);
+        }
+
+        private void SetChain(IDXGISwapChain* chain, IDCompositionVisual* visual, IDCompositionTarget* target)
+        {
+            DXGI_SWAP_CHAIN_DESC desc;
+            chain->GetDesc(&desc).ThrowOnError();
+            this.swapChain = new(chain);
+            if (visual is not null)
+                this.dcompVisual = new(visual);
+            if (target is not null)
+                this.dcompTarget = new(target);
+            this.width = (int)desc.BufferDesc.Width;
+            this.height = (int)desc.BufferDesc.Height;
+        }
+
+        private void FailSecondary(Exception ex)
+        {
+            // A retained back buffer can cause DXGI_ERROR_INVALID_CALL while the
+            // renderer is healthy. Only its removal query can suspend other windows.
+            this.stopped = this.CheckRemoval() || !IsWindow(this.window) ||
+                           ex.HResult is DXGI.DXGI_ERROR_UNSUPPORTED or E.E_NOTIMPL;
+            if (!this.failedFrame.HasValue)
+                Log.Warning(ex, "Failed to render a secondary viewport.");
+            this.failedFrame = ImGui.GetFrameCount();
+        }
+
+        private bool CheckRemoval()
+        {
+            if (this.parent.removalReason == 0)
+            {
+                var reason = (int)this.parent.device.Get()->GetDeviceRemovedReason();
+                this.parent.RecordDeviceCheck(FrameTimingRecorder.Instance.Details?.Gpu, RendererDeviceCheck.FailureCheck, reason);
+            }
+
+            return this.parent.removalReason != 0;
         }
 
         private void EnsureRenderTarget()

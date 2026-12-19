@@ -335,8 +335,8 @@ public class TexturePresentationDispatchTests
         private const BindingFlags PrivateInstance = BindingFlags.NonPublic | BindingFlags.Instance;
 
         private readonly PresentationTestFixture presentation = new(initialized: true);
-        private readonly Func<Action, Task> runAction;
-        private readonly Func<Func<int>, Task<int>> runFunction;
+        private readonly Func<Action, CancellationToken, Task> runAction;
+        private readonly Func<Func<int>, CancellationToken, Task<int>> runFunction;
 
         public DispatchFixture()
         {
@@ -345,12 +345,13 @@ public class TexturePresentationDispatchTests
 
             var textures = this.Textures = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
             GC.SuppressFinalize(textures);
+            typeof(TextureManager).GetField("disposeCts", PrivateInstance)!.SetValue(textures, new CancellationTokenSource());
             typeof(TextureManager).GetField("interfaceManager", PrivateInstance)!.SetValue(textures, this.presentation.Manager);
             var dispatchers = typeof(TextureManager).GetMethods(PrivateInstance).Where(method => method.Name == "RunDuringPresent").ToArray();
             this.runAction = dispatchers.Single(method => !method.IsGenericMethod)
-                .CreateDelegate<Func<Action, Task>>(textures);
+                .CreateDelegate<Func<Action, CancellationToken, Task>>(textures);
             this.runFunction = dispatchers.Single(method => method.IsGenericMethod).MakeGenericMethod(typeof(int))
-                .CreateDelegate<Func<Func<int>, Task<int>>>(textures);
+                .CreateDelegate<Func<Func<int>, CancellationToken, Task<int>>>(textures);
         }
 
         public Lock RenderLock => this.presentation.RenderLock;
@@ -363,9 +364,9 @@ public class TexturePresentationDispatchTests
 
         public void Dispose() => this.presentation.Dispose();
 
-        public Task Run(Action action) => this.runAction(action);
+        public Task Run(Action action, CancellationToken cancellationToken = default) => this.runAction(action, cancellationToken);
 
-        public Task<int> Run(Func<int> function) => this.runFunction(function);
+        public Task<int> Run(Func<int> function) => this.runFunction(function, default);
 
         public void Present(Action action)
         {

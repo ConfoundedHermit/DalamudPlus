@@ -104,7 +104,7 @@ internal unsafe partial class InterfaceManager
 
     private FrameTimingOutcome DrawDisplayPublication(Dx11Win32Backend active, FrameTimingProbe timing)
     {
-        if (active.IsDeviceLost || active.IsTargetIncompatible)
+        if (active.IsRenderingTerminated)
             return FrameTimingOutcome.Suspended;
 
         if (nativePresentDepth != 1 || this.publicationThread != Environment.CurrentManagedThreadId ||

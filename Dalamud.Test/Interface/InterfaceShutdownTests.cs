@@ -22,6 +22,8 @@ using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Interface.ManagedFontAtlas;
+using Dalamud.Interface.Textures.TextureWraps.Internal;
+using Dalamud.IoC.Internal;
 using Dalamud.Plugin.Services;
 using Dalamud.Utility;
 using Dalamud.Utility.Timing;
@@ -627,6 +629,110 @@ public class InterfaceShutdownTests
         finally
         {
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        }
+    }
+
+    [Fact]
+    public async Task ClosingRenderQueuesCancelsUnclaimedWorkAndLetsTheActiveCallbackFinish()
+    {
+        var testToken = TestContext.Current.CancellationToken;
+        using var fixture = new ShutdownFixture();
+        using var caller = new CancellationTokenSource();
+        var manager = fixture.Manager;
+        var before = new ConcurrentQueue<Action>();
+        var after = new ConcurrentQueue<Action>();
+        fixture.SetField("runBeforeImGuiRender", before);
+        fixture.SetField("runAfterImGuiRender", after);
+        var claimed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var finish = new ManualResetEventSlim();
+        var calls = 0;
+        var active = manager.RunBeforeImGuiRender(
+            () =>
+            {
+                claimed.SetResult();
+                Assert.True(finish.Wait(WorkerTimeout, testToken));
+                return Interlocked.Increment(ref calls);
+            },
+            caller.Token);
+        var canceled = manager.RunAfterImGuiRender(() => Interlocked.Increment(ref calls), caller.Token);
+        var pending = manager.RunBeforeImGuiRender(() => Interlocked.Increment(ref calls), testToken);
+        var pendingAfter = manager.RunAfterImGuiRender(() => Interlocked.Increment(ref calls), testToken);
+        Assert.True(before.TryDequeue(out var execute));
+        var worker = Task.Run(execute, testToken);
+        try
+        {
+            await claimed.Task.WaitAsync(WorkerTimeout, testToken);
+            caller.Cancel();
+            Assert.True(canceled.IsCanceled);
+            Assert.False(pending.IsCompleted);
+            manager.CloseRenderQueues();
+            Assert.True(pending.IsCanceled);
+            Assert.True(pendingAfter.IsCanceled);
+            Assert.False(active.IsCompleted);
+            Assert.True(manager.RunBeforeImGuiRender(() => Interlocked.Increment(ref calls), testToken).IsCanceled);
+            Assert.True(manager.RunAfterImGuiRender(() => Interlocked.Increment(ref calls), testToken).IsCanceled);
+            foreach (var stale in before.Concat(after))
+                stale();
+            Assert.Equal(0, calls);
+        }
+        finally
+        {
+            finish.Set();
+            await worker.WaitAsync(WorkerTimeout, testToken);
+        }
+
+        Assert.Equal(1, await active.WaitAsync(WorkerTimeout, testToken));
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task TextureReleasesRacingTheFinalRetirementDrainRunOnce()
+    {
+        using var services = new SceneService<ServiceContainer>(new ServiceContainer());
+        using var fixture = new ShutdownFixture();
+        using var service = new SceneService<InterfaceManager>(fixture.Manager);
+        var framework = (Framework)fixture.GetField("framework")!;
+        using var dispatcher = new FrameworkDispatcher(framework, unloading: true, destroyed: true);
+        using var view = new BackendConstructionTests.NativeComObject(3);
+        using var lateView = new BackendConstructionTests.NativeComObject(3);
+        fixture.PrepareServiceDisposal(() => { });
+        using var pending = OwnView(view);
+        using var late = OwnView(lateView);
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        var testToken = TestContext.Current.CancellationToken;
+        var resumed = false;
+        fixture.Manager.DeferUntilFrameRetired(() =>
+        {
+            blocked.SetResult();
+            resumed = resume.Wait(WorkerTimeout);
+        });
+        pending.Dispose();
+        Assert.Equal(2, view.ReferenceCount);
+        var shutdown = Task.Run(fixture.DisposeServiceAsync, testToken);
+        try
+        {
+            await blocked.Task.WaitAsync(WorkerTimeout, testToken);
+            late.Dispose();
+            Assert.Equal(1, lateView.ReferenceCount);
+            Assert.Equal(2, view.ReferenceCount);
+        }
+        finally
+        {
+            resume.Set();
+            await shutdown.WaitAsync(WorkerTimeout, testToken);
+        }
+
+        Assert.True(resumed);
+        Assert.Equal(1, view.ReferenceCount);
+        Assert.Equal(1, lateView.ReferenceCount);
+
+        static UnknownTextureWrap OwnView(BackendConstructionTests.NativeComObject view)
+        {
+            var type = typeof(UnknownTextureWrap);
+            var wrap = (UnknownTextureWrap)RuntimeHelpers.GetUninitializedObject(type);
+            type.GetField("imGuiHandle", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(wrap, view.Acquire());
+            return wrap;
         }
     }
 

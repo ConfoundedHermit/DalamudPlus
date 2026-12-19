@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -7,6 +8,8 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Interface.Internal.Unwrapper;
+using Dalamud.Interface.Textures;
+using Dalamud.Interface.Textures.Internal;
 using Dalamud.Utility;
 
 using TerraFX.Interop.DirectX;
@@ -92,44 +95,23 @@ public partial class SecondaryViewportPresentationTests
             using var pipeline = target.BindPipelineState(1, 2);
             var choice = (PresentationRoute)selected;
             var order = contended && choice != PresentationRoute.Late ? SwapChainOrder.ReShadeAboveSystem : SwapChainOrder.ReShadeAboveNvPresent;
-            var admission = new ReShadeEventAdmission((ReShadeHandlingMode)setting);
+            using var events = new GameReShadeFixture(target, route, (ReShadeHandlingMode)setting, choice, order);
+            var admission = events.Admission;
             var manager = route.Manager;
-            const nint native = 0x1234; // Opaque inner identity, never a DXGI interface.
-            SetField(manager, "eventAdmission", admission);
-            SetField(manager, "routeChain", target.ActiveChain);
-            SetField(manager, "nativeChain", native);
-            SetField(manager, "selectedRoute", new ReShadeRoute(order, choice, RouteReason.Ready));
-
-            var execute = Bind<ReShadeAddonInterface.ExecuteCommandListDelegate>("ExecuteCommandList");
-            var present = Bind<ReShadeAddonInterface.PresentDelegate>("Present");
-            var runtime = choice == PresentationRoute.Present ? null :
-                Bind<ReShadeAddonInterface.RuntimeDelegate>(choice == PresentationRoute.Late ? "ReShadePresent" : "ReShadeOverlay");
-
-            // Give the queue, command list, swap chain and runtime stable, distinct addresses.
-            // The first two have no methods. Only the runtime may supply the command queue.
-            var objects = GC.AllocateArray<nint>(4, pinned: true);
-            using var chainApi = new BackendConstructionTests.NativeComObject(3);
-            using var runtimeApi = new BackendConstructionTests.NativeComObject(9);
-            chainApi.SetCallback(0, new ReShadeObjectMethod(_ => native));
-            runtimeApi.SetCallback(0, new ReShadeObjectMethod(_ => native));
-            runtimeApi.SetCallback(8, new ReShadeObjectMethod(_ => Marshal.UnsafeAddrOfPinnedArrayElement(objects, 0)));
-            objects[2] = Marshal.ReadIntPtr(chainApi.Address);
-            objects[3] = Marshal.ReadIntPtr(runtimeApi.Address);
 
             var frame = 0;
-            var source = PresentationRoute.Game;
             var draws = new List<(int Frame, PresentationRoute Source)>();
             var guarded = true;
             DrawCallback draw = (_, _) =>
             {
                 guarded &= ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread &&
                            manager.IsCurrentThreadInPresent && target.Backend.IsSnapshotLockHeld;
-                draws.Add((frame, source));
+                draws.Add((frame, events.Source));
             };
             var callback = Marshal.GetFunctionPointerForDelegate(draw);
             target.Backend.BuildUi += () =>
             {
-                source = PresentationRoute.Game;
+                events.Source = PresentationRoute.Game;
                 AddCallback(NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport())), callback, ++frame);
             };
             var nested = false;
@@ -149,14 +131,14 @@ public partial class SecondaryViewportPresentationTests
                     if (contended)
                     {
                         DispatchUnderContention();
-                        Dispatch(); // Even after guard release, a second attempt is forbidden.
+                        events.Dispatch(); // Even after guard release, a second attempt is forbidden.
                     }
                 }
                 else
                 {
-                    Dispatch();
+                    events.Dispatch();
                     if (frame == 5)
-                        Dispatch();
+                        events.Dispatch();
                 }
 
                 pipeline.AssertRestored();
@@ -183,7 +165,7 @@ public partial class SecondaryViewportPresentationTests
             Assert.False(target.Backend.HasGameSnapshot);
             var deferred = manager.RunAfterImGuiRender(() => draws.Count);
             route.Present(); // Missing or contended.
-            Dispatch(); // A late callback cannot recover the expired publication.
+            events.Dispatch(); // A late callback cannot recover the expired publication.
             Assert.False(deferred.IsCompleted);
             Assert.Equal(2, draws.Count);
             Assert.Equal(
@@ -206,16 +188,6 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(7, route.NativeCalls);
             GC.KeepAlive(draw);
 
-            void Dispatch()
-            {
-                var api = MemoryMarshal.Cast<nint, ReShadeAddonInterface.ApiObject>(objects.AsSpan());
-                execute(ref api[0], ref api[1]);
-                source = PresentationRoute.Present;
-                present(ref api[0], ref api[2], [], [], []);
-                source = choice;
-                runtime?.Invoke(ref MemoryMarshal.Cast<nint, ReShadeAddonInterface.EffectRuntime>(objects.AsSpan())[3]);
-            }
-
             void DispatchUnderContention()
             {
                 using var entered = new ManualResetEventSlim();
@@ -231,7 +203,7 @@ public partial class SecondaryViewportPresentationTests
                 try
                 {
                     Assert.True(entered.Wait(Limit));
-                    Dispatch();
+                    events.Dispatch();
                 }
                 finally
                 {
@@ -241,12 +213,268 @@ public partial class SecondaryViewportPresentationTests
 
                 Assert.False(timedOut, "Event callback waited on framework admission.");
             }
+        });
+    }
 
-            T Bind<T>(string name) where T : Delegate =>
-                typeof(InterfaceManager).GetMethod("ReShadeAddonInterfaceOn" + name, PrivateInstance)!.CreateDelegate<T>(manager);
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void LateEventCopiesSeeProcessedPixelsAndWaitThroughMissingDelivery(bool capture, bool loseDevice)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var events = new GameReShadeFixture(target, route);
+            using var textures = new ViewportTextureFixture(target.Device, route.Manager);
+            SetField(target.Backend, "forceGameThreadCallbackCapture", capture);
+            var red = target.Backend.Renderer.CreateTexture2D([255, 0, 0, 255], RawImageSpecification.Rgba32(1, 1), false, false, false);
+            var calls = 0;
+            var copies = 0;
+            DrawCallback draw = (_, _) => calls++;
+            try
+            {
+                target.Backend.BuildUi += () =>
+                {
+                    var viewport = ImGui.GetMainViewport();
+                    var list = ImGui.GetForegroundDrawList(viewport);
+                    list.AddImage(red.Handle, viewport.Pos, viewport.Pos + new Vector2(16));
+                    AddCallback(NativeAddress(list), Marshal.GetFunctionPointerForDelegate(draw), 1);
+                };
+                route.BeforeNative += () =>
+                {
+                    if (route.NativeCalls == 3)
+                        return;
+
+                    // Simulate an effect changing the scene before event 75.
+                    if (route.NativeCalls == 2)
+                        target.ClearGameTarget(new Vector4(0, 0, 1, 1));
+                    events.Dispatch();
+                };
+                route.Present();
+                Assert.True(events.Admission.IsActive);
+                var before = route.Manager.RunBeforeImGuiRender(Copy);
+                var after = route.Manager.RunAfterImGuiRender(Copy);
+                route.Present();
+                Assert.True(before.IsCompletedSuccessfully, before.Exception?.ToString());
+                Assert.True(after.IsCompletedSuccessfully, after.Exception?.ToString());
+                Assert.Equal((0xffff0000u, 0xffff0000u), before.GetAwaiter().GetResult());
+                Assert.Equal((0xff0000ffu, 0xffff0000u), after.GetAwaiter().GetResult());
+                Assert.Equal(2, calls);
+                before = route.Manager.RunBeforeImGuiRender(Copy);
+                after = route.Manager.RunAfterImGuiRender(Copy);
+                route.Present();
+                Assert.Equal(ReShadeEventAdmission.Failure.Missing, events.Admission.LastStrike);
+                Assert.False(before.IsCompleted || after.IsCompleted);
+                Assert.Equal(2, copies);
+                Assert.Equal(capture ? 3 : 2, calls);
+                if (loseDevice)
+                    target.Backend.ReportDeviceFailure(DXGI.DXGI_ERROR_DEVICE_REMOVED);
+                else
+                    target.ClearGameTarget(new Vector4(0, 1, 0, 1));
+
+                route.Present();
+                Assert.Equal(4, copies);
+                if (loseDevice)
+                {
+                    Assert.True(before.IsFaulted && after.IsFaulted);
+                    Assert.Contains("lost", before.Exception!.InnerException!.Message);
+                    Assert.Contains("lost", after.Exception!.InnerException!.Message);
+                    Assert.Equal(2, calls);
+                }
+                else
+                {
+                    Assert.True(before.IsCompletedSuccessfully, before.Exception?.ToString());
+                    Assert.True(after.IsCompletedSuccessfully, after.Exception?.ToString());
+                    Assert.Equal((0xff00ff00u, 0xff00ff00u), before.GetAwaiter().GetResult());
+                    Assert.Equal((0xff0000ffu, 0xff00ff00u), after.GetAwaiter().GetResult());
+                    Assert.Equal(capture ? 4 : 3, calls);
+                }
+            }
+            finally
+            {
+                ((IDeferredDisposable)red).RealDispose();
+                GC.KeepAlive(draw);
+            }
+
+            (uint Overlay, uint Scene) Copy()
+            {
+                ++copies;
+                Assert.True(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
+                Assert.True(route.Manager.IsCurrentThreadInPresent);
+                Assert.False(target.Backend.IsSnapshotLockHeld);
+                if (TextureManager.GetRenderDeviceError(target.Backend) is { } error)
+                    throw error;
+                var texture = textures.Copy(target.Backend, ImGui.GetMainViewport().ID, keepTransparency: false);
+                return (textures.ReadPixel(texture, 4, 4), textures.ReadPixel(texture, 32, 4));
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FailedEventDrawAbortsOnlyItsPublicationAndReturnsToNativeCode(bool managedError)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var events = new GameReShadeFixture(target, route);
+            var failed = 0;
+            var returned = 0;
+            route.BeforeNative += () =>
+            {
+                if (route.NativeCalls == 2)
+                    SetField(target.Backend, "getGameTarget", (Func<(nint, nint, nint)>)FailAcquisition);
+                events.Dispatch();
+                Assert.False(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
+                Assert.False(route.Manager.IsCurrentThreadInPresent);
+                Assert.False(target.Backend.IsSnapshotLockHeld);
+                if (route.NativeCalls == 2)
+                {
+                    SetField(target.Backend, "getGameTarget", (Func<(nint, nint, nint)>)target.GetGameTarget);
+                    events.Dispatch();
+                }
+
+                returned++;
+            };
+            route.Present();
+            Assert.True(events.Admission.IsActive);
+            var after = route.Manager.RunAfterImGuiRender(() => route.NativeCalls);
+            route.Present();
+            Assert.Equal(1, failed);
+            Assert.False(after.IsCompleted);
+            Assert.False(events.Admission.IsActive);
+            Assert.False(target.Backend.IsDeviceLost);
+            Assert.Equal(0, events.Admission.Strikes);
+            route.Present();
+            Assert.True(after.IsCompletedSuccessfully, after.Exception?.ToString());
+            Assert.Equal(2, after.GetAwaiter().GetResult());
+            Assert.True(events.Admission.IsActive);
+            Assert.Equal(3, route.NativeCalls);
+            Assert.Equal(3, returned);
+
+            (nint, nint, nint) FailAcquisition()
+            {
+                ++failed;
+                if (managedError)
+                    throw new InvalidOperationException("Event draw failure");
+                throw new COMException("Transient wrapper failure", DXGI.DXGI_ERROR_DEVICE_RESET);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void EventAssessmentPreservesNativeResultAndReleasesTheOuterCall(bool nativeThrows)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var events = new GameReShadeFixture(target, route);
+            var original = new InvalidOperationException("Native Present failed");
+            var validations = 0;
+            route.BeforeNative += () =>
+            {
+                events.Dispatch();
+                if (route.NativeCalls != 2)
+                    return;
+                SetField(route.Manager, "getGameTarget", (Func<(nint, nint, nint)>)FailValidation);
+                if (nativeThrows)
+                    throw original;
+            };
+            route.Present();
+            Assert.True(events.Admission.IsActive);
+            using (ThreadSafety.EnterFramework())
+            using (ThreadSafety.EnterFramework())
+            {
+                if (nativeThrows)
+                    Assert.Same(original, Assert.Throws<InvalidOperationException>(route.Present));
+                else
+                    route.Present();
+                Assert.True(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
+            }
+
+            Assert.False(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
+            Assert.False(events.Admission.CanObserve);
+            Assert.Equal(nativeThrows ? 0 : 1, validations);
+            Assert.Equal(0, events.Admission.Strikes);
+            SetField(route.Manager, "getGameTarget", (Func<(nint, nint, nint)>)target.GetGameTarget);
+            route.Present();
+            Assert.True(events.Admission.IsActive);
+            Assert.Equal(3, route.Manager.CumulativePresentCalls);
+            Assert.Equal(3, route.NativeCalls);
+
+            (nint, nint, nint) FailValidation()
+            {
+                ++validations;
+                throw new InvalidOperationException("The target could not be verified after native Present");
+            }
         });
     }
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate nint ReShadeObjectMethod(nint self);
+
+    private sealed class GameReShadeFixture : IDisposable
+    {
+        // Give the queue, command list, swap chain and runtime stable, distinct addresses.
+        // The first two have no methods. Only the runtime may supply the command queue.
+        private readonly nint[] objects = GC.AllocateArray<nint>(4, pinned: true);
+        private readonly BackendConstructionTests.NativeComObject chainApi = new(3);
+        private readonly BackendConstructionTests.NativeComObject runtimeApi = new(9);
+        private readonly PresentationRoute choice;
+        private readonly ReShadeAddonInterface.ExecuteCommandListDelegate execute;
+        private readonly ReShadeAddonInterface.PresentDelegate present;
+        private readonly ReShadeAddonInterface.RuntimeDelegate? runtime;
+
+        public GameReShadeFixture(
+            GameTargetFixture target, GameRouteFixture route, ReShadeHandlingMode setting = ReShadeHandlingMode.Default,
+            PresentationRoute choice = PresentationRoute.Late, SwapChainOrder order = SwapChainOrder.ReShadeAboveNvPresent)
+        {
+            const nint native = 0x1234; // Opaque inner identity, never a DXGI interface.
+            this.Admission = new(setting);
+            this.choice = choice;
+            SetField(route.Manager, "eventAdmission", this.Admission);
+            SetField(route.Manager, "routeChain", target.ActiveChain);
+            SetField(route.Manager, "nativeChain", native);
+            SetField(route.Manager, "selectedRoute", new ReShadeRoute(order, choice, RouteReason.Ready));
+            this.execute = Bind<ReShadeAddonInterface.ExecuteCommandListDelegate>("ExecuteCommandList");
+            this.present = Bind<ReShadeAddonInterface.PresentDelegate>("Present");
+            this.runtime = choice == PresentationRoute.Present ? null :
+                Bind<ReShadeAddonInterface.RuntimeDelegate>(choice == PresentationRoute.Late ? "ReShadePresent" : "ReShadeOverlay");
+            this.chainApi.SetCallback(0, new ReShadeObjectMethod(_ => native));
+            this.runtimeApi.SetCallback(0, new ReShadeObjectMethod(_ => native));
+            this.runtimeApi.SetCallback(8, new ReShadeObjectMethod(_ => Marshal.UnsafeAddrOfPinnedArrayElement(this.objects, 0)));
+            this.objects[2] = Marshal.ReadIntPtr(this.chainApi.Address);
+            this.objects[3] = Marshal.ReadIntPtr(this.runtimeApi.Address);
+
+            T Bind<T>(string name) where T : Delegate =>
+                typeof(InterfaceManager).GetMethod("ReShadeAddonInterfaceOn" + name, PrivateInstance)!.CreateDelegate<T>(route.Manager);
+        }
+
+        public ReShadeEventAdmission Admission { get; }
+
+        public PresentationRoute Source { get; set; }
+
+        public void Dispatch()
+        {
+            var api = MemoryMarshal.Cast<nint, ReShadeAddonInterface.ApiObject>(this.objects.AsSpan());
+            this.execute(ref api[0], ref api[1]);
+            this.Source = PresentationRoute.Present;
+            this.present(ref api[0], ref api[2], [], [], []);
+            this.Source = this.choice;
+            this.runtime?.Invoke(ref MemoryMarshal.Cast<nint, ReShadeAddonInterface.EffectRuntime>(this.objects.AsSpan())[3]);
+        }
+
+        public void Dispose()
+        {
+            this.runtimeApi.Dispose();
+            this.chainApi.Dispose();
+        }
+    }
 }

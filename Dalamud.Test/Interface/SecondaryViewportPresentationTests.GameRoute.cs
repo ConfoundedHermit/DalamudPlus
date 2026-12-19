@@ -40,7 +40,7 @@ public partial class SecondaryViewportPresentationTests
             using var textures = new ViewportTextureFixture(target.Device, route.Manager);
             var dispatch = typeof(TextureManager).GetMethods(PrivateInstance)
                 .Single(method => method.Name == "RunDuringPresent" && !method.IsGenericMethod)
-                .CreateDelegate<Func<Action, Task>>(textures.Textures);
+                .CreateDelegate<Func<Action, CancellationToken, Task>>(textures.Textures);
             var sequence = new List<string>();
             DrawCallback draw = (_, _) => sequence.Add("draw");
             var callback = Marshal.GetFunctionPointerForDelegate(draw);
@@ -51,7 +51,7 @@ public partial class SecondaryViewportPresentationTests
                 sequence.Add("build");
                 if (++builds == 1)
                 {
-                    work = dispatch(() => sequence.Add("texture"));
+                    work = dispatch(() => sequence.Add("texture"), default);
                     sequence.Add(work.IsCompleted ? "inline" : "queued");
                     route.Present();
                     route.PresentForeign();
@@ -667,6 +667,7 @@ public partial class SecondaryViewportPresentationTests
             target.Backend.PostCopy += this.hooks.BindDetour<Action>("PostImGuiCopy");
             target.Backend.RendererDeviceLost += this.hooks.BindDetour<Action<int>>("OnRendererDeviceLost");
             target.Backend.TargetIncompatible += this.hooks.BindDetour<Action>("OnTargetIncompatible");
+            target.Backend.FrameInterrupted += this.hooks.BindDetour<Action>("OnFrameInterrupted");
             this.hooks.InstallHook(
                 "kernelDeviceSwapchainPresentHook", "kernelDeviceSwapchainPresentFallback",
                 this.NativePresent, () => Assert.Fail("Unexpected kernel Present fallback."));

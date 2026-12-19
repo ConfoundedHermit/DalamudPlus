@@ -20,6 +20,7 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
     private GeometryShaderState geometryShaderState;
     private PixelShaderState pixelShaderState;
     private ComputeShaderState computeShaderState;
+    private D3D11PredicationScope predication;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="D3D11DeviceContextStateBackup"/> struct,
@@ -40,21 +41,24 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
         this.geometryShaderState = GeometryShaderState.From(ctx);
         this.pixelShaderState = PixelShaderState.From(ctx);
         this.computeShaderState = ComputeShaderState.From(featureLevel, ctx);
+        this.predication = new(ctx, restoreUnbound: true);
     }
 
     /// <inheritdoc/>
     public void Dispose()
     {
+        // D3D11 rejects input bindings that overlap a writable view left by the pass.
+        this.predication.Dispose();
+        this.outputMergerState.Dispose();
+        this.computeShaderState.Dispose();
         this.inputAssemblerState.Dispose();
         this.rasterizerState.Dispose();
-        this.outputMergerState.Dispose();
         this.constantBufferState.Dispose();
         this.vertexShaderState.Dispose();
         this.hullShaderState.Dispose();
         this.domainShaderState.Dispose();
         this.geometryShaderState.Dispose();
         this.pixelShaderState.Dispose();
-        this.computeShaderState.Dispose();
     }
 
     /// <summary>
@@ -248,6 +252,8 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
                 else
                 {
                     // The UAV pointer starts at the first restored slot, matching UAVStartSlot.
+                    var preserveCounters = stackalloc uint[UavCountMax];
+                    new Span<uint>(preserveCounters, (int)uavc).Fill(uint.MaxValue);
                     ctx->OMSetRenderTargetsAndUnorderedAccessViews(
                         rtvc,
                         (ID3D11RenderTargetView**)pThis->rtvs,
@@ -255,7 +261,7 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
                         uavlb,
                         uavc,
                         (ID3D11UnorderedAccessView**)pThis->uavs + uavlb,
-                        null);
+                        preserveCounters);
                 }
 
                 this.context.Reset();
@@ -690,9 +696,7 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
         public static ComputeShaderState From(D3D_FEATURE_LEVEL featureLevel, ID3D11DeviceContext* ctx)
         {
             var state = default(ComputeShaderState);
-            state.uavCount = featureLevel >= D3D_FEATURE_LEVEL.D3D_FEATURE_LEVEL_11_1
-                             ? TerraFX.Interop.DirectX.D3D11.D3D11_1_UAV_SLOT_COUNT
-                             : TerraFX.Interop.DirectX.D3D11.D3D11_PS_CS_UAV_REGISTER_COUNT;
+            state.uavCount = GetUavCount(featureLevel);
             state.context.Attach(ctx);
             ctx->AddRef();
             state.instCount = InstanceCount;
@@ -700,7 +704,22 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             ctx->CSGetSamplers(0, SamplerCount, (ID3D11SamplerState**)state.samplers);
             ctx->CSGetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)state.resources);
             ctx->CSGetUnorderedAccessViews(0, (uint)state.uavCount, (ID3D11UnorderedAccessView**)state.uavs);
+            // Setting our render target replaces OM outputs. Compute UAVs survive that call
+            // and can prevent any command in this pass from sampling its texture.
+            if (new ReadOnlySpan<ulong>(state.uavs, state.uavCount).ContainsAnyExcept(0UL))
+                UnbindOutputs(featureLevel, ctx);
             return state;
+        }
+
+        /// <summary>Removes writable compute bindings before a pass or a requested reset.</summary>
+        /// <param name="featureLevel">The device feature level.</param>
+        /// <param name="ctx">The immediate context.</param>
+        public static void UnbindOutputs(D3D_FEATURE_LEVEL featureLevel, ID3D11DeviceContext* ctx)
+        {
+            var count = GetUavCount(featureLevel);
+            var empty = stackalloc nint[UavCountMax];
+            new Span<nint>(empty, count).Clear();
+            ctx->CSSetUnorderedAccessViews(0, (uint)count, (ID3D11UnorderedAccessView**)empty, null);
         }
 
         /// <inheritdoc/>
@@ -712,10 +731,12 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
 
             fixed (ComputeShaderState* pThis = &this)
             {
+                var preserveCounters = stackalloc uint[UavCountMax];
+                new Span<uint>(preserveCounters, this.uavCount).Fill(uint.MaxValue);
+                ctx->CSSetUnorderedAccessViews(0, (uint)this.uavCount, (ID3D11UnorderedAccessView**)pThis->uavs, preserveCounters);
                 ctx->CSSetShader(pThis->shader, (ID3D11ClassInstance**)pThis->insts, pThis->instCount);
                 ctx->CSSetSamplers(0, SamplerCount, (ID3D11SamplerState**)pThis->samplers);
                 ctx->CSSetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)pThis->resources);
-                ctx->CSSetUnorderedAccessViews(0, (uint)this.uavCount, (ID3D11UnorderedAccessView**)pThis->uavs, null);
 
                 foreach (ref var b in new Span<ComPtr<ID3D11SamplerState>>(pThis->samplers, SamplerCount))
                     b.Dispose();
@@ -729,5 +750,10 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
                 pThis->shader.Dispose();
             }
         }
+
+        private static int GetUavCount(D3D_FEATURE_LEVEL featureLevel) =>
+            featureLevel >= D3D_FEATURE_LEVEL.D3D_FEATURE_LEVEL_11_1
+                ? UavCountMax
+                : TerraFX.Interop.DirectX.D3D11.D3D11_PS_CS_UAV_REGISTER_COUNT;
     }
 }

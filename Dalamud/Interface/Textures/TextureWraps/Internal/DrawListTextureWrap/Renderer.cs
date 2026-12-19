@@ -104,9 +104,9 @@ internal sealed unsafe partial class DrawListTextureWrap
 
             using var guard = graphics.Lock();
             target.textureManager.CheckOffscreenDevice(graphics.Device);
+            using var state = graphics.Backup();
             var premultiplied = clearColor * new Vector4(clearColor.W, clearColor.W, clearColor.W, 1);
             graphics.Context->ClearRenderTargetView(target.rtvPremultiplied.Get(), (float*)&premultiplied);
-            using var state = graphics.Backup();
             this.RenderDrawData(target.rtvPremultiplied.Get(), drawData);
             this.MakeStraight(target.srvPremultiplied.Get(), target.rtv.Get());
         }

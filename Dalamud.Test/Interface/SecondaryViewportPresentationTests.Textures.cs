@@ -349,6 +349,7 @@ public partial class SecondaryViewportPresentationTests
         {
             this.Textures = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
             GC.SuppressFinalize(this.Textures);
+            SetField(this.Textures, "disposeCts", new CancellationTokenSource());
             SetField(this.Textures, "interfaceManager", manager);
             SetField(this.Textures, "dalamudConfiguration", new DalamudConfiguration { UseTexturePluginTracking = false });
             PointerWriter(typeof(TextureManager), "device")(this.Textures, device);

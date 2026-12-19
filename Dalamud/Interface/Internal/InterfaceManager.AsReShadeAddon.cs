@@ -143,6 +143,10 @@ internal unsafe partial class InterfaceManager
             check.End(FrameTimingOutcome.Completed, target);
             check = default;
             outcome = this.DrawPublishedFrame(active, this.publicationKernel, this.publicationGeneration, admission);
+            // Render can report a failed operation even when the retained device remains healthy.
+            // Abort the publication just as on a thrown error, before another event can add a strike.
+            if (outcome != FrameTimingOutcome.Completed && admission.CanObserve)
+                admission.Invalidate();
         }
         catch (Exception ex)
         {

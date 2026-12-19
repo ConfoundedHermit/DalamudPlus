@@ -88,6 +88,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
 
     private readonly ConcurrentQueue<Action> runBeforeImGuiRender = new();
     private readonly ConcurrentQueue<Action> runAfterImGuiRender = new();
+    private readonly CancellationTokenRegistration unloadRegistration;
     private readonly Lock renderDalamudLock = new();
     private readonly InterfaceCallbackLifetime callbackLifetime = new();
 
@@ -97,6 +98,8 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     private readonly AssertHandler assertHandler = new();
     private readonly GamepadAutoExit gamepadAutoExit = new();
 
+    private bool retirementClosed;
+    private CancellationTokenSource? renderQueueShutdown;
     private Task? hookCleanupTask;
     private int renderDepth;
     private bool servicingDisplayQueues;
@@ -125,6 +128,8 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     [ServiceManager.ServiceConstructor]
     private InterfaceManager()
     {
+        this.unloadRegistration = ServiceManager.UnloadCancellationToken.UnsafeRegister(
+            static state => ((InterfaceManager)state!).CloseRenderQueues(), this);
         this.framework.Update += this.FrameworkOnUpdate;
         this.clientState.Login += this.OnLogin;
     }
@@ -324,6 +329,8 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     /// <returns>A task that completes once callbacks have returned and interface resources are released.</returns>
     async Task IInternalAsyncDisposableService.DisposeServiceAsync()
     {
+        this.CloseRenderQueues();
+        this.unloadRegistration.Unregister();
         this.clientState.Login -= this.OnLogin;
 
         // Stop interception on the framework thread, but yield it while worker callbacks return.
@@ -360,8 +367,19 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     public void DeferUntilFrameRetired(Action action)
     {
         using var request = FrameTimingDetail.Begin(DetailPhase.RetireRequest, DetailGroup.Retirement);
-        this.pendingRetireQueue.Enqueue(new(action, request.Id, request.CaptureId));
+        var retirement = new Retirement(action, request.Id, request.CaptureId);
+        lock (this.pendingRetireQueue)
+        {
+            if (!this.retirementClosed)
+            {
+                this.pendingRetireQueue.Enqueue(retirement);
+                request.End();
+                return;
+            }
+        }
+
         request.End();
+        retirement.InvokeSafely();
     }
 
     /// <summary>
@@ -378,120 +396,43 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     public void EnqueueDeferredDispose(IDisposable locked)
         => this.DeferUntilFrameRetired(locked.Dispose);
 
-    /// <summary>Queues an action before the backend render call in a serialized presentation callback.</summary>
-    /// <remarks>The action runs on the presentation thread, which may differ from the game thread.</remarks>
-    /// <param name="action">The action.</param>
-    /// <returns>A <see cref="Task"/> that resolves once <paramref name="action"/> is run.</returns>
-    public Task RunBeforeImGuiRender(Action action)
-    {
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var enqueue = FrameTimingDetail.Begin(DetailPhase.EnqueueBefore, DetailGroup.Queue);
-        // Capture only numeric IDs. The consumer can run on another thread before Enqueue even returns.
-        var (request, capture) = (enqueue.Id, enqueue.CaptureId);
-        this.runBeforeImGuiRender.Enqueue(
-            () =>
-            {
-                try
-                {
-                    using var call = FrameTimingDetail.Begin(DetailPhase.ExecuteBefore, DetailGroup.Queue, link: request, linkCapture: capture);
-                    action();
-                    call.End();
-                    tcs.SetResult();
-                }
-                catch (Exception e)
-                {
-                    tcs.SetException(e);
-                }
-            });
-        enqueue.End();
-        return tcs.Task;
-    }
+    /// <summary>Queues an action before the next admitted render.</summary>
+    /// <param name="action">Work to perform on the presentation thread.</param>
+    /// <param name="cancellationToken">Cancels work that has not started.</param>
+    /// <returns>The completion of the action.</returns>
+    public Task RunBeforeImGuiRender(Action action, CancellationToken cancellationToken = default) =>
+        this.RunBeforeImGuiRender(() =>
+        {
+            action();
+            return true;
+        }, cancellationToken);
 
-    /// <summary>Queues a function before the backend render call in a serialized presentation callback.</summary>
-    /// <remarks>The function runs on the presentation thread, which may differ from the game thread.</remarks>
-    /// <typeparam name="T">The type of the return value.</typeparam>
-    /// <param name="func">The function.</param>
-    /// <returns>A <see cref="Task"/> that resolves once <paramref name="func"/> is run.</returns>
-    public Task<T> RunBeforeImGuiRender<T>(Func<T> func)
-    {
-        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var enqueue = FrameTimingDetail.Begin(DetailPhase.EnqueueBefore, DetailGroup.Queue);
-        var (request, capture) = (enqueue.Id, enqueue.CaptureId);
-        this.runBeforeImGuiRender.Enqueue(
-            () =>
-            {
-                try
-                {
-                    using var call = FrameTimingDetail.Begin(DetailPhase.ExecuteBefore, DetailGroup.Queue, link: request, linkCapture: capture);
-                    var result = func();
-                    call.End();
-                    tcs.SetResult(result);
-                }
-                catch (Exception e)
-                {
-                    tcs.SetException(e);
-                }
-            });
-        enqueue.End();
-        return tcs.Task;
-    }
+    /// <summary>Queues a function before the next admitted render.</summary>
+    /// <typeparam name="T">The result type.</typeparam>
+    /// <param name="func">Work to perform on the presentation thread.</param>
+    /// <param name="cancellationToken">Cancels work that has not started.</param>
+    /// <returns>The result of the function.</returns>
+    public Task<T> RunBeforeImGuiRender<T>(Func<T> func, CancellationToken cancellationToken = default) =>
+        this.EnqueueRenderWork(this.runBeforeImGuiRender, func, cancellationToken, DetailPhase.EnqueueBefore, DetailPhase.ExecuteBefore);
 
-    /// <summary>Queues an action after the backend render call in a serialized presentation callback.</summary>
-    /// <remarks>The action runs on the presentation thread, which may differ from the game thread.</remarks>
-    /// <param name="action">The action.</param>
-    /// <returns>A <see cref="Task"/> that resolves once <paramref name="action"/> is run.</returns>
-    public Task RunAfterImGuiRender(Action action)
-    {
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var enqueue = FrameTimingDetail.Begin(DetailPhase.EnqueueAfter, DetailGroup.Queue);
-        var (request, capture) = (enqueue.Id, enqueue.CaptureId);
-        this.runAfterImGuiRender.Enqueue(
-            () =>
-            {
-                try
-                {
-                    using var call = FrameTimingDetail.Begin(DetailPhase.ExecuteAfter, DetailGroup.Queue, link: request, linkCapture: capture);
-                    action();
-                    call.End();
-                    tcs.SetResult();
-                }
-                catch (Exception e)
-                {
-                    tcs.SetException(e);
-                }
-            });
-        enqueue.End();
-        return tcs.Task;
-    }
+    /// <summary>Queues an action after the next admitted render.</summary>
+    /// <param name="action">Work to perform on the presentation thread.</param>
+    /// <param name="cancellationToken">Cancels work that has not started.</param>
+    /// <returns>The completion of the action.</returns>
+    public Task RunAfterImGuiRender(Action action, CancellationToken cancellationToken = default) =>
+        this.RunAfterImGuiRender(() =>
+        {
+            action();
+            return true;
+        }, cancellationToken);
 
-    /// <summary>Queues a function after the backend render call in a serialized presentation callback.</summary>
-    /// <remarks>The function runs on the presentation thread, which may differ from the game thread.</remarks>
-    /// <typeparam name="T">The type of the return value.</typeparam>
-    /// <param name="func">The function.</param>
-    /// <returns>A <see cref="Task"/> that resolves once <paramref name="func"/> is run.</returns>
-    public Task<T> RunAfterImGuiRender<T>(Func<T> func)
-    {
-        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var enqueue = FrameTimingDetail.Begin(DetailPhase.EnqueueAfter, DetailGroup.Queue);
-        var (request, capture) = (enqueue.Id, enqueue.CaptureId);
-        this.runAfterImGuiRender.Enqueue(
-            () =>
-            {
-                try
-                {
-                    using var call = FrameTimingDetail.Begin(DetailPhase.ExecuteAfter, DetailGroup.Queue, link: request, linkCapture: capture);
-                    var result = func();
-                    call.End();
-                    tcs.SetResult(result);
-                }
-                catch (Exception e)
-                {
-                    tcs.SetException(e);
-                }
-            });
-        enqueue.End();
-        return tcs.Task;
-    }
+    /// <summary>Queues a function after the next admitted render.</summary>
+    /// <typeparam name="T">The result type.</typeparam>
+    /// <param name="func">Work to perform on the presentation thread.</param>
+    /// <param name="cancellationToken">Cancels work that has not started.</param>
+    /// <returns>The result of the function.</returns>
+    public Task<T> RunAfterImGuiRender<T>(Func<T> func, CancellationToken cancellationToken = default) =>
+        this.EnqueueRenderWork(this.runAfterImGuiRender, func, cancellationToken, DetailPhase.EnqueueAfter, DetailPhase.ExecuteAfter);
 
     /// <summary>
     /// Get video memory information.
@@ -768,7 +709,10 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         using (this.hookCleanupLock.EnterScope())
             SwapChainHelper.ResetGameDisplaySwapChain();
 
-        // Drain remaining retirement actions after backend disposal, without acquiring snapshot write access.
+        // Once the backend has drained, a release either joins this final batch or can run immediately.
+        lock (this.pendingRetireQueue)
+            this.retirementClosed = true;
+
         foreach (var action in this.frameRetireActions)
             action.InvokeSafely();
         this.frameRetireActions.Clear();
@@ -832,7 +776,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         // A consumed snapshot also appears empty. After the first publication the next
         // game draw owns both queues, except when draining work on a terminal device.
         if (activeBackend is Dx11Win32Backend { IsGameBackend: true, IsSnapshotLockHeld: false } game &&
-            (this.publicationKernel == 0 || game.IsDeviceLost || game.IsTargetIncompatible) &&
+            (this.publicationKernel == 0 || game.IsRenderingTerminated) &&
             nativePresentDepth == 0 && Volatile.Read(ref this.gamePresentActive) == 0 && !game.HasGameSnapshot &&
             !this.servicingDisplayQueues)
         {
@@ -855,7 +799,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
 
     private (IImGuiBackend? Backend, FrameTimingOutcome Outcome) CheckAtlas(IImGuiBackend activeBackend)
     {
-        if (!activeBackend.IsDeviceLost && !activeBackend.IsTargetIncompatible && !this.dalamudAtlas!.HasBuiltAtlas)
+        if (!activeBackend.IsRenderingTerminated && !this.dalamudAtlas!.HasBuiltAtlas)
         {
             if (this.dalamudAtlas.BuildTask.Exception != null)
             {
@@ -934,7 +878,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
                 before.End();
             }
 
-            if (!activeBackend.IsDeviceLost)
+            if (!activeBackend.IsRenderingTerminated)
             {
                 this.UpdateGameViewportFlags();
             }
@@ -1241,6 +1185,14 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     {
         this.eventAdmission?.Invalidate();
         Log.Error("Suspending the Dalamud overlay after a change of rendering device.");
+        this.ReleaseOverlayInput();
+    }
+
+    private void OnFrameInterrupted()
+    {
+        this.eventAdmission?.Invalidate();
+        this.CloseRenderQueues();
+        Log.Error("Suspending the Dalamud overlay after an interrupted ImGui frame could not be completed safely.");
         this.ReleaseOverlayInput();
     }
 

@@ -112,6 +112,48 @@ public sealed class FrameTimingRouteHistoryTests
         Assert.Equal(1, range.Cadence.Single(row => row.Source == Late.Source).Samples.Statistics.Count);
     }
 
+    [Fact]
+    public void LosingRouteHistoryDoesNotRelabelEarlierRecordsOrHideTheKnownSuffix()
+    {
+        var clock = new Clock();
+        var recorder = new FrameTimingRecorder(capacity: 8, captureClock: clock);
+        recorder.SetRoute(Late);
+        Assert.True(recorder.SetEnabled(true));
+        RecordDelivery(recorder, Late);
+        clock.Now++;
+        var initial = recorder.ReadSummary()!;
+
+        // More route changes than CPU records. Only the route ring loses its starting state.
+        for (var i = 0; i < 4; i++)
+        {
+            recorder.SetRoute(Game);
+            clock.Now++;
+            recorder.SetRoute(Late);
+            clock.Now++;
+        }
+
+        var disabled = Game with { Reason = RouteReason.Disabled, Strikes = 2 };
+        recorder.SetRoute(disabled);
+        var fallbackStart = clock.Now;
+        RecordDelivery(recorder, disabled);
+        clock.Now++;
+        Assert.True(recorder.SetEnabled(false));
+        var stopped = recorder.ReadSummary(previousSummary: initial)!;
+        recorder.SetRoute(Game);
+        clock.Now++;
+        var cached = recorder.ReadSummary(previousSummary: stopped)!;
+        Assert.Equal(0, cached.EvictedRecords);
+        Assert.Same(stopped.Routes, cached.Routes);
+        var all = FrameTimingRange.Create(cached, cached.RetainedFromTick, cached.CutoffTick, 60);
+        Assert.True(all.Presentation.Uncertain);
+        Assert.Null(all.Presentation.Start);
+        Assert.Equal(disabled, all.Presentation.End);
+        var suffix = FrameTimingRange.Create(cached, fallbackStart, cached.CutoffTick, 60);
+        Assert.False(suffix.Presentation.Uncertain);
+        Assert.Equal(Game.Source, suffix.Presentation.Source);
+        Assert.Equal((RouteReason.Disabled, 1), Assert.Single(suffix.Presentation.Fallbacks));
+    }
+
     private static void RecordDelivery(FrameTimingRecorder recorder, ReShadeRoute route)
     {
         var draw = recorder.Begin(route.Source, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Draw);

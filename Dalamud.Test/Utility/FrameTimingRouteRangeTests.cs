@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 
 using Dalamud.Interface.Internal.ReShadeHandling;
@@ -121,9 +122,11 @@ public sealed class FrameTimingRouteRangeTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void RawEntriesNeverPairWithMatchedDeliveries(bool legacyFirst)
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void RawEntriesNeverPairWithMatchedDeliveries(bool gpu, bool legacyFirst)
     {
         FrameTimingRecord[] rows =
         [
@@ -131,9 +134,9 @@ public sealed class FrameTimingRouteRangeTests
             .. Delivery(130, Early), Entry(140, Early), Point(140, Early, FrameTimingSpan.MainDuplicate), Exit(140, Early),
             Kernel(105), Kernel(135), Kernel(107, true), Kernel(137, true),
         ];
-        var matched = Project(Create(new([new(100, Early)]), rows));
-        var legacy = Project(Create(null, rows.Where(static row => row.Kind != FrameTimingRecordKind.Point)
-                                               .Select(static row => row with { Role = FrameTimingRole.Unknown }).ToArray()));
+        var matched = ConvertAndInspect(Create(new([new(100, Early)]), rows));
+        var legacy = ConvertAndInspect(Create(null, rows.Where(static row => row.Kind != FrameTimingRecordKind.Point)
+                                                         .Select(static row => row with { Role = FrameTimingRole.Unknown }).ToArray()));
         var comparison = legacyFirst ? FrameTimingCaptureComparison.Compare(legacy, matched) : FrameTimingCaptureComparison.Compare(matched, legacy);
         var early = comparison.Cadence.Where(row => row.Source == Early.Source).ToArray();
         Assert.Equal(2, early.Length);
@@ -146,6 +149,49 @@ public sealed class FrameTimingRouteRangeTests
         Assert.Contains(FrameTimingComparisonLimit.CadenceMeasuresDiffer, comparison.Limits);
         Assert.Equal(0, Assert.Single(comparison.Cadence, row => row.Source == FrameTimingSource.KernelPresent).Statistics.P50.Delta);
         Assert.Equal(0, Assert.Single(comparison.Cadence, row => row.Source == FrameTimingSource.FrameworkUpdate).Statistics.P50.Delta);
+
+        FrameTimingCaptureProjection ConvertAndInspect(FrameTimingSummary summary)
+        {
+            var old = summary.Routes is null;
+            var options = new FrameTimingCaptureOptions(TimeSpan.Zero, null, new(60, Early.Source, false, false, "1", "test", null), new("", "", false))
+            {
+                Details = FrameTimingGpu.RequiredGroups,
+                GpuTiming = gpu,
+            };
+            var role = old ? FrameTimingRole.Unknown : FrameTimingRole.Draw;
+            var callback = new DetailRecord(1, 0, 1, 100, 102, 0, 100, 1, 1, 0, -1, -1, 0, 0, 0,
+                                            DetailPhase.OverlayCallback, Early.Source, DetailPass.Unknown, DetailResult.Completed, role);
+            var draw = callback with { Id = 2, ParentId = 1, Link = 0, Phase = DetailPhase.CustomCallback, Pass = DetailPass.Direct };
+            var capture = new FrameTimingFrozenCapture(options, FrameTimingCaptureStopReason.Manual, summary, 100, [], true)
+            {
+                CollectorVersion = old ? (gpu ? 6 : 5) : 0,
+                Details = new(options.Details, [callback, draw], [], 0, 0, 0, 100, 0),
+                Gpu = gpu ? new(1, 100, 200, 1000, 0,
+                    [new(1, 1, draw.Id, 0, 0, 1, 0, draw.Phase, draw.Pass, 100, 101, [120], 120, FrameTimingGpuStatus.Completed, 10, 11, 1000)]) : null,
+            };
+            var directory = Directory.CreateTempSubdirectory("dalamud-route-comparison-");
+            try
+            {
+                var path = Path.Combine(directory.FullName, "original.frametime");
+                var shared = Path.Combine(directory.FullName, "shared.frametime");
+                var token = TestContext.Current.CancellationToken;
+                FrameTimingCaptureFile.Write(path, capture);
+                var preview = FrameTimingCaptureComparison.Inspect(path, token);
+                FrameTimingCaptureFile.ConvertToSanitized(path, preview.Digest!, shared, token);
+                var result = FrameTimingCaptureComparison.Inspect(shared, token);
+                Assert.Equal((old ? 5 : 7) + (gpu ? 1 : 0), result.Metadata.CollectorVersion);
+                Assert.True(result.Metadata.IsSanitized);
+                var detail = Assert.Single(result.Metadata.Details!.Distributions, row => row.Longest.Phase == draw.Phase);
+                Assert.Equal((Early.Source, role), (detail.Longest.Source, detail.Longest.Role));
+                if (gpu)
+                    Assert.Equal(1, Assert.Single(result.Metadata.Gpu!.Records).Milliseconds);
+                return result;
+            }
+            finally
+            {
+                directory.Delete(recursive: true);
+            }
+        }
     }
 
     [Fact]

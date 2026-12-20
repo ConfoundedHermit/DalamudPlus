@@ -87,14 +87,16 @@ public class FrameTimingCaptureCapacityTests
                    series => Assert.Equal(cycles - 1, series.Intervals.Length));
     }
 
-    [Fact]
-    public async Task GameFallbackWithObservationAndFrameworkReacquisitionReachesDeadline()
+    [Theory]
+    [InlineData(60, false)]
+    [InlineData(120, true)]
+    public async Task GameFallbackWithObservationAndFrameworkReacquisitionStopsAtDeadlineOrCapacity(int seconds, bool reachesCapacity)
     {
         const int cyclesPerSecond = 144;
-        const int cycles = 60 * cyclesPerSecond;
+        var cycles = seconds * cyclesPerSecond;
         var clock = new CycleClock(cyclesPerSecond);
         var recorder = new FrameTimingRecorder(capacity: 32, captureClock: clock);
-        var options = ManualOptions with { Duration = TimeSpan.FromMinutes(1) };
+        var options = ManualOptions with { Duration = TimeSpan.FromSeconds(seconds) };
         var events = new ReShadeEventAdmission(ReShadeHandlingMode.Default);
         for (var strike = 1; strike <= 2; strike++)
         {
@@ -123,6 +125,14 @@ public class FrameTimingCaptureCapacityTests
         clock.SetTimestamp(status.DeadlineTick!.Value);
         recorder.StopCapture();
         var frozen = await WaitForFrozenAsync(recorder);
+        if (reachesCapacity)
+        {
+            Assert.Equal(FrameTimingCaptureStopReason.Capacity, frozen.StopReason);
+            Assert.Equal(FrameTimingCaptureLimits.MaximumRecords, frozen.Summary.Records.Count);
+            Assert.True(frozen.Summary.CutoffTick < status.DeadlineTick.Value);
+            return;
+        }
+
         Assert.Equal(FrameTimingCaptureStopReason.Deadline, frozen.StopReason);
         Assert.Equal(39 * cycles, frozen.Summary.Records.Count);
         Assert.Equal(cycles * FrameTimingCaptureLimits.PlanningRecordsPerCycle, frozen.Summary.Capacity);
@@ -161,6 +171,47 @@ public class FrameTimingCaptureCapacityTests
             Assert.Equal(FrameTimingOutcome.Completed, entry.Outcome);
             Assert.Equal(replay.OperationId, entry.ReplayParentId);
             Assert.Equal(replay.SnapshotId, entry.SnapshotId);
+        }
+        finally
+        {
+            recorder.Shutdown();
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData((int)FrameTimingSource.GameOverlay)]
+    [InlineData((int)FrameTimingSource.ReShadePresent)]
+    [InlineData((int)FrameTimingSource.ReShadeLatePresent)]
+    [InlineData((int)FrameTimingSource.None)]
+    public async Task InspectionKeepsRendererAttributionWhenNoParentRowWasCaptured(int source)
+    {
+        var recorder = new FrameTimingRecorder(capacity: 32, captureCapacity: 32, captureClock: new AdvancingClock());
+        var directory = Directory.CreateTempSubdirectory("dalamud-frame-attribution-");
+        try
+        {
+            Assert.True(recorder.SetEnabled(true));
+            var expected = (FrameTimingSource)source;
+            var parent = expected == FrameTimingSource.None
+                             ? default
+                             : recorder.Begin(expected, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Draw);
+            Assert.True(recorder.TryStartCapture(ManualOptions, out var error), error);
+            FrameTimingActiveCapture.Replay entry;
+            using (var observation = recorder.BeginCapturePoint())
+                entry = observation.RecordReplay(default, observation.SampleReplayEntryTick(), parent);
+            Assert.True(recorder.StopCapture());
+            entry.CompleteIndependent(FrameTimingOutcome.Completed);
+            parent.End();
+
+            var frozen = await WaitForFrozenAsync(recorder);
+            Assert.Equal(FrameTimingSpan.CaptureReplayEntry, Assert.Single(frozen.Summary.Records).Span);
+            var path = Path.Combine(directory.FullName, "shared.frametime");
+            FrameTimingCaptureFile.Write(path, frozen, sanitize: true);
+            var inspected = FrameTimingCaptureComparison.Inspect(path, TestContext.Current.CancellationToken);
+            Assert.Null(inspected.Metadata.Details);
+            var operation = Assert.Single(inspected.Metadata.Recovery.Operations);
+            Assert.Equal(expected, operation.Source);
+            Assert.Equal(expected != FrameTimingSource.None, operation.ParentOperationId.HasValue);
         }
         finally
         {

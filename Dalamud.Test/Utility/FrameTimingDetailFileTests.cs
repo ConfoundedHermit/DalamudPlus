@@ -21,7 +21,9 @@ public sealed class FrameTimingDetailFileTests : IDisposable
         // A partial block follows a full one. The open parent began in the lead-in and
         // follows its children in file order, as can happen after ring wraparound.
         var records = Enumerable.Range(2, 512).Select(i => Child() with { Id = i, Owner = 1 + (i % 2) }).Append(Parent()).ToImmutableArray();
-        var capture = Capture(records);
+        var label = new string('☃', DetailOwner.MaxLabelLength);
+        var fixture = Capture(records);
+        var capture = fixture with { Details = fixture.Details! with { Owners = [new(label, 1), new(label, long.MaxValue)] } };
         var path = this.Write(capture);
         var document = FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken);
         var actual = Assert.IsType<FrameTimingDetails>(document.Capture.Details);
@@ -43,11 +45,12 @@ public sealed class FrameTimingDetailFileTests : IDisposable
         var fullBlockBytes = Encoding.UTF8.GetByteCount(lines[^2]) + 2;
         Assert.Equal(63492, fullBlockBytes);
         Assert.All(lines, line => Assert.InRange(line.Length, 1, 64 * 1024));
-        const long maximumSummaryBytes = 403L * 1024 * 1024;
         var maximumBlocks = (DetailBuffer.Capacity + 511) / 512;
-        // Even if every code unit in the owner label is JSON-escaped, one owner fits in 1 KiB.
-        var maximumBytes = maximumSummaryBytes + (maximumBlocks * fullBlockBytes) + (DetailBuffer.MaxOwners * 1024L);
-        Assert.InRange(maximumBytes, 1, FrameTimingCaptureFile.MaximumFileBytes);
+        // Check the contributor allowance used by AggregateLimitAllowsMaximumWriterOutput
+        // with every UTF-16 code unit in the last owner label escaped by the JSON writer.
+        var maximumOwnerBytes = Encoding.UTF8.GetByteCount(lines[^3]) + 2L;
+        var maximumBytes = (maximumBlocks * fullBlockBytes) + (DetailBuffer.MaxOwners * maximumOwnerBytes);
+        Assert.InRange(maximumBytes, 1, 79L * 1024 * 1024);
     }
 
     [Fact]

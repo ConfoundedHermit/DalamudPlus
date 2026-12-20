@@ -94,6 +94,54 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Fact]
+    public void RepeatedFirstUseFailuresBackOffAndResetAfterRecovery()
+    {
+        RunOnOwner(() =>
+        {
+            using var device = new NativeComObject(13);
+            using var fixture = new BackendFixture();
+            var backend = fixture.Backend;
+            var renderer = backend.Renderer;
+            var attempts = 0;
+            var builds = 0;
+            backend.BuildUi += () => builds++;
+            device.SetCallback(12, new CreateOffscreenShader((nint _, nint _, nuint _, nint _, out nint value) =>
+            {
+                attempts++;
+                value = 0;
+                return unchecked((int)0x80004005);
+            }));
+
+            foreach (var skips in new[] { 0, 0, 0, 1, 3, 7, 15, 15 })
+            {
+                FailFirstUse(renderer, device, backend.Step);
+                for (var i = 0; i < skips; ++i)
+                    Assert.Equal(FrameTimingOutcome.Skipped, backend.Step(default));
+            }
+
+            Assert.Equal(8, attempts);
+            Assert.Equal(0, builds);
+            Assert.Equal(FrameTimingOutcome.Completed, backend.Step(default));
+            Assert.Equal(1, builds);
+            Assert.Equal(FrameTimingOutcome.Completed, backend.Render(default));
+
+            // Require setup again after publication. Recovery must have reset the retry interval.
+            var shader = ReadComPointer(renderer, "vertexShader");
+            PointerWriter(typeof(Dx11Renderer), "vertexShader")(renderer, 0);
+            Marshal.Release(shader);
+            for (var i = 0; i < 4; ++i)
+                FailFirstUse(renderer, device, backend.Step);
+            Assert.Equal(FrameTimingOutcome.MissingSnapshot, backend.Render(default));
+
+            // A pending delay must never postpone resize or terminal device handling.
+            using (backend.BeginResize())
+                Assert.Equal(FrameTimingOutcome.Suspended, backend.Step(default));
+            backend.ReportDeviceFailure(DXGI.DXGI_ERROR_DEVICE_REMOVED);
+            Assert.Equal(FrameTimingOutcome.Suspended, backend.Step(default));
+        });
+    }
+
+    [Fact]
     public void FirstUseFontPageFailureKeepsPixelsAndReleasesUnpublishedViewsWithoutRetirement()
     {
         RunOnOwner(() =>

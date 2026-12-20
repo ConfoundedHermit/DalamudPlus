@@ -64,6 +64,8 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     private bool disposed;
     private volatile bool frameInterrupted;
     private bool retryingUiBuild;
+    private int rendererSetupFailures;
+    private int rendererStepsToSkip;
 
     // Protected by drawDataLock. Timing metadata belongs to the same published draw data.
     private volatile bool hasSnapshot;
@@ -888,6 +890,19 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
         if (this.IsResizeInProgress || (this.IsGameBackend && Volatile.Read(ref this.gameTextureId) == 0))
             return FrameTimingOutcome.Suspended;
 
+        // Renderer setup can fail before ImGui advances its frame count. Count eligible Steps instead.
+        var setupFailures = this.rendererSetupFailures;
+        if (setupFailures != 0)
+        {
+            if (this.rendererStepsToSkip > 0)
+            {
+                this.rendererStepsToSkip--;
+                return FrameTimingOutcome.Skipped;
+            }
+
+            this.rendererSetupFailures = 0;
+        }
+
         var captureId = step.CaptureObservationId;
         // The capture can arm during UI construction. Snapshot visibility does not depend on capture admission.
         var controls = FrameTimingCaptureControls.Instance;
@@ -904,7 +919,19 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
 
         using (var uiBuild = new FrameTimingSpanScope(step.Begin(FrameTimingSpan.UiBuild)))
         {
-            this.imguiRenderer.OnNewFrame();
+            try
+            {
+                this.imguiRenderer.OnNewFrame();
+            }
+            catch
+            {
+                this.hasSnapshot = false;
+                // Retry the first three failures immediately, then double the interval up to 16 Steps.
+                this.rendererSetupFailures = Math.Min(setupFailures + 1, 7);
+                this.rendererStepsToSkip = (1 << Math.Max(0, this.rendererSetupFailures - 3)) - 1;
+                throw;
+            }
+
             this.NewRenderFrame?.Invoke();
             this.imguiInput.NewFrame(this.targetWidth, this.targetHeight);
             this.NewInputFrame?.Invoke();

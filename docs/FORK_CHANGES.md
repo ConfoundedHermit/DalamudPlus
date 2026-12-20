@@ -110,7 +110,9 @@ Interface teardown becomes asynchronous:
 
 Scene-setup failure uses the same hook cleanup before releasing the chain, without synchronously waiting inside the failing setup callback.
 
-[ReShade registration](../Dalamud/Interface/Internal/ReShadeHandling/ReShadeAddonInterface.Registration.cs) requires verified exclusion for first registration. The launcher cannot provide that guarantee. Without a complete compatible registration, add-on requests fall back to game drawing. Shutdown stops admission, drains the managed receiver and detaches it. The rooted native callbacks remain inert until a compatible receiver attaches. Partial registration stays inert for the rest of the process.
+[Boot](../Dalamud.Boot/reshade_startup.cpp) can register ReShade callbacks once at the rewritten game entrypoint, before graphics setup or CLR startup. It requires a unique verified Full image, an eligible selection and an initial thread accompanied only by recognized Windows loader workers. Unknown thread layouts, extra threads and late injection skip first registration. Only explicit Overlay subscribes to event 81.
+
+[Managed startup](../Dalamud/Interface/Internal/ReShadeHandling/ReShadeAddonInterface.Registration.cs) binds the callbacks only when the module, API and mode match the completed registration. Without that match, add-on requests fall back to game drawing. Shutdown stops admission, drains the managed receiver and detaches it. The rooted native callbacks remain inert until a compatible receiver attaches. Partial registration stays inert for the rest of the process.
 
 [ReShade discovery](../Dalamud/Interface/Internal/ReShadeHandling/ReShadeAddonInterface.Exports.cs) takes a fresh process-module snapshot at setup. It retains the selected module while checking its identity and exports. Steady-state presentation callbacks reuse that evidence.
 

@@ -27,6 +27,13 @@ internal sealed unsafe partial class ReShadeAddonInterface
         /// <summary>Gets the module containing every native callback.</summary>
         nint AddonModule { get; }
 
+        /// <summary>Checks Boot's completed registration without calling into ReShade.</summary>
+        /// <param name="module">The verified module.</param>
+        /// <param name="apiVersion">The verified SDK version.</param>
+        /// <param name="mode">The session's add-on selection.</param>
+        /// <returns>Whether all three values match the native registration.</returns>
+        bool HasRegistration(nint module, uint apiVersion, ReShadeHandlingMode mode);
+
         /// <summary>Binds a managed thunk to the native wrapper and verifies its owner.</summary>
         /// <param name="id">The selected event.</param>
         /// <param name="callback">The rooted managed callback.</param>
@@ -74,6 +81,41 @@ internal sealed unsafe partial class ReShadeAddonInterface
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate void NativePresent(ApiObject* queue, ApiObject* chain, RECT* source, RECT* dest, uint count, RECT* dirty);
 
+        /// <summary>Adopts Boot's callbacks after startup. Never writes to the live ReShade registry.</summary>
+        /// <param name="module">The retained module identified at startup.</param>
+        /// <param name="apiVersion">The API level verified for this binary.</param>
+        /// <param name="mode">The session's add-on selection.</param>
+        /// <param name="open">Opens and retains verified native exports.</param>
+        /// <returns>Whether all callbacks were bound to a matching native registration.</returns>
+        internal bool TryAdopt(nint module, uint apiVersion, ReShadeHandlingMode mode, Func<IRegistrationApi?> open)
+        {
+            lock (this.syncRoot)
+            {
+                if (this.api is not null)
+                    return false;
+
+                try
+                {
+                    var binding = open();
+                    if (binding is null || !binding.HasRegistration(module, apiVersion, mode))
+                        return false;
+
+                    // A partially bound bridge stays rooted and can never acquire a receiver.
+                    this.api = binding;
+                    this.module = module;
+                    this.apiVersion = apiVersion;
+                    this.mode = mode;
+                    this.BindCallbacks(binding);
+                    this.complete = true;
+                    return true;
+                }
+                catch (Exception)
+                {
+                    return false;
+                }
+            }
+        }
+
         /// <summary>Attempts registration once under verified module-wide exclusion.</summary>
         /// <param name="module">The retained module identified at startup.</param>
         /// <param name="apiVersion">The API level verified for this binary.</param>
@@ -113,8 +155,14 @@ internal sealed unsafe partial class ReShadeAddonInterface
                         this.module = module;
                         this.apiVersion = apiVersion;
                         this.mode = mode;
-                        if (!this.Initialize(this.api))
+                        var callbacks = this.BindCallbacks(this.api);
+                        var owner = this.api.AddonModule;
+                        if (!this.api.RegisterAddon(owner, this.apiVersion))
                             return false;
+
+                        // Registration returns void. The receiver still has to observe capability and delivery.
+                        foreach (var (id, entry) in callbacks)
+                            this.api.RegisterEvent(owner, id, entry);
                     }
 
                     this.complete = true;
@@ -156,7 +204,7 @@ internal sealed unsafe partial class ReShadeAddonInterface
         internal void Detach(ReShadeAddonInterface addon)
             => Interlocked.CompareExchange(ref this.target, null, addon);
 
-        private bool Initialize(IRegistrationApi binding)
+        private List<(AddonEvent Id, nint Entry)> BindCallbacks(IRegistrationApi binding)
         {
             var callbacks = new List<(AddonEvent Id, nint Entry)>(7);
             Bind(AddonEvent.InitSwapChain, new NativeSwapChain((chain, resize) => this.Dispatch(AddonEvent.InitSwapChain, chain, resize: resize)));
@@ -173,15 +221,7 @@ internal sealed unsafe partial class ReShadeAddonInterface
             else if (this.mode == ReShadeHandlingMode.Default)
                 Bind(AddonEvent.ReShadePresent, new NativeRuntime(runtime => this.Dispatch(AddonEvent.ReShadePresent, runtime)));
 
-            var owner = binding.AddonModule;
-            if (!binding.RegisterAddon(owner, this.apiVersion))
-                return false;
-
-            // Registration returns void. The receiver still has to observe capability and delivery.
-            foreach (var (id, entry) in callbacks)
-                binding.RegisterEvent(owner, id, entry);
-
-            return true;
+            return callbacks;
 
             void Bind(AddonEvent id, Delegate callback)
             {

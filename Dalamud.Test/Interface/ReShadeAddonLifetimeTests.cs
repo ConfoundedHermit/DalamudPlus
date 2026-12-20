@@ -220,6 +220,51 @@ public class ReShadeAddonLifetimeTests
         }
     }
 
+    [Theory]
+    [InlineData(0, 75)]
+    [InlineData(2, 0)]
+    [InlineData(3, 81)]
+    public void AdoptMatchingBootRegistrationWithoutChangingLiveDispatcher(int selection, int runtimeEvent)
+    {
+        var fixture = new RegistrationFixture { Mode = (ReShadeHandlingMode)selection, PreRegistered = true };
+        var registration = fixture.Registration;
+        var mode = fixture.Mode;
+        Assert.False(registration.TryAdopt(Module + 1, 21, mode, () => fixture));
+        Assert.False(registration.TryAdopt(Module, 18, mode, () => fixture));
+        Assert.False(registration.TryAdopt(Module, 21, ReShadeHandlingMode.None, () => fixture));
+        Assert.Empty(fixture.Events);
+        Assert.True(registration.TryAdopt(Module, 21, mode, () => fixture));
+        Assert.False(registration.TryAdopt(Module, 21, mode, () => fixture));
+        uint[] expected = [6, 8, 9, 10, 72, 74];
+        if (runtimeEvent != 0)
+            expected = [.. expected, (uint)runtimeEvent];
+        Assert.Equal(expected, fixture.Events.Keys.Select(id => (uint)id));
+        using (Attach(fixture))
+        {
+            Assert.False(fixture.TryAttach(out _));
+        }
+
+        using var replacement = Attach(fixture);
+        Assert.Equal(0, fixture.NativeRegistrations);
+    }
+
+    [Fact]
+    public void IncompleteBootBindingCannotAttachOrRetry()
+    {
+        var fixture = new RegistrationFixture { PreRegistered = true, BindingFailure = AddonEvent.Present };
+        var registration = fixture.Registration;
+        Assert.False(registration.TryAdopt(Module, 21, fixture.Mode, () => fixture));
+        Assert.False(fixture.TryAttach(out _));
+        fixture.BindingFailure = null;
+        Assert.False(registration.TryAdopt(Module, 21, fixture.Mode, () => fixture));
+        Assert.False(fixture.Register());
+        Assert.Equal(0, fixture.NativeRegistrations);
+        using var dispatcher = new NativeDispatcher(fixture.Events[AddonEvent.InitEffectRuntime]);
+        CollectGarbage();
+        dispatcher.Invoke();
+        GC.KeepAlive(fixture);
+    }
+
     [Fact]
     public void EarlyMissUnknownAbiAndUnsafeWindowNeverTouchNativeRegistration()
     {
@@ -611,6 +656,7 @@ public class ReShadeAddonLifetimeTests
         public AddonEvent? BindingFailure;
         public int Opens;
         public int NativeRegistrations;
+        public bool PreRegistered;
 
         public nint AddonModule => 0x111;
 
@@ -657,9 +703,15 @@ public class ReShadeAddonLifetimeTests
             return this;
         }
 
+        public bool HasRegistration(nint module, uint apiVersion, ReShadeHandlingMode mode)
+            => this.PreRegistered && module == Module && apiVersion == this.ApiVersion && mode == this.Mode;
+
         public nint Bind(AddonEvent id, nint callback)
         {
-            this.AssertExclusive();
+            if (this.PreRegistered)
+                this.Events.Add(id, callback);
+            else
+                this.AssertExclusive();
             Assert.NotEqual(0, callback);
             return id == this.BindingFailure ? 0 : callback;
         }

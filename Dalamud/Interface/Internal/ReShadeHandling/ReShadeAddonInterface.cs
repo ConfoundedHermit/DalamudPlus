@@ -74,6 +74,18 @@ internal sealed unsafe partial class ReShadeAddonInterface : IDisposable
     /// <summary>Gets the first unhandled receiver exception captured at the native boundary.</summary>
     public Exception? CallbackError => Volatile.Read(ref this.callbackError);
 
+    /// <summary>Binds managed callbacks to a complete native registration without changing ReShade.</summary>
+    /// <param name="module">The unique, retained ReShade module.</param>
+    /// <param name="mode">The frozen startup selection.</param>
+    /// <returns>Whether the native registration matches and all callbacks are bound.</returns>
+    public static bool TryAdoptAtStartup(ReShadeModule module, ReShadeHandlingMode mode)
+        => module.Candidates == 1 && module.Build is { Full: true } build &&
+           ProcessRegistration.TryAdopt(
+               module.Handle,
+               build.Api,
+               mode,
+               () => RegistrationApi.TryOpen(module.Handle, module.RegisterAddon, module.RegisterEventForAddon));
+
     /// <summary>Attempts first registration during the controlled startup window only.</summary>
     /// <param name="module">The unique, retained ReShade module.</param>
     /// <param name="mode">The frozen startup selection.</param>

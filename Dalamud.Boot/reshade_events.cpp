@@ -1,6 +1,8 @@
 #include <atomic>
 #include <cstdint>
 
+#include "reshade_startup.h"
+
 // Borrowed SDK objects pass through unchanged. The bridge never calls into ReShade.
 namespace reshade::api {
     struct command_list;
@@ -20,23 +22,21 @@ namespace {
         static constinit std::atomic<callback> target{};
 
         callback empty = nullptr;
-        if (!target.compare_exchange_strong(empty, reinterpret_cast<callback>(address), std::memory_order_release))
+        if (address && !target.compare_exchange_strong(empty, reinterpret_cast<callback>(address), std::memory_order_release))
             return nullptr;
 
         const callback forward = [](Args... args) {
-            target.load(std::memory_order_acquire)(args...);
+            // The native registration can precede CLR startup, or remain inert on a mismatch.
+            if (const auto receiver = target.load(std::memory_order_acquire))
+                receiver(args...);
         };
         return reinterpret_cast<void*>(forward);
     }
 }
 
-// Each event owns one immutable, process-lifetime managed callback, including on partial registration.
-extern "C" __declspec(dllexport) void* __cdecl BootReShadeBindEvent(uint32_t event_id, void* callback) noexcept {
+void* reshade::event_entry(uint32_t event_id, void* callback) noexcept {
     using namespace reshade::api;
     static_assert(sizeof(bool) == 1);
-    if (!callback)
-        return nullptr;
-
     switch (event_id) {
         case 6: return bind_event<6, swapchain*, bool>(callback); // init_swapchain
         case 8: return bind_event<8, swapchain*, bool>(callback); // destroy_swapchain
@@ -49,4 +49,9 @@ extern "C" __declspec(dllexport) void* __cdecl BootReShadeBindEvent(uint32_t eve
         case 81: return bind_event<81, effect_runtime*>(callback); // reshade_overlay
         default: return nullptr;
     }
+}
+
+// Each event owns one immutable, process-lifetime managed callback, including on partial registration.
+extern "C" __declspec(dllexport) void* __cdecl BootReShadeBindEvent(uint32_t event_id, void* callback) noexcept {
+    return callback ? reshade::event_entry(event_id, callback) : nullptr;
 }

@@ -16,11 +16,13 @@ internal sealed record ReShadeStartup(ReShadeHandlingMode Mode, SwapChainHelper.
         try
         {
             using var module = ReShadeModule.Discover();
-            // Kickoff holds only the game thread. It cannot exclude another device, the GUI or
-            // an effect worker. Only a host that controls all of these readers may supply a lease.
+            // Production can only adopt what Boot registered before graphics startup.
+            // Holding the game thread here cannot exclude a device, GUI or effect worker.
             var candidate = mode is ReShadeHandlingMode.Default or ReShadeHandlingMode.ReShadeAddonPresent or
                                 ReShadeHandlingMode.ReShadeAddonReShadeOverlay;
-            var registered = candidate && ReShadeAddonInterface.TryRegisterAtStartup(module, mode, window);
+            var registered = candidate && (window is null
+                ? ReShadeAddonInterface.TryAdoptAtStartup(module, mode)
+                : ReShadeAddonInterface.TryRegisterAtStartup(module, mode, window));
             Log.Information(
                 "ReShade startup. Candidates {Count}, version {Version}, API {Api}, full edition {Full}, requested {Mode}, hook {Hook}, registration {Registered}",
                 module.Candidates, module.Version, module.Build?.Api, module.Build?.Full, mode, hook, registered);

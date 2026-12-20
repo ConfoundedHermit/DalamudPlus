@@ -13,7 +13,7 @@
 #include "utils.h"
 #include "resource.h"
 
-HRESULT WINAPI InitializeImpl(LPVOID lpParam, HANDLE hMainThreadContinue);
+HRESULT WINAPI InitializeImpl(LPVOID lpParam, HANDLE hMainThreadContinue, bool atEntryPoint);
 
 struct RewrittenEntryPointParameters {
     char* pEntrypoint;
@@ -370,7 +370,7 @@ extern "C" void WINAPI RewrittenEntryPoint_AdjustedStack(RewrittenEntryPointPara
             throw std::runtime_error("CreateEventW");
 
         last_operation = L"InitializeImpl";
-        hr = InitializeImpl(pLoadInfo, hMainThreadContinue);
+        hr = InitializeImpl(pLoadInfo, hMainThreadContinue, true);
     } catch (const std::exception& e) {
         if (hr == S_OK) {
             const auto err = GetLastError();

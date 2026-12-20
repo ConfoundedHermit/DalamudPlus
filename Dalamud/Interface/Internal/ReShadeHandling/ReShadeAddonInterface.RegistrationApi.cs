@@ -29,6 +29,14 @@ internal sealed unsafe partial class ReShadeAddonInterface
         public nint AddonModule => this.boot.DangerousGetHandle();
 
         /// <inheritdoc/>
+        public bool HasRegistration(nint module, uint apiVersion, ReShadeHandlingMode mode)
+        {
+            var query = this.boot.GetExport("BootReShadeHasRegistration\0"u8);
+            return module == this.reShade.DangerousGetHandle() && OwnedBy(this.AddonModule, query) &&
+                   ((delegate* unmanaged[Cdecl]<nint, uint, ReShadeHandlingMode, byte>)query)(module, apiVersion, mode) != 0;
+        }
+
+        /// <inheritdoc/>
         public nint Bind(AddonEvent id, nint callback)
         {
             // Explicit registration alone is insufficient. The dispatcher looks up the module

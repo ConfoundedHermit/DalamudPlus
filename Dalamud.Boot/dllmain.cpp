@@ -19,6 +19,7 @@
 #include "veh.h"
 #include "xivfixes.h"
 #include "resource.h"
+#include "reshade_startup.h"
 
 #include "hardware_info.h"
 
@@ -30,7 +31,7 @@ static void PrintCpuGpuInfo() {
         logging::I(line);
 }
 
-HRESULT WINAPI InitializeImpl(LPVOID lpParam, HANDLE hMainThreadContinue) {
+HRESULT WINAPI InitializeImpl(LPVOID lpParam, HANDLE hMainThreadContinue, bool atEntryPoint) {
     g_startInfo.from_envvars();
 
     std::string jsonParseError;
@@ -39,6 +40,11 @@ HRESULT WINAPI InitializeImpl(LPVOID lpParam, HANDLE hMainThreadContinue) {
     } catch (const std::exception& e) {
         jsonParseError = e.what();
     }
+
+    // Only the rewritten main entrypoint can precede every game graphics owner.
+    // An existing process can also report LoadMethod::Entrypoint in the launch data.
+    const auto registration = BootReShadeRegisterAtEntryPoint(
+        atEntryPoint && jsonParseError.empty() ? g_startInfo.ConfigurationPath.c_str() : nullptr);
 
     if (g_startInfo.BootShowConsole)
         ConsoleSetup(utils::get_string_resource(IDS_APPNAME).c_str());
@@ -96,6 +102,8 @@ HRESULT WINAPI InitializeImpl(LPVOID lpParam, HANDLE hMainThreadContinue) {
             logging::E("Error: {} / {}", errno, e.what());
         }
     }
+
+    logging::I("ReShade startup: {}", reshade::registration_status(registration));
 
     auto minHookLoaded = false;
     if (const auto mhStatus = MH_Initialize(); mhStatus == MH_OK) {
@@ -297,7 +305,7 @@ HRESULT WINAPI InitializeImpl(LPVOID lpParam, HANDLE hMainThreadContinue) {
 }
 
 extern "C" DWORD WINAPI Initialize(LPVOID lpParam) {
-    return InitializeImpl(lpParam, CreateEvent(nullptr, TRUE, FALSE, nullptr));
+    return InitializeImpl(lpParam, CreateEvent(nullptr, TRUE, FALSE, nullptr), false);
 }
 
 BOOL APIENTRY DllMain(const HMODULE hModule, const DWORD dwReason, LPVOID lpReserved) {

@@ -10,6 +10,7 @@ using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
+using Dalamud.IoC.Internal;
 using Dalamud.Logging.Internal;
 using Dalamud.Plugin.Internal.Types;
 using Dalamud.Plugin.Services;
@@ -28,6 +29,7 @@ namespace Dalamud.Interface.Textures.Internal;
 
 /// <summary>Service responsible for loading and disposing ImGui texture wraps.</summary>
 [ServiceManager.EarlyLoadedService]
+[InherentDependency<DrawListTextureWrap.Renderer>] // One-shot draws need the renderer as soon as this service is published.
 internal sealed partial class TextureManager
     : IInternalAsyncDisposableService,
       ITextureProvider,
@@ -360,15 +362,19 @@ internal sealed partial class TextureManager
         }
     }
 
-    /// <summary>Propagates an offscreen device check before a plugin can catch the draw failure.</summary>
+    /// <summary>Applies the backend's policy and checks the offscreen device under its native guard.</summary>
     /// <param name="device">The device used by the offscreen target.</param>
-    internal unsafe void CheckOffscreenDevice(ID3D11Device* device)
+    /// <returns>The backend owning this device, if any, for reporting subsequent failures.</returns>
+    internal unsafe Dx11Win32Backend? CheckOffscreenDevice(ID3D11Device* device)
     {
+        var backend = this.interfaceManager.Backend is Dx11Win32Backend dx11 && dx11.Device == device ? dx11 : null;
+        backend?.ApplyMultithreadProtection();
         var reason = device->GetDeviceRemovedReason();
-        if (reason.FAILED && this.interfaceManager.Backend is Dx11Win32Backend backend && backend.Device == device)
-            backend.ReportDeviceFailure((int)reason);
+        if (reason.FAILED)
+            backend?.ReportDeviceFailure((int)reason);
 
         reason.ThrowOnError();
+        return backend;
     }
 
     /// <inheritdoc cref="ITextureProvider.CreateFromRaw"/>
@@ -493,7 +499,18 @@ internal sealed partial class TextureManager
         T Execute()
         {
             using var operation = this.EnterRenderOperation(cancellationToken);
-            return func();
+            try
+            {
+                return func();
+            }
+            catch (Exception error)
+            {
+                // The queue reports exceptions to the caller. Confirm device loss here so
+                // subsequent requests in this same frame see the renderer's terminal state.
+                if (this.interfaceManager.Backend is Dx11Win32Backend backend)
+                    backend.CheckDeviceFailure(error.HResult);
+                throw;
+            }
         }
     }
 

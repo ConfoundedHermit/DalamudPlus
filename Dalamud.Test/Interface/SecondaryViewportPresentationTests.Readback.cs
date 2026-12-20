@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.ImGuiBackend.Helpers.D3D11;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.Internal;
@@ -93,6 +94,97 @@ public partial class SecondaryViewportPresentationTests
         }
     }
 
+    [Fact]
+    public void CroppedConversionPreservesTheVertexUploadFailure()
+    {
+        using var context = new NativeComObject(90);
+        using var view = new NativeComObject(8);
+        using var texture = new NativeComObject(11);
+        using var drawer = new TextureManager.SimpleDrawerImpl();
+        var graphics = (D3D11GraphicsContext)RuntimeHelpers.GetUninitializedObject(typeof(D3D11GraphicsContext));
+        PointerWriter(typeof(D3D11GraphicsContext), "context")(graphics, context.Acquire());
+        SetField(drawer, "graphics", graphics);
+        context.SetCallback(89, new ReadTarget((nint _, uint _, out nint result, nint _) => result = view.Acquire()));
+        view.SetCallback(7, new GetOffscreenResource((nint _, out nint result) => result = texture.Acquire()));
+        texture.SetCallback(0, QueryReadbackResource(texture));
+        texture.SetCallback(10, new GetPulseDescription((nint _, out D3D11_TEXTURE2D_DESC desc) => desc = default));
+        context.SetCallback(14, new MapTexel((nint _, nint _, uint _, D3D11_MAP _, uint _, out D3D11_MAPPED_SUBRESOURCE mapped) =>
+        {
+            mapped = default;
+            return DXGI.DXGI_ERROR_DEVICE_REMOVED;
+        }));
+
+        var status = drawer.GetType().GetMethod("Draw")!.Invoke(
+            drawer, [context.Address, view.Address, new Vector2(0.5f, 0), Vector2.One, false]);
+        Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, (int)Assert.IsType<TerraFX.Interop.Windows.HRESULT>(status));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void QueuedMapFailureChecksTheRendererBeforeTheNextRequest(bool rendererLost)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var textures = new ViewportTextureFixture(target.Device, route.Manager);
+            using var view = new NativeComObject(8);
+            using var texture = new NativeComObject(11);
+            using var device = new NativeComObject(41);
+            using var context = new NativeComObject(15);
+            var maps = 0;
+            view.SetCallback(0, QueryReadbackResource(view));
+            view.SetCallback(7, new GetOffscreenResource((nint _, out nint result) => result = texture.Acquire()));
+            texture.SetCallback(0, QueryReadbackResource(texture));
+            texture.SetCallback(3, new GetPulseDevice((nint _, out nint result) => result = device.Acquire()));
+            texture.SetCallback(10, new GetPulseDescription((nint _, out D3D11_TEXTURE2D_DESC desc) => desc = new()
+            {
+                Width = 2,
+                Height = 1,
+                MipLevels = 1,
+                ArraySize = 1,
+                SampleDesc = new(1, 0),
+                Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
+                CPUAccessFlags = (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ,
+            }));
+            device.SetCallback(40, new GetOffscreenResource((nint _, out nint result) => result = context.Acquire()));
+            device.SetCallback(39, new GetDeviceRemovedReasonCallback(_ => maps == 0 ? 0 : DXGI.DXGI_ERROR_DEVICE_RESET));
+            context.SetCallback(14, new MapTexel((nint _, nint _, uint _, D3D11_MAP _, uint _, out D3D11_MAPPED_SUBRESOURCE mapped) =>
+            {
+                maps++;
+                mapped = default;
+                return DXGI.DXGI_ERROR_DEVICE_REMOVED;
+            }));
+            using var source = new ReadbackSource(view.Acquire());
+            var read = textures.Textures.GetRawImageAsync(source, default, true);
+            var next = textures.Textures.GetRawImageAsync(source, default, true);
+            var write = PointerWriter(target.Backend.GetType(), "device");
+            try
+            {
+                Assert.False(FrameTimingRecorder.Instance.IsEnabled);
+                if (rendererLost)
+                    write(target.Backend, device.Address);
+                route.Present();
+                Assert.Equal(rendererLost, target.Backend.IsDeviceLost);
+                var renderer = target.Backend.Renderer;
+                Assert.Equal(rendererLost ? 1 : 0, renderer.GetType().GetField("gpuTimingDeviceLost", PrivateInstance)!.GetValue(renderer));
+                Assert.Equal(rendererLost ? 1 : 2, maps);
+                var error = Assert.Throws<COMException>(() => read.WaitAsync(Limit).GetAwaiter().GetResult());
+                Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, error.HResult);
+                if (rendererLost)
+                    Assert.Throws<InvalidOperationException>(() => next.WaitAsync(Limit).GetAwaiter().GetResult());
+                else
+                    Assert.Throws<COMException>(() => next.WaitAsync(Limit).GetAwaiter().GetResult());
+                Assert.Equal(1, route.NativeCalls);
+            }
+            finally
+            {
+                write(target.Backend, target.Device);
+            }
+        });
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -126,9 +218,9 @@ public partial class SecondaryViewportPresentationTests
         var invalid = false;
         var interrupt = true;
         var data = GC.AllocateArray<byte>(8, pinned: true);
-        view.SetCallback(0, Query(view));
+        view.SetCallback(0, QueryReadbackResource(view));
         view.SetCallback(7, new GetOffscreenResource((nint _, out nint value) => value = texture.Acquire()));
-        texture.SetCallback(0, Query(texture));
+        texture.SetCallback(0, QueryReadbackResource(texture));
         texture.SetCallback(3, new GetPulseDevice((nint _, out nint value) => value = device.Acquire()));
         texture.SetCallback(10, new GetPulseDescription((nint _, out D3D11_TEXTURE2D_DESC desc) => desc = new()
         {
@@ -149,7 +241,7 @@ public partial class SecondaryViewportPresentationTests
             return 0;
         }));
         device.SetCallback(40, new GetOffscreenResource((nint _, out nint value) => value = context.Acquire()));
-        context.SetCallback(0, Query(gate));
+        context.SetCallback(0, QueryReadbackResource(gate));
         gate.SetMultithreadCallbacks(() => entered++, () => left++, _ => true, () => true);
         context.SetCallback(86, new GetReadbackPredicate((nint _, out nint predicate, out int value) =>
         {
@@ -228,12 +320,6 @@ public partial class SecondaryViewportPresentationTests
 
         Assert.All(new[] { view, texture, device, context, gate, staging }, resource => Assert.Equal(1, resource.ReferenceCount));
         GC.KeepAlive(data);
-
-        static GetDeviceCallback Query(NativeComObject resource) => (nint _, nint _, out nint value) =>
-        {
-            value = resource.Acquire();
-            return 0;
-        };
     }
 
     [Theory]
@@ -360,6 +446,12 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(0, source.Disposals);
         });
     }
+
+    private static GetDeviceCallback QueryReadbackResource(NativeComObject resource) => (nint _, nint _, out nint value) =>
+    {
+        value = resource.Acquire();
+        return 0;
+    };
 
     private static InterfaceManager CreateReadbackManager(out Lock renderLock, out ConcurrentQueue<Action> queue)
     {

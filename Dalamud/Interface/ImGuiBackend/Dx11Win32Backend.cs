@@ -467,6 +467,26 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
         this.enableMultithreadProtection = requested;
     }
 
+    /// <summary>Applies the current policy while holding this device's multithread guard.</summary>
+    internal void ApplyMultithreadProtection()
+    {
+        // Middleware may restore temporary protection after initialization. Track transitions even
+        // when an offscreen draw is the first operation to reassert protection.
+        using var protection = FrameTimingDetail.Begin(
+            DetailPhase.DeviceProtection, DetailGroup.Synchronization, target: this.guardId);
+        if (this.enableMultithreadProtection && !this.deviceMultithread.IsEmpty())
+        {
+            var wasProtected = this.deviceMultithread.Get()->SetMultithreadProtected(BOOL.TRUE);
+            if (!wasProtected)
+                this.restoreMultithreadProtection = true;
+            protection.End(value: wasProtected ? 1 : 0);
+        }
+        else
+        {
+            protection.End(DetailResult.Bypassed);
+        }
+    }
+
 #if DEBUG
     /// <summary>Samples outside native presentation, before Step can reassert protection.</summary>
     internal void ObserveProtectionBeforeStep()
@@ -527,6 +547,24 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     /// <param name="reason">The retained device's GetDeviceRemovedReason result.</param>
     internal void ReportDeviceFailure(int reason) =>
         this.imguiRenderer.RecordDeviceCheck(FrameTimingRecorder.Instance.Details?.Gpu, RendererDeviceCheck.FailureCheck, reason);
+
+    /// <summary>Confirms removal on the retained device while the failing operation still owns it.</summary>
+    /// <param name="status">The original operation's HRESULT, which must be returned to its caller.</param>
+    internal void CheckDeviceFailure(int status)
+    {
+        if (!Dx11Renderer.GpuQueries.IsDeviceLost(status) || this.IsDeviceLost || this.Device is null)
+            return;
+
+        try
+        {
+            // A readback can use a plugin's device. Keep sampling a healthy renderer.
+            this.ObserveDevice(FrameTimingRecorder.Instance.Details?.Gpu, RendererDeviceCheck.FailureCheck);
+        }
+        catch (Exception)
+        {
+            // A diagnostic failure must never replace the original HRESULT or exception.
+        }
+    }
 
     /// <summary>Records the first device-loss return from display Present for this backend.</summary>
     /// <param name="presenting">The caller's swap chain, which may wrap the rendering target.</param>
@@ -1273,22 +1311,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             wait.End();
             this.hold = FrameTimingDetail.Begin(DetailPhase.DeviceHold, DetailGroup.Synchronization, target: backend.guardId);
 
-            // ReShade may restore temporary protection after backend initialization. Reassert the requested
-            // policy before context use and remember disabled-to-enabled transitions for disposal.
-            using var protection = FrameTimingDetail.Begin(
-                DetailPhase.DeviceProtection, DetailGroup.Synchronization, target: backend.guardId);
-            if (backend.enableMultithreadProtection)
-            {
-                var wasProtected = this.multithread->SetMultithreadProtected(BOOL.TRUE);
-                if (!wasProtected)
-                    backend.restoreMultithreadProtection = true;
-                protection.End(value: wasProtected ? 1 : 0);
-            }
-            else
-            {
-                protection.End(DetailResult.Bypassed);
-            }
-
+            backend.ApplyMultithreadProtection();
             acquisition.End();
         }
 

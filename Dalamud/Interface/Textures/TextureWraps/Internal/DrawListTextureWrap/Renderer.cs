@@ -90,7 +90,16 @@ internal sealed unsafe partial class DrawListTextureWrap
         /// <param name="target">The admitted draw target.</param>
         /// <param name="drawData">The draw data to render.</param>
         /// <param name="clearColor">The requested straight-alpha clear color.</param>
-        public void Draw(DrawListTextureWrap target, ImDrawDataPtr drawData, Vector4 clearColor)
+        /// <param name="intermediate">Premultiplied render target retained for this draw.</param>
+        /// <param name="source">Shader view of the same premultiplied texture.</param>
+        /// <param name="output">Matching straight-alpha output.</param>
+        public void Draw(
+            DrawListTextureWrap target,
+            ImDrawDataPtr drawData,
+            Vector4 clearColor,
+            ID3D11RenderTargetView* intermediate,
+            ID3D11ShaderResourceView* source,
+            ID3D11RenderTargetView* output)
         {
             ThreadSafety.AssertMainThread();
             using var draw = this.lifetime.Enter();
@@ -103,12 +112,21 @@ internal sealed unsafe partial class DrawListTextureWrap
                 throw new InvalidOperationException("The renderer and draw target use different immediate contexts.");
 
             using var guard = graphics.Lock();
-            target.textureManager.CheckOffscreenDevice(graphics.Device);
-            using var state = graphics.Backup();
-            var premultiplied = clearColor * new Vector4(clearColor.W, clearColor.W, clearColor.W, 1);
-            graphics.Context->ClearRenderTargetView(target.rtvPremultiplied.Get(), (float*)&premultiplied);
-            this.RenderDrawData(target.rtvPremultiplied.Get(), drawData);
-            this.MakeStraight(target.srvPremultiplied.Get(), target.rtv.Get());
+            var backend = target.textureManager.CheckOffscreenDevice(graphics.Device);
+            try
+            {
+                using var state = graphics.Backup();
+                var premultiplied = clearColor * new Vector4(clearColor.W, clearColor.W, clearColor.W, 1);
+                graphics.Context->ClearRenderTargetView(intermediate, (float*)&premultiplied);
+                this.RenderDrawData(intermediate, drawData);
+                this.MakeStraight(source, output);
+            }
+            catch (Exception e)
+            {
+                // Report failed uploads while the device is owned, even if the plugin catches the exception.
+                backend?.CheckDeviceFailure(e.HResult);
+                throw;
+            }
         }
 
         private void RenderDrawData(ID3D11RenderTargetView* prtv, ImDrawDataPtr drawData)

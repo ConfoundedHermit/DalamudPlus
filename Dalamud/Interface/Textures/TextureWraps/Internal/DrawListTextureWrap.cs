@@ -167,18 +167,17 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
             return;
         }
 
-        this.Draw(
-            new ImDrawData
-            {
-                Valid = 1,
-                CmdListsCount = 1,
-                TotalIdxCount = drawListPtr.IdxBuffer.Size,
-                TotalVtxCount = drawListPtr.VtxBuffer.Size,
-                CmdLists = (ImDrawList**)(&drawListPtr),
-                DisplayPos = displayPos,
-                DisplaySize = this.Size,
-                FramebufferScale = scale,
-            });
+        var data = new ImDrawData
+        {
+            Valid = 1,
+            CmdListsCount = 1,
+            TotalIdxCount = drawListPtr.IdxBuffer.Size,
+            TotalVtxCount = drawListPtr.VtxBuffer.Size,
+            CmdLists = (ImDrawList**)(&drawListPtr),
+            DisplayPos = displayPos,
+            FramebufferScale = scale,
+        };
+        this.DrawCore(new(&data), useTargetSize: true);
     }
 
     /// <inheritdoc/>
@@ -189,7 +188,9 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
     }
 
     /// <inheritdoc/>
-    public void Draw(ImDrawDataPtr drawData)
+    public void Draw(ImDrawDataPtr drawData) => this.DrawCore(drawData, useTargetSize: false);
+
+    private void DrawCore(ImDrawDataPtr drawData, bool useTargetSize)
     {
         ThreadSafety.AssertMainThread();
 
@@ -197,25 +198,50 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
         // and state restoration with presentation work.
         using var drawScope = ThreadSafety.EnterFramework();
         using var target = this.lifetime.Enter();
-        if (!target.Admitted || this.rtv.IsEmpty())
+        if (!target.Admitted)
             return;
+
+        // A worker may resize between the indexed and conversion passes. Pin one generation
+        // without holding the view lock across device entry or rendering.
+        using var output = default(ComPtr<ID3D11RenderTargetView>);
+        using var intermediate = default(ComPtr<ID3D11RenderTargetView>);
+        using var source = default(ComPtr<ID3D11ShaderResourceView>);
+        lock (this.viewLock)
+        {
+            if (this.rtv.IsEmpty())
+                return;
+
+            if (useTargetSize)
+                drawData.DisplaySize = this.Size;
+
+            this.rtv.CopyTo(output.GetAddressOf());
+            if (!drawData.IsNull && drawData.Valid && drawData.CmdListsCount > 0 && drawData.TotalIdxCount > 0 &&
+                drawData.TotalVtxCount > 0 && !drawData.CmdLists.IsNull && IsPositiveSize(drawData.DisplaySize) &&
+                IsPositiveSize(drawData.FramebufferScale))
+            {
+                this.rtvPremultiplied.CopyTo(intermediate.GetAddressOf());
+                this.srvPremultiplied.CopyTo(source.GetAddressOf());
+            }
+        }
 
         this.textureManager.CheckRenderDevice();
         var clearColor = this.ClearColor;
-        if (drawData.IsNull
-            || !drawData.Valid
-            || drawData.CmdListsCount < 1
-            || drawData.TotalIdxCount < 1
-            || drawData.TotalVtxCount < 1
-            || drawData.CmdLists.IsNull
-            || !IsPositiveSize(drawData.DisplaySize)
-            || !IsPositiveSize(drawData.FramebufferScale))
+        if (intermediate.IsEmpty())
         {
             // No conversion pass follows. Clear the exposed straight-alpha target directly.
             using var guard = this.graphics.Lock();
-            this.textureManager.CheckOffscreenDevice(this.graphics.Device);
-            using var predicate = new D3D11PredicationScope(this.graphics.Context);
-            this.graphics.Context->ClearRenderTargetView(this.rtv.Get(), (float*)&clearColor);
+            var backend = this.textureManager.CheckOffscreenDevice(this.graphics.Device);
+            try
+            {
+                using var predicate = new D3D11PredicationScope(this.graphics.Context);
+                this.graphics.Context->ClearRenderTargetView(output.Get(), (float*)&clearColor);
+            }
+            catch (Exception e)
+            {
+                backend?.CheckDeviceFailure(e.HResult);
+                throw;
+            }
+
             return;
         }
 
@@ -224,7 +250,7 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
         if (renderer is null)
             return;
 
-        renderer.Draw(this, drawData, clearColor);
+        renderer.Draw(this, drawData, clearColor, intermediate.Get(), source.Get(), output.Get());
 
         static bool IsPositiveSize(Vector2 size) =>
             size is { X: > 0 and < float.PositiveInfinity, Y: > 0 and < float.PositiveInfinity };

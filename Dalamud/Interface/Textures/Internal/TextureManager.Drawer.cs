@@ -287,7 +287,7 @@ internal sealed partial class TextureManager
         /// <param name="ctx">The immediate context.</param>
         /// <returns>Whether the draw was submitted.</returns>
         public bool StripAlpha(ID3D11DeviceContext* ctx) =>
-            this.Draw(ctx, this.whiteTexture.Get(), Vector2.Zero, Vector2.One, true);
+            this.Draw(ctx, this.whiteTexture.Get(), Vector2.Zero, Vector2.One, true).SUCCEEDED;
 
         /// <summary>Draws the given shader resource view to the current render target.</summary>
         /// <param name="ctx">An instance of <see cref="ID3D11DeviceContext"/>.</param>
@@ -295,9 +295,9 @@ internal sealed partial class TextureManager
         /// <param name="uv0">The left top coordinates relative to the size of the source texture.</param>
         /// <param name="uv1">The right bottom coordinates relative to the size of the source texture.</param>
         /// <param name="alphaOnly">Whether to preserve the target's RGB channels.</param>
-        /// <returns>Whether the draw was submitted.</returns>
+        /// <returns>The draw result, including any device failure.</returns>
         /// <remarks>This function does not throw.</remarks>
-        public bool Draw(
+        public HRESULT Draw(
             ID3D11DeviceContext* ctx,
             ID3D11ShaderResourceView* srv,
             Vector2 uv0,
@@ -305,19 +305,20 @@ internal sealed partial class TextureManager
             bool alphaOnly = false)
         {
             if (this.graphics is null || ctx != this.graphics.Context || srv is null)
-                return false;
+                return E.E_INVALIDARG;
 
             using var rtv = default(ComPtr<ID3D11RenderTargetView>);
             ctx->OMGetRenderTargets(1, rtv.GetAddressOf(), null);
             if (rtv.IsEmpty())
-                return false;
+                return E.E_FAIL;
 
             using var rtvRes = default(ComPtr<ID3D11Resource>);
             rtv.Get()->GetResource(rtvRes.GetAddressOf());
 
             using var rtvTex = default(ComPtr<ID3D11Texture2D>);
-            if (rtvRes.As(&rtvTex).FAILED)
-                return false;
+            var status = rtvRes.As(&rtvTex);
+            if (status.FAILED)
+                return status;
 
             D3D11_TEXTURE2D_DESC texDesc;
             rtvTex.Get()->GetDesc(&texDesc);
@@ -331,8 +332,9 @@ internal sealed partial class TextureManager
             {
                 buffer = this.vertexBufferMutable.Get();
                 var mapped = default(D3D11_MAPPED_SUBRESOURCE);
-                if (ctx->Map((ID3D11Resource*)buffer, 0, D3D11_MAP.D3D11_MAP_WRITE_DISCARD, 0u, &mapped).FAILED)
-                    return false;
+                status = ctx->Map((ID3D11Resource*)buffer, 0, D3D11_MAP.D3D11_MAP_WRITE_DISCARD, 0u, &mapped);
+                if (status.FAILED)
+                    return status;
 
                 try
                 {
@@ -384,7 +386,7 @@ internal sealed partial class TextureManager
 
             var ppn = default(ID3D11ShaderResourceView*);
             ctx->PSSetShaderResources(0, 1, &ppn);
-            return true;
+            return S.S_OK;
         }
     }
 }

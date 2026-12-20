@@ -1,18 +1,23 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Configuration.Internal;
 using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.ImGuiBackend.Helpers.D3D11;
+using Dalamud.Interface.ImGuiSeStringRenderer;
+using Dalamud.Interface.ImGuiSeStringRenderer.Internal;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
+using Dalamud.Storage.Assets;
 using Dalamud.Utility;
 
 using TerraFX.Interop.DirectX;
@@ -76,6 +81,49 @@ public partial class SecondaryViewportPresentationTests
             Assert.True(before.IsCompletedSuccessfully, before.Exception?.ToString());
             Assert.Equal(skipMain ? 0 : 1, draws);
             Assert.Equal(1, route.NativeCalls);
+        });
+    }
+
+    [Fact]
+    public void TextureManagerWaitsForOffscreenRendererBeforeFirstSeStringTexture()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            using var offscreen = new OffscreenFixture(fixture);
+            fixture.Backend.Step();
+            using var pending = new SceneService<DrawListTextureWrap.Renderer>();
+            Assert.Contains(typeof(DrawListTextureWrap.Renderer), Service<TextureManager>.GetDependencyServices(false));
+            Assert.False(Service<DrawListTextureWrap.Renderer>.GetAsync().IsCompleted);
+
+            // Stand in for the game's color sheet and asset cache. A replacement entity draws a known
+            // image without consulting the game's icon atlas, through the real one-shot SeString path.
+            var strings = (SeStringRenderer)RuntimeHelpers.GetUninitializedObject(typeof(SeStringRenderer));
+            SetField(strings, "colorStackSetMainThread", new SeStringColorStackSet(new uint[1, 9]));
+            SetField(strings, "fragmentsMainThread", new List<TextFragment>());
+            SetField(offscreen.Textures, "seStringRenderer", strings);
+            PointerWriter(typeof(TextureManager), "device")(offscreen.Textures, offscreen.Device);
+            var assets = (DalamudAssetManager)RuntimeHelpers.GetUninitializedObject(typeof(DalamudAssetManager));
+            var slots = new Task<IDalamudTextureWrap>?[(int)DalamudAsset.Empty4X4 + 1];
+            slots[(int)DalamudAsset.Empty4X4] = Task.FromResult(offscreen.Image);
+            SetField(assets, "textureWraps", slots);
+            using var cache = new SceneService<DalamudAssetManager>(assets);
+            ImGui.GetIO().FontDefault = ImGui.GetFont();
+            var args = new SeStringDrawParams
+            {
+                Font = ImGui.GetFont(),
+                FontSize = 16,
+                ScreenOffset = Vector2.Zero,
+                GetEntity = (scoped in SeStringDrawState _, int _) => new(1, new Vector2(16), DrawImage),
+            };
+
+            Service<DrawListTextureWrap.Renderer>.Provide(offscreen.Renderer);
+            using var texture = offscreen.Textures.CreateTextureFromSeString("X"u8, args);
+            Assert.Equal(new Vector2(16), texture.Size);
+            Assert.Equal(0x800000ffu, offscreen.ReadPixel(8, 8, texture));
+
+            void DrawImage(scoped in SeStringDrawState state, int index, Vector2 offset) =>
+                state.Draw(offscreen.Image.Handle, offset, new Vector2(16), Vector2.Zero, Vector2.One);
         });
     }
 
@@ -318,7 +366,7 @@ public partial class SecondaryViewportPresentationTests
             var scene = (InterfaceManager)RuntimeHelpers.GetUninitializedObject(typeof(InterfaceManager));
             GC.SuppressFinalize(scene);
             SetField(scene, "backend", backend);
-            var manager = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
+            var manager = this.Textures = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
             GC.SuppressFinalize(manager);
             SetField(manager, "interfaceManager", scene);
             SetField(manager, "dalamudConfiguration", new DalamudConfiguration { UseTexturePluginTracking = false });
@@ -336,6 +384,10 @@ public partial class SecondaryViewportPresentationTests
         }
 
         public DrawListTextureWrap Texture { get; }
+
+        public TextureManager Textures { get; }
+
+        public IDalamudTextureWrap Image => this.image;
 
         public DrawListTextureWrap.Renderer Renderer { get; }
 
@@ -367,10 +419,10 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(0x8000ff00u, this.ReadPixel(45, 45));
         }
 
-        public uint ReadPixel(int x, int y)
+        public uint ReadPixel(int x, int y, IDalamudTextureWrap? output = null)
         {
             // Read the resource the plugin can sample, independently of the wrap's private targets.
-            var view = (nint)this.Texture.Handle.Handle;
+            var view = (nint)(output ?? this.Texture).Handle.Handle;
             ComMethod<GetOffscreenResource>(view, 7)(view, out var texture);
             try
             {

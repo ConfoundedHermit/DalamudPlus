@@ -7,10 +7,12 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using Dalamud.Interface.ImGuiBackend.Helpers.D3D11;
+using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
 using Dalamud.Utility;
 
 using TerraFX.Interop.DirectX;
+using TerraFX.Interop.Windows;
 
 using Xunit;
 
@@ -69,6 +71,101 @@ public partial class SecondaryViewportPresentationTests
         Assert.Equal(6, shaders.ReleaseCalls);
         Assert.Equal(1, context.ReleaseCalls);
         Assert.All(new[] { device, context, shaders, buffers }, resource => Assert.Equal(1, resource.ReferenceCount));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(192)]
+    public void OffscreenDrawKeepsBothPassesOnTheSameViewsAcrossWorkerResize(int width)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            using var offscreen = new OffscreenFixture(fixture);
+            fixture.Backend.Step();
+            using var pipeline = fixture.BindPipelineState(1, 2);
+            using var original = offscreen.Texture.CreateWrapSharingLowLevelResource();
+            using var uploads = new NativeComObject(15);
+            var writeContext = PointerWriter(typeof(DrawListTextureWrap.Renderer), "deviceContext");
+            Exception? resizeError = null;
+            uploads.SetCallback(14, new MapTexel((nint _, nint resource, uint index, D3D11_MAP type, uint flags, out D3D11_MAPPED_SUBRESOURCE mapped) =>
+            {
+                // Pause after the intermediate clear, before uploading the first vertices.
+                writeContext(offscreen.Renderer, offscreen.Context);
+                var worker = new Thread(() => resizeError = Record.Exception(() => offscreen.Texture.Width = width)) { IsBackground = true };
+                worker.Start();
+                if (!worker.Join(Limit))
+                    resizeError = new TimeoutException("Resize blocked on the active draw.");
+                return ComMethod<MapTexel>(offscreen.Context, 14)(offscreen.Context, resource, index, type, flags, out mapped);
+            }));
+            using var gate = new OffscreenGuardProbe(offscreen, pipeline);
+            gate.Entered = () => writeContext(offscreen.Renderer, uploads.Address);
+            try
+            {
+                offscreen.Draw();
+            }
+            finally
+            {
+                writeContext(offscreen.Renderer, offscreen.Context);
+            }
+
+            gate.AssertComplete();
+            Assert.Null(resizeError);
+            Assert.Equal(width, offscreen.Texture.Width);
+            Assert.NotEqual(original.Handle, offscreen.Texture.Handle);
+            Assert.Equal(0xc00055aau, offscreen.ReadPixel(20, 20, original));
+            Assert.Equal(0x8000ff00u, offscreen.ReadPixel(45, 45, original));
+        });
+    }
+
+    [Theory]
+    [InlineData(true, DXGI.DXGI_ERROR_DEVICE_HUNG)]
+    [InlineData(true, 0)]
+    [InlineData(false, DXGI.DXGI_ERROR_DEVICE_RESET)]
+    public void OffscreenMapFailureChecksTheRetainedDeviceBeforeReturningToPlugin(bool sameDevice, int reason)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var offscreen = new OffscreenFixture(target.Backend);
+            target.Backend.Step();
+            offscreen.Draw(); // Allocate the upload buffers before substituting the device.
+            using var pipeline = target.BindPipelineState();
+            using var device = new NativeComObject(40);
+            using var uploads = new NativeComObject(15);
+            var checks = 0;
+            device.SetCallback(39, new GetDeviceRemovedReasonCallback(_ => ++checks == 1 ? 0 : reason));
+            uploads.SetCallback(14, new MapTexel((nint _, nint _, uint _, D3D11_MAP _, uint _, out D3D11_MAPPED_SUBRESOURCE mapped) =>
+            {
+                mapped = default;
+                return DXGI.DXGI_ERROR_DEVICE_REMOVED;
+            }));
+            var writeBackend = PointerWriter(target.Backend.GetType(), "device");
+            var writeGraphics = PointerWriter(offscreen.Graphics.GetType(), "device");
+            var writeRenderer = PointerWriter(offscreen.Renderer.GetType(), "device");
+            var writeContext = PointerWriter(offscreen.Renderer.GetType(), "deviceContext");
+            using var gate = new OffscreenGuardProbe(offscreen, pipeline);
+            gate.Entered = () => writeContext(offscreen.Renderer, uploads.Address);
+            try
+            {
+                if (sameDevice)
+                    writeBackend(target.Backend, device.Address);
+                writeGraphics(offscreen.Graphics, device.Address);
+                writeRenderer(offscreen.Renderer, device.Address);
+                Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, Assert.Throws<COMException>(offscreen.Draw).HResult);
+                Assert.Equal(sameDevice ? reason : 0, ((Dx11Renderer)target.Backend.Renderer).RemovalReason);
+                Assert.Equal(sameDevice ? 2 : 1, checks);
+            }
+            finally
+            {
+                writeContext(offscreen.Renderer, offscreen.Context);
+                writeBackend(target.Backend, target.Device);
+                writeGraphics(offscreen.Graphics, target.Device);
+                writeRenderer(offscreen.Renderer, target.Device);
+            }
+
+            gate.AssertComplete();
+        });
     }
 
     [Theory]

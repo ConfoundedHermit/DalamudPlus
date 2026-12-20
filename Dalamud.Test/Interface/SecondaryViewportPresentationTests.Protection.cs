@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
 
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Interface.Textures;
@@ -18,6 +19,70 @@ public partial class SecondaryViewportPresentationTests
 {
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int SetProtection(nint gate, int enabled);
+
+    [Theory]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+#if DEBUG
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+#endif
+    public void FirstOffscreenOperationReassertsRequestedProtectionAfterExternalRestore(bool clear, bool request, bool bypass)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            var backend = target.Backend;
+            using var offscreen = new OffscreenFixture(backend);
+            backend.Step();
+#if DEBUG
+            SetField(backend, "bypassMultithreadProtection", bypass);
+#endif
+            var gate = ReadComPointer(backend, "deviceMultithread");
+            var set = ComMethod<SetProtection>(gate, 5);
+            set(gate, 1);
+            backend.SetMultithreadProtectionRequest(request);
+            set(gate, 0);
+            Assert.False(backend.MultithreadProtected);
+
+            // Observe protection from inside the draw's own device check, before any context use.
+            using var device = new BackendConstructionTests.NativeComObject(40);
+            var writeBackend = PointerWriter(backend.GetType(), "device");
+            var writeGraphics = PointerWriter(offscreen.Graphics.GetType(), "device");
+            var writeRenderer = PointerWriter(offscreen.Renderer.GetType(), "device");
+            bool? observed = null;
+            device.SetCallback(39, new GetDeviceRemovedReasonCallback(_ =>
+            {
+                observed = backend.MultithreadProtected;
+                writeRenderer(offscreen.Renderer, target.Device);
+                return 0;
+            }));
+            try
+            {
+                writeBackend(backend, device.Address);
+                writeGraphics(offscreen.Graphics, device.Address);
+                writeRenderer(offscreen.Renderer, device.Address);
+                if (clear)
+                    offscreen.Texture.Draw(default(ImDrawData));
+                else
+                    offscreen.Draw();
+            }
+            finally
+            {
+                writeBackend(backend, target.Device);
+                writeGraphics(offscreen.Graphics, target.Device);
+                writeRenderer(offscreen.Renderer, target.Device);
+            }
+
+            var expected = request && !bypass;
+            Assert.Equal(expected, observed);
+            Assert.Equal(expected, backend.MultithreadProtected);
+            Assert.Equal(expected, backend.GetType().GetField("restoreMultithreadProtection", PrivateInstance)!.GetValue(backend));
+            Assert.Equal(clear ? 0x8000ff00u : 0xc00055aau, offscreen.ReadPixel(20, 20));
+        });
+    }
 
     [Theory]
     [InlineData(false, false)]

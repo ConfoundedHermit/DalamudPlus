@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -9,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Support;
 
 using TerraFX.Interop.Windows;
 
@@ -18,6 +20,7 @@ using static Dalamud.Interface.Internal.ReShadeHandling.ReShadeAddonInterface;
 
 namespace Dalamud.Test.Interface;
 
+[Collection("Native framework render synchronization")]
 public class ReShadeAddonLifetimeTests
 {
     private const int Module = 42;
@@ -323,6 +326,77 @@ public class ReShadeAddonLifetimeTests
     }
 
     [Fact]
+    public void BootPresentBridgePreservesQueueChainAndRectanglesAndRejectsMalformedCalls()
+    {
+        var fixture = CreateRegistration("Present");
+        using var addon = Attach(fixture);
+
+        // Each Boot module binds a callback once. Keep the test independent of process-wide bindings.
+        var path = Path.Combine(Path.GetTempPath(), $"Dalamud-ReShade-{Guid.NewGuid():N}.dll");
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "Dalamud.Boot.dll"), path);
+        nint boot = 0;
+        try
+        {
+            boot = NativeLibrary.Load(path, typeof(ReShadeAddonLifetimeTests).Assembly, DllImportSearchPath.System32);
+            var bind = Marshal.GetDelegateForFunctionPointer<BindEvent>(NativeLibrary.GetExport(boot, "BootReShadeBindEvent"));
+            var callback = fixture.Events[AddonEvent.Present];
+            var entry = bind(74, callback);
+            using var owner = ModuleReference.FromAddress(entry);
+            Assert.NotNull(owner);
+            Assert.Equal(boot, owner.DangerousGetHandle());
+            Assert.Equal(0, bind(74, callback));
+            var present = Marshal.GetDelegateForFunctionPointer<NativePresent>(entry);
+
+            var objects = GC.AllocateArray<ApiObject>(2, pinned: true);
+            var queue = Marshal.UnsafeAddrOfPinnedArrayElement(objects, 0);
+            var chain = Marshal.UnsafeAddrOfPinnedArrayElement(objects, 1);
+            Assert.Equal(16, Unsafe.SizeOf<RECT>());
+            var regions = GC.AllocateArray<RECT>(4, pinned: true);
+            for (var i = 0; i < regions.Length; ++i)
+                regions[i] = new RECT(i, 2 + i, 30 + i, 40 + i);
+
+            var calls = 0;
+            addon.Present += (ref ApiObject q, ref ApiObject c, ReadOnlySpan<RECT> source, ReadOnlySpan<RECT> dest, ReadOnlySpan<RECT> dirty) =>
+            {
+                Assert.True(Unsafe.AreSame(ref objects[0], ref q));
+                Assert.True(Unsafe.AreSame(ref objects[1], ref c));
+                if (++calls == 1)
+                {
+                    Assert.Equal(2, dirty.Length);
+                    Assert.Equal(regions[..1], source.ToArray());
+                    Assert.Equal(regions[1..2], dest.ToArray());
+                    Assert.Equal(regions[2..], dirty.ToArray());
+                }
+                else
+                {
+                    Assert.True(source.IsEmpty && dest.IsEmpty && dirty.IsEmpty);
+                }
+            };
+
+            present(queue, chain, Region(0), Region(1), 2, Region(2));
+            Assert.Null(addon.CallbackError);
+            Assert.Equal(1, calls);
+            present(queue, chain, 0, 0, 1, 0);
+            present(queue, chain, 0, 0, uint.MaxValue, Region(2));
+            present(queue, 0, 0, 0, 0, 0);
+            present(0, chain, 0, 0, 0, 0);
+            Assert.Equal(1, calls);
+            present(queue, chain, 0, 0, 0, 0);
+            Assert.Null(addon.CallbackError);
+            Assert.Equal(2, calls);
+
+            nint Region(int index) => Marshal.UnsafeAddrOfPinnedArrayElement(regions, index);
+        }
+        finally
+        {
+            if (boot != 0)
+                NativeLibrary.Free(boot);
+            GC.KeepAlive(fixture);
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void RuntimeOnlyReadsItsOwnNativeAndQueueSlotsAndSuppressesUnresolvedNesting()
     {
         var fixture = CreateRegistration("ReShadePresent");
@@ -501,6 +575,12 @@ public class ReShadeAddonLifetimeTests
     }
 
     private delegate nint ObjectMethod(nint instance);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate nint BindEvent(uint id, nint callback);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void NativePresent(nint queue, nint chain, nint source, nint dest, uint count, nint dirty);
 
     private delegate void ObjectCallback(ref ReShadeAddonInterface.ApiObject value);
 

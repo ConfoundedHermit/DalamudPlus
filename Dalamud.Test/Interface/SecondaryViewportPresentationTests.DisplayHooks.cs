@@ -9,6 +9,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Hooking.Internal;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Internal.Unwrapper;
+using Dalamud.Interface.Utility;
 
 using TerraFX.Interop.DirectX;
 
@@ -27,10 +28,8 @@ public partial class SecondaryViewportPresentationTests
     [InlineData(true, true)]
     public void DisplayInstallationIsForwardOnlyUntilActivatedAndDrainsIndependently(bool useVTable, bool replaceDuringSetup)
     {
-        RunOnOwner(() =>
+        WithUnpublishedScene((target, fixture, style, scene) =>
         {
-            using var target = new GameTargetFixture(createBackend: false);
-            using var fixture = new InterfaceShutdownTests.ShutdownFixture();
             using var methods = new NativeModuleFixture(["Present", "ResizeBuffers"], null, returnValue: DXGI.DXGI_ERROR_INVALID_CALL);
             using var proxy = new SwapChainProxyFixture(target.SwapChain);
             var present = NativeLibrary.GetExport(methods.Handle, "Present");
@@ -148,8 +147,47 @@ public partial class SecondaryViewportPresentationTests
 
             Assert.Equal(DXGI.DXGI_ERROR_INVALID_CALL, ComMethod<PresentChain>(proxy.Address, 8)(proxy.Address, 0, 0));
             Assert.Equal(DXGI.DXGI_ERROR_INVALID_CALL, ComMethod<ResizeChain>(proxy.Address, 13)(proxy.Address, 0, 0, 0, DXGI_FORMAT.DXGI_FORMAT_UNKNOWN, 0));
-            using var independent = ((InterfaceCallbackLifetime)fixture.GetField("callbackLifetime")!).Enter();
-            Assert.True(independent.CanUseBackend);
+
+            // The first kernel call after rollback must publish and draw without a display hook.
+            target.ActiveChain = target.SwapChain;
+            var kernel = target.GetGameTarget().Kernel;
+            var previousViewport = ImGuiHelpers.MainViewport;
+            var presents = 0;
+            var resizes = 0;
+            var draws = 0;
+            DrawCallback draw = (_, _) => draws++;
+            var callback = Marshal.GetFunctionPointerForDelegate(draw);
+            style.OnApply = () => ImGui.GetIO().Fonts.Build();
+            fixture.Manager.Draw += () =>
+                AddCallback(NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport())), callback, 1);
+            fixture.InstallHook("kernelDeviceSwapchainPresentHook", "kernelDeviceSwapchainPresentFallback",
+                () => presents++, () => Assert.Fail("Unexpected Present fallback."));
+            fixture.InstallHook("kernelSwapChainResizeHook", "kernelSwapChainResizeFallback",
+                () => resizes++, () => Assert.Fail("Unexpected resize fallback."), 1);
+            var gamePresent = fixture.BindDetour<Action<nint>>("KernelDeviceSwapChainPresentDetour");
+            var gameResize = fixture.BindDetour<Func<nint, byte>>("KernelSwapChainResizeDetour");
+            try
+            {
+                Assert.Null(fixture.Manager.Backend);
+                Assert.False(scene.IsCompleted);
+                gamePresent(kernel);
+                Assert.True(scene.IsCompletedSuccessfully);
+                Assert.Same(fixture.Manager, scene.GetAwaiter().GetResult().Manager);
+                Assert.Equal(1, draws);
+                Assert.Equal(1, gameResize(kernel));
+                gamePresent(kernel);
+                Assert.Equal(1, notifications);
+                Assert.Equal(1, resizes);
+                Assert.Equal(2, presents);
+                Assert.Equal(2, draws);
+            }
+            finally
+            {
+                fixture.ClearHooks().WaitAsync(Limit).GetAwaiter().GetResult();
+                fixture.Manager.Backend?.Dispose();
+                ImGuiHelpers.MainViewport = previousViewport;
+                GC.KeepAlive(draw);
+            }
         });
 
         static bool IsTracked(nint method) =>
@@ -255,8 +293,10 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
-    [Fact]
-    public void UnwrappedSystemPresentDrawsOneGamePublicationAndSharesKernelResize()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnwrappedSystemPresentDrawsOneGamePublicationAndSharesKernelResize(bool useClientSize)
     {
         RunOnOwner(() =>
         {
@@ -360,10 +400,14 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(3, route.NativeCalls);
             Assert.False(target.Backend.ObserveGameTextureReplacement());
 
-            // Successful standalone replacement, with a stale kernel texture token. Do not
-            // even AddRef that token. Resume only after the game publishes the real buffer.
+            // Test both same-size and client-size replacements. Do not even AddRef a stale kernel
+            // texture token. Resume with DXGI's actual size after the game publishes the buffer.
             target.ReleaseTexture();
-            Assert.Equal(0, resize(target.SwapChain, 0, 230, 110, DXGI_FORMAT.DXGI_FORMAT_UNKNOWN, 0));
+            Assert.Equal(0, resize(target.SwapChain, 0, useClientSize ? 0u : 230u, useClientSize ? 0u : 110u, DXGI_FORMAT.DXGI_FORMAT_UNKNOWN, 0));
+            Assert.Equal(0, describe(target.SwapChain, out var actual));
+            var size = new Vector2(actual.BufferDesc.Width, actual.BufferDesc.Height);
+            Assert.True(size.X > 0 && size.Y > 0);
+            Assert.Equal(useClientSize, size != new Vector2(230, 110));
             Assert.Equal(3, notifications);
             target.ActiveTexture = 1;
             skip = true;
@@ -373,6 +417,7 @@ public partial class SecondaryViewportPresentationTests
             skip = false;
             route.Present();
             Assert.Equal(4, draws);
+            Assert.Equal(size, ImGui.GetIO().DisplaySize);
             Assert.True(target.Backend.ObserveGameTextureReplacement());
             Assert.False(target.Backend.ObserveGameTextureReplacement());
 

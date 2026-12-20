@@ -15,6 +15,7 @@ using Dalamud.Utility;
 using Dalamud.Utility.Timing;
 
 using TerraFX.Interop.DirectX;
+using TerraFX.Interop.Windows;
 
 using Xunit;
 
@@ -137,6 +138,80 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
+    [Theory]
+    [InlineData((int)ReShadeHandlingMode.Default, (int)PresentationRoute.Late)]
+    [InlineData((int)ReShadeHandlingMode.ReShadeAddonPresent, (int)PresentationRoute.Present)]
+    [InlineData((int)ReShadeHandlingMode.ReShadeAddonReShadeOverlay, (int)PresentationRoute.Overlay)]
+    public void ReShadeEventsRequireFullCoverageAndOnlyTheSelectedRuntimeEvent(int setting, int selected)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            var choice = (PresentationRoute)selected;
+            using var events = new GameReShadeFixture(target, route, (ReShadeHandlingMode)setting, choice);
+            var restricted = true;
+            var runtimeAvailable = false;
+            var position = Vector2.Zero;
+            var red = target.Backend.Renderer.CreateTexture2D([255, 0, 0, 255], RawImageSpecification.Rgba32(1, 1), false, false, false);
+            try
+            {
+                target.Backend.BuildUi += () =>
+                {
+                    var viewport = ImGui.GetMainViewport();
+                    var origin = viewport.Pos + position;
+                    ImGui.GetForegroundDrawList(viewport).AddImage(red.Handle, origin, origin + new Vector2(16));
+                };
+                route.BeforeNative += () =>
+                {
+                    if (route.NativeCalls == 4)
+                        Assert.Equal(0u, Sample(4));
+                    events.Dispatch(restricted ? [new RECT(0, 0, 16, 16)] : [], runtimeAvailable);
+                    if (route.NativeCalls == 4)
+                        Assert.Equal(0xff0000ffu, Sample(4));
+                };
+                route.Present();
+                Assert.Equal(RouteReason.InsufficientCoverage, route.Manager.RouteStatus?.Reason);
+                restricted = false;
+                route.Present();
+                Assert.Equal(choice == PresentationRoute.Present ? RouteReason.Ready : RouteReason.NoRuntime, route.Manager.RouteStatus?.Reason);
+                runtimeAvailable = true;
+                route.Present();
+                Assert.Equal(choice, route.Manager.RouteStatus?.Route);
+                target.ClearGameTarget(Vector4.Zero);
+                route.Present();
+                Assert.Equal(1, events.Admission.Deliveries);
+
+                // Event 74 covers the old position only. Neither it nor the later listener may draw.
+                position = new(32, 0);
+                restricted = true;
+                target.ClearGameTarget(Vector4.Zero);
+                var before = route.Manager.RunBeforeImGuiRender(() => Sample(36));
+                var after = route.Manager.RunAfterImGuiRender(() => Sample(36));
+                route.Present();
+                Assert.Equal(0u, Sample(4));
+                Assert.Equal(0u, Sample(36));
+                Assert.False(before.IsCompleted || after.IsCompleted);
+                Assert.Equal(RouteReason.InsufficientCoverage, route.Manager.RouteStatus?.Reason);
+                Assert.Equal(0, events.Admission.Deliveries);
+
+                restricted = false;
+                route.Present();
+                Assert.True(before.IsCompletedSuccessfully && after.IsCompletedSuccessfully);
+                Assert.Equal(0u, before.GetAwaiter().GetResult());
+                Assert.Equal(0xff0000ffu, after.GetAwaiter().GetResult());
+                Assert.Equal(choice, route.Manager.RouteStatus?.Route);
+                Assert.Equal(0, events.Admission.Strikes);
+            }
+            finally
+            {
+                ((IDeferredDisposable)red).RealDispose();
+            }
+
+            uint Sample(int x) => ReadRgbaPixel(target.Device, target.Context, target.Texture, x, 4);
+        });
+    }
+
     [Fact]
     public void OnlyConfirmedGameBufferReplacementResetsDisabledEvents()
     {
@@ -144,32 +219,48 @@ public partial class SecondaryViewportPresentationTests
         {
             using var target = new GameTargetFixture();
             using var route = new GameRouteFixture(target);
-            var admission = new ReShadeEventAdmission(ReShadeHandlingMode.Default);
-            SetField(route.Manager, "eventAdmission", admission);
-            SetField(route.Manager, "routeChain", target.ActiveChain);
-            SetField(route.Manager, "nativeChain", (nint)0x1234);
-            SetField(route.Manager, "selectedRoute", new ReShadeRoute(
-                SwapChainOrder.ReShadeAboveNvPresent, PresentationRoute.Late, RouteReason.Ready));
+            using var events = new GameReShadeFixture(target, route);
+            var admission = events.Admission;
+            var notifications = 0;
+            var secondaryChanges = new List<(bool Active, int Strikes)>();
+            route.Manager.ResizeBuffers += () => notifications++;
+            target.Backend.PostCopy += () =>
+            {
+                // Secondary lifecycle callbacks can arrive on the main queue under the Step writer.
+                if (route.NativeCalls is not (1 or 4))
+                    return;
+                Assert.True(target.Backend.IsSnapshotLockHeld);
+                events.Destroy(secondary: true, resize: false);
+                events.Initialize(secondary: true, resize: false);
+                secondaryChanges.Add((admission.IsActive, admission.Strikes));
+            };
             route.BeforeNative += () =>
             {
-                if (route.NativeCalls is 2 or 4)
-                    return;
-
-                admission.ExecuteCommandList(1);
-                admission.Present(1, 2, 0x1234, true);
-                admission.RuntimeEvent(3, 1, 0x1234);
+                if (route.NativeCalls is not (2 or 4))
+                    events.Dispatch();
             };
 
             for (var i = 0; i < 4; i++)
                 route.Present();
 
             Assert.Equal(RouteReason.Disabled, route.Manager.RouteStatus?.Reason);
+            CaptureOptionalWork(DetailGroup.Synchronization, route.Present);
+            Assert.Equal<(bool, int)>([(true, 0), (false, 2)], secondaryChanges);
+            Assert.Equal(RouteReason.Disabled, route.Manager.RouteStatus?.Reason);
+
+            // A color-space reset can produce a complete resize pair on the same target.
+            events.Destroy(secondary: false, resize: true);
+            events.Initialize(secondary: false, resize: true);
+            route.Present();
+            Assert.Equal(0, notifications);
+            Assert.Equal(2, admission.Strikes);
+            Assert.Equal(RouteReason.Disabled, route.Manager.RouteStatus?.Reason);
             var resize = ComMethod<ResizeChain>(target.SwapChain, 13);
             route.NativeResize += () =>
             {
                 // The kernel reports recovery in both cases. ReShade can emit the same
                 // resize lifecycle pair even on an invalid call with an outstanding reference.
-                admission.SwapChainLifecycle(0x1234);
+                events.Destroy(secondary: false, resize: true);
                 var result = resize(target.SwapChain, 0, 160, 100, DXGI_FORMAT.DXGI_FORMAT_UNKNOWN, 0);
                 if (route.ResizeCalls == 1)
                     Assert.Equal(DXGI.DXGI_ERROR_INVALID_CALL, result);
@@ -179,15 +270,17 @@ public partial class SecondaryViewportPresentationTests
                     target.AcquireTexture();
                 }
 
-                admission.SwapChainLifecycle(0x1234);
+                events.Initialize(secondary: false, resize: true);
             };
 
             Assert.Equal(1, route.Resize());
+            Assert.Equal(1, notifications);
             route.Present();
             Assert.Equal(2, admission.Strikes);
             Assert.Equal(RouteReason.Disabled, route.Manager.RouteStatus?.Reason);
             target.ReleaseTexture();
             Assert.Equal(1, route.Resize());
+            Assert.Equal(2, notifications);
             Assert.False(admission.IsActive);
             route.Present();
             Assert.Equal(0, admission.Strikes);
@@ -247,7 +340,7 @@ public partial class SecondaryViewportPresentationTests
                 {
                     if (contended)
                     {
-                        DispatchUnderContention();
+                        events.DispatchUnderContention();
                         events.Dispatch(); // Even after guard release, a second attempt is forbidden.
                     }
                 }
@@ -319,40 +412,16 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(6, frame);
             Assert.Equal(7, route.NativeCalls);
             GC.KeepAlive(draw);
-
-            void DispatchUnderContention()
-            {
-                using var entered = new ManualResetEventSlim();
-                using var release = new ManualResetEventSlim();
-                var timedOut = false;
-                var owner = new Thread(() =>
-                {
-                    using var guard = ThreadSafety.NativeFrameworkRenderSyncRoot.EnterScope();
-                    entered.Set();
-                    timedOut = !release.Wait(Limit);
-                }) { IsBackground = true };
-                owner.Start();
-                try
-                {
-                    Assert.True(entered.Wait(Limit));
-                    events.Dispatch();
-                }
-                finally
-                {
-                    release.Set();
-                    Assert.True(owner.Join(Limit));
-                }
-
-                Assert.False(timedOut, "Event callback waited on framework admission.");
-            }
         });
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public void LateEventCopiesSeeProcessedPixelsAndWaitThroughMissingDelivery(bool capture, bool loseDevice)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    public void LateEventCopiesSeeProcessedPixelsAndWaitThroughMissingOrContendedDelivery(bool capture, bool loseDevice, bool contended)
     {
         RunOnOwner(() =>
         {
@@ -377,7 +446,11 @@ public partial class SecondaryViewportPresentationTests
                 route.BeforeNative += () =>
                 {
                     if (route.NativeCalls == 3)
+                    {
+                        if (contended)
+                            events.DispatchUnderContention();
                         return;
+                    }
 
                     // Simulate an effect changing the scene before event 75.
                     if (route.NativeCalls == 2)
@@ -396,8 +469,20 @@ public partial class SecondaryViewportPresentationTests
                 Assert.Equal(2, calls);
                 before = route.Manager.RunBeforeImGuiRender(Copy);
                 after = route.Manager.RunAfterImGuiRender(Copy);
-                route.Present();
-                Assert.Equal(ReShadeEventAdmission.Failure.Missing, events.Admission.LastStrike);
+                using (ThreadSafety.EnterFramework())
+                {
+                    using (ThreadSafety.EnterFramework())
+                    {
+                        route.Present();
+                        Assert.True(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
+                    }
+
+                    Assert.True(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
+                }
+
+                Assert.False(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
+                Assert.Equal(contended ? 1 : 0, events.Admission.Deliveries);
+                Assert.Equal(contended ? ReShadeEventAdmission.Failure.Contended : ReShadeEventAdmission.Failure.Missing, events.Admission.LastStrike);
                 Assert.False(before.IsCompleted || after.IsCompleted);
                 Assert.Equal(2, copies);
                 Assert.Equal(capture ? 3 : 2, calls);
@@ -554,15 +639,18 @@ public partial class SecondaryViewportPresentationTests
 
     private sealed class GameReShadeFixture : IDisposable
     {
-        // Give the queue, command list, swap chain and runtime stable, distinct addresses.
-        // The first two have no methods. Only the runtime may supply the command queue.
-        private readonly nint[] objects = GC.AllocateArray<nint>(4, pinned: true);
+        // The two chain/runtime pairs share one queue and command list.
+        private readonly nint[] objects = GC.AllocateArray<nint>(6, pinned: true);
         private readonly BackendConstructionTests.NativeComObject chainApi = new(3);
         private readonly BackendConstructionTests.NativeComObject runtimeApi = new(9);
         private readonly PresentationRoute choice;
         private readonly ReShadeAddonInterface.ExecuteCommandListDelegate execute;
         private readonly ReShadeAddonInterface.PresentDelegate present;
         private readonly ReShadeAddonInterface.RuntimeDelegate? runtime;
+        private readonly ReShadeAddonInterface.RuntimeDelegate destroyRuntime;
+        private readonly ReShadeAddonInterface.RuntimeDelegate initRuntime;
+        private readonly ReShadeAddonInterface.SwapChainDelegate destroyChain;
+        private readonly ReShadeAddonInterface.SwapChainDelegate initChain;
 
         public GameReShadeFixture(
             GameTargetFixture target, GameRouteFixture route, ReShadeHandlingMode setting = ReShadeHandlingMode.Default,
@@ -579,11 +667,17 @@ public partial class SecondaryViewportPresentationTests
             this.present = Bind<ReShadeAddonInterface.PresentDelegate>("Present");
             this.runtime = choice == PresentationRoute.Present ? null :
                 Bind<ReShadeAddonInterface.RuntimeDelegate>(choice == PresentationRoute.Late ? "ReShadePresent" : "ReShadeOverlay");
-            this.chainApi.SetCallback(0, new ReShadeObjectMethod(_ => this.Foreign ? native + 1 : native));
-            this.runtimeApi.SetCallback(0, new ReShadeObjectMethod(_ => this.Foreign ? native + 1 : native));
+            this.destroyRuntime = Bind<ReShadeAddonInterface.RuntimeDelegate>("DestroyEffectRuntime");
+            this.initRuntime = Bind<ReShadeAddonInterface.RuntimeDelegate>("InitEffectRuntime");
+            this.destroyChain = Bind<ReShadeAddonInterface.SwapChainDelegate>("DestroySwapChain");
+            this.initChain = Bind<ReShadeAddonInterface.SwapChainDelegate>("InitSwapChain");
+            var mainChain = Marshal.UnsafeAddrOfPinnedArrayElement(this.objects, 2);
+            var mainRuntime = Marshal.UnsafeAddrOfPinnedArrayElement(this.objects, 3);
+            this.chainApi.SetCallback(0, new ReShadeObjectMethod(self => self == mainChain ? native : native + 1));
+            this.runtimeApi.SetCallback(0, new ReShadeObjectMethod(self => self == mainRuntime ? native : native + 1));
             this.runtimeApi.SetCallback(8, new ReShadeObjectMethod(_ => Marshal.UnsafeAddrOfPinnedArrayElement(this.objects, 0)));
-            this.objects[2] = Marshal.ReadIntPtr(this.chainApi.Address);
-            this.objects[3] = Marshal.ReadIntPtr(this.runtimeApi.Address);
+            this.objects[2] = this.objects[4] = Marshal.ReadIntPtr(this.chainApi.Address);
+            this.objects[3] = this.objects[5] = Marshal.ReadIntPtr(this.runtimeApi.Address);
 
             T Bind<T>(string name) where T : Delegate =>
                 typeof(InterfaceManager).GetMethod("ReShadeAddonInterfaceOn" + name, PrivateInstance)!.CreateDelegate<T>(route.Manager);
@@ -597,16 +691,57 @@ public partial class SecondaryViewportPresentationTests
 
         public bool RepeatProbe { get; set; }
 
-        public void Dispatch()
+        public void Destroy(bool secondary, bool resize)
+        {
+            this.destroyRuntime(ref MemoryMarshal.Cast<nint, ReShadeAddonInterface.EffectRuntime>(this.objects.AsSpan())[secondary ? 5 : 3]);
+            this.destroyChain(ref MemoryMarshal.Cast<nint, ReShadeAddonInterface.ApiObject>(this.objects.AsSpan())[secondary ? 4 : 2], resize);
+        }
+
+        public void Initialize(bool secondary, bool resize)
+        {
+            this.initChain(ref MemoryMarshal.Cast<nint, ReShadeAddonInterface.ApiObject>(this.objects.AsSpan())[secondary ? 4 : 2], resize);
+            this.initRuntime(ref MemoryMarshal.Cast<nint, ReShadeAddonInterface.EffectRuntime>(this.objects.AsSpan())[secondary ? 5 : 3]);
+        }
+
+        public void DispatchUnderContention()
+        {
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var timedOut = false;
+            var owner = new Thread(() =>
+            {
+                using var guard = ThreadSafety.NativeFrameworkRenderSyncRoot.EnterScope();
+                entered.Set();
+                timedOut = !release.Wait(Limit);
+            }) { IsBackground = true };
+            owner.Start();
+            try
+            {
+                Assert.True(entered.Wait(Limit));
+                this.Dispatch();
+            }
+            finally
+            {
+                release.Set();
+                Assert.True(owner.Join(Limit));
+            }
+
+            Assert.False(timedOut, "Event callback waited on framework admission.");
+        }
+
+        public void Dispatch() => this.Dispatch([], true);
+
+        public void Dispatch(ReadOnlySpan<RECT> dirtyRects, bool runtimeAvailable)
         {
             var api = MemoryMarshal.Cast<nint, ReShadeAddonInterface.ApiObject>(this.objects.AsSpan());
             this.execute(ref api[0], ref api[1]);
             if (this.RepeatProbe)
                 this.execute(ref api[0], ref api[1]);
             this.Source = PresentationRoute.Present;
-            this.present(ref api[0], ref api[2], [], [], []);
+            this.present(ref api[0], ref api[this.Foreign ? 4 : 2], [], [], dirtyRects);
             this.Source = this.choice;
-            this.runtime?.Invoke(ref MemoryMarshal.Cast<nint, ReShadeAddonInterface.EffectRuntime>(this.objects.AsSpan())[3]);
+            if (runtimeAvailable)
+                this.runtime?.Invoke(ref MemoryMarshal.Cast<nint, ReShadeAddonInterface.EffectRuntime>(this.objects.AsSpan())[this.Foreign ? 5 : 3]);
         }
 
         public void Dispose()

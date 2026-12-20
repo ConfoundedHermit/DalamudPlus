@@ -17,6 +17,8 @@ using Dalamud.Hooking.WndProcHook;
 using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Internal.Asserts;
+using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Interface.ManagedFontAtlas;
 using Dalamud.Interface.Style;
 using Dalamud.Interface.Utility;
@@ -28,15 +30,8 @@ namespace Dalamud.Test.Interface;
 
 public partial class SecondaryViewportPresentationTests
 {
-    [Theory]
-    [InlineData("configuration")]
-    [InlineData("invalid style")]
-    [InlineData("publication")]
-    [InlineData("dependency")]
-    [InlineData("shutdown")]
-    [InlineData("resize")]
-    [InlineData("reentrant resize")]
-    public void GameScenePublicationRollsBackOnTheOwnerAndRetriesOnlyTransientFailures(string failure)
+    private static void WithUnpublishedScene(
+        Action<GameTargetFixture, InterfaceShutdownTests.ShutdownFixture, PublicationStyle, Task<InterfaceManager.InterfaceManagerWithScene>> check)
     {
         RunOnOwner(() =>
         {
@@ -65,6 +60,32 @@ public partial class SecondaryViewportPresentationTests
             SetField(hooks.Manager, "hasFullFramePresent", (Func<bool>)(() => true));
             SetField(hooks.Manager, "assertHandler", asserts);
             SetField(hooks.Manager, "dalamudConfiguration", configuration);
+            hooks.SetField("dalamudAtlas", DispatchProxy.Create<IFontAtlas, PresentationTestFixture.ReadyAtlasProxy>());
+            using var destroy = new CancellationTokenSource();
+            SetField(hooks.GetField("framework")!, "frameworkDestroy", destroy);
+            hooks.SetField("runBeforeImGuiRender", new ConcurrentQueue<Action>());
+            hooks.SetField("runAfterImGuiRender", new ConcurrentQueue<Action>());
+            hooks.SetField("pendingRetireQueue", new ConcurrentQueue<InterfaceManager.Retirement>());
+            hooks.SetField("frameRetireActions", new List<InterfaceManager.Retirement>());
+            hooks.Manager.IsDispatchingEvents = true;
+            check(target, hooks, style, scene);
+        });
+    }
+
+    [Theory]
+    [InlineData("configuration")]
+    [InlineData("nested display")]
+    [InlineData("invalid style")]
+    [InlineData("publication")]
+    [InlineData("dependency")]
+    [InlineData("shutdown")]
+    [InlineData("resize")]
+    [InlineData("reentrant resize")]
+    public void GameScenePublicationRollsBackOnTheOwnerAndRetriesOnlyTransientFailures(string failure)
+    {
+        WithUnpublishedScene((target, hooks, style, scene) =>
+        {
+            var kernel = target.GetGameTarget().Kernel;
             var acquire = hooks.BindDetour<Func<nint, int, Dx11Win32Backend?>>("AcquireGameBackend");
             var lifetime = (InterfaceCallbackLifetime)hooks.GetField("callbackLifetime")!;
             var wndProc = typeof(WndProcHookManager).GetField("PreWndProc", PrivateInstance)!;
@@ -89,6 +110,9 @@ public partial class SecondaryViewportPresentationTests
             var configurationError = new InvalidOperationException("Interrupted scene configuration.");
             var nativeError = new EntryPointNotFoundException("Unavailable native dependency.");
             var attempts = 0;
+            Func<nint, uint, uint, int>? display = null;
+            var displayCalls = 0;
+            var nestedResult = 0;
             style.OnApply = () =>
             {
                 Assert.NotEqual(previousGui, ImGui.GetCurrentContext());
@@ -112,6 +136,9 @@ public partial class SecondaryViewportPresentationTests
                 switch (failure)
                 {
                     case "configuration":
+                        throw configurationError;
+                    case "nested display":
+                        nestedResult = display!(target.SwapChain, 0, 0);
                         throw configurationError;
                     case "dependency":
                         throw nativeError;
@@ -138,7 +165,21 @@ public partial class SecondaryViewportPresentationTests
                 using (lifetime.Enter())
                 using (ThreadSafety.EnterFramework())
                 {
-                    if (failure == "invalid style")
+                    if (failure == "nested display")
+                    {
+                        // An early display call can start game initialization before the first kernel Step.
+                        hooks.SetField("gameSetupStarted", true);
+                        hooks.SetField("routeChain", target.SwapChain);
+                        hooks.SetField("selectedRoute", new ReShadeRoute(SwapChainOrder.ReShadeAboveSystem, PresentationRoute.Dxgi, RouteReason.Ready));
+                        hooks.InstallHook(
+                            "dxgiSwapChainPresentHook", "dxgiSwapChainPresentFallback",
+                            () => displayCalls++, () => Assert.Fail("Unexpected display fallback."), 17);
+                        display = hooks.BindDetour<Func<nint, uint, uint, int>>("DxgiSwapChainPresentDetour");
+                        Assert.Equal(17, display(target.SwapChain, 0, 0));
+                        Assert.Equal(17, nestedResult);
+                        Assert.Equal(2, displayCalls);
+                    }
+                    else if (failure == "invalid style")
                     {
                         Assert.Throws<KeyNotFoundException>(() => acquire(kernel, 0));
                         Assert.False(scene.IsCompleted);
@@ -186,16 +227,8 @@ public partial class SecondaryViewportPresentationTests
                     return;
                 }
 
-                // Re-enter through real game admission. One uninterrupted Present must initialize,
-                // construct the UI, invoke its draw callback and reach native presentation in order.
-                using var destroy = new CancellationTokenSource();
-                SetField(hooks.GetField("framework")!, "frameworkDestroy", destroy);
-                hooks.SetField("dalamudAtlas", DispatchProxy.Create<IFontAtlas, PresentationTestFixture.ReadyAtlasProxy>());
-                hooks.SetField("runBeforeImGuiRender", new ConcurrentQueue<Action>());
-                hooks.SetField("runAfterImGuiRender", new ConcurrentQueue<Action>());
-                hooks.SetField("pendingRetireQueue", new ConcurrentQueue<InterfaceManager.Retirement>());
-                hooks.SetField("frameRetireActions", new List<InterfaceManager.Retirement>());
-                hooks.Manager.IsDispatchingEvents = true;
+                // Retry through the same entry point. The display can initialize before Step,
+                // but may draw only when the game hands off the current publication.
                 var events = new List<string>();
                 DrawCallback draw = (_, _) => events.Add("draw");
                 var pointer = Marshal.GetFunctionPointerForDelegate(draw);
@@ -204,15 +237,28 @@ public partial class SecondaryViewportPresentationTests
                     events.Add("build");
                     AddCallback(NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport())), pointer, 1);
                 };
+                if (display != null)
+                {
+                    Assert.Equal(17, display(target.SwapChain, 0, 0));
+                    Assert.True(scene.IsCompletedSuccessfully);
+                    Assert.Empty(events);
+                }
+
                 hooks.InstallHook(
                     "kernelDeviceSwapchainPresentHook", "kernelDeviceSwapchainPresentFallback",
-                    () => events.Add("native"), () => Assert.Fail("Unexpected fallback after rollback."));
+                    () =>
+                    {
+                        if (display != null)
+                            Assert.Equal(17, display(target.SwapChain, 0, 0));
+                        events.Add("native");
+                    }, () => Assert.Fail("Unexpected fallback after rollback."));
                 var present = hooks.BindDetour<Action<nint>>("KernelDeviceSwapChainPresentDetour");
                 present(kernel);
                 var backend = Assert.IsType<Dx11Win32Backend>(hooks.Manager.Backend);
                 present(kernel);
                 GC.KeepAlive(draw);
                 Assert.Equal<string>(["build", "draw", "native", "build", "draw", "native"], events);
+                Assert.Equal(display == null ? 0 : 5, displayCalls);
                 Assert.Equal(2, attempts);
                 Assert.True(scene.IsCompletedSuccessfully);
                 Assert.Same(hooks.Manager, scene.GetAwaiter().GetResult().Manager);

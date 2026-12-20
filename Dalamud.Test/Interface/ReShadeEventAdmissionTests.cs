@@ -130,6 +130,39 @@ public class ReShadeEventAdmissionTests
     [InlineData(Late)]
     [InlineData(Present)]
     [InlineData(Overlay)]
+    public void OnlyIndependentRetryEvidenceExcludesAMissingDelivery(int mode)
+    {
+        var route = new ReShadeEventAdmission((ReShadeHandlingMode)mode);
+        Start(route, false);
+        Assert.False(Deliver(route, mode, provenDuplicate: true));
+        route.EndFrame(true);
+        Assert.False(route.IsActive);
+        Assert.Equal(1, route.Duplicates);
+        Qualify(route, mode);
+
+        Start(route, true);
+        route.EndFrame(true, provenRetry: true);
+        Start(route, true);
+        Assert.False(Deliver(route, mode, provenDuplicate: true));
+        Assert.False(route.CanDraw(Generation));
+        route.EndFrame(true);
+        Assert.Equal(0, route.Strikes);
+
+        // Without a native result, the same silence must count as a miss.
+        Fail(route, mode, Failure.Missing);
+        Assert.Equal(1, route.Strikes);
+        Start(route, false);
+        Assert.False(Deliver(route, mode));
+        route.EndFrame(true, provenRetry: true);
+        Assert.False(route.IsActive);
+        Qualify(route, mode);
+        Assert.Equal(1, route.Strikes);
+    }
+
+    [Theory]
+    [InlineData(Late)]
+    [InlineData(Present)]
+    [InlineData(Overlay)]
     public void ContentionReservesTheOnlyAttemptAndRepeatsCountOnce(int mode)
     {
         var route = new ReShadeEventAdmission((ReShadeHandlingMode)mode);

@@ -264,13 +264,29 @@ public partial class SecondaryViewportPresentationTests
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public void UnverifiedPresent1LeavesBothCopiesAndMovingOverlayForTheNextFullFrame(bool partial, bool scroll)
+    public void UnverifiedPresent1LeavesBothCopiesAndMovingOverlayForTheNextFullFrame(bool partial, bool scroll) =>
+        CheckPresentationRegion(partial, scroll, activeEvent: null);
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    public void ReShadeDeliveryCannotAuthorizeAnUnverifiedPresent1(bool partial, bool scroll, bool activeEvent) =>
+        CheckPresentationRegion(partial, scroll, activeEvent);
+
+    private static void CheckPresentationRegion(bool partial, bool scroll, bool? activeEvent)
     {
         RunOnOwner(() =>
         {
             using var desktop = DesktopPresentation.TryBegin();
             using var target = new GameTargetFixture(flipSequential: true);
             using var route = new GameRouteFixture(target);
+            using var events = activeEvent.HasValue ? new GameReShadeFixture(target, route) : null;
             desktop?.Show(target.Window);
             const uint blue = 0xffff0000u;
             const uint red = 0xff0000ffu;
@@ -292,7 +308,10 @@ public partial class SecondaryViewportPresentationTests
                 };
                 route.BeforeNative += () =>
                 {
-                    // This is the first point where the controlled continuation exposes any region information.
+                    // Keep the observing route unqualified until the skipped call. Even a complete
+                    // event sequence inside that call cannot authorize a draw or qualify the next frame.
+                    events?.Dispatch([], runtimeAvailable: activeEvent == true || route.NativeCalls >= 3);
+                    // Only the continuation knows whether the native call includes a scroll.
                     native.Add(Sample());
                     var status = ordinaryPresent
                                      ? ComMethod<PresentChain>(target.SwapChain, 8)(target.SwapChain, 0, 0)
@@ -310,6 +329,7 @@ public partial class SecondaryViewportPresentationTests
                 }
 
                 position = new(32, 0);
+                Assert.Equal(activeEvent, events?.Admission.IsActive);
                 ordinaryPresent = false;
                 var before = route.Manager.RunBeforeImGuiRender(Sample);
                 var after = route.Manager.RunAfterImGuiRender(Sample);
@@ -330,6 +350,8 @@ public partial class SecondaryViewportPresentationTests
                 desktop?.CheckPositions(previous: false, current: false);
                 Assert.Equal(2, builds);
                 Assert.False(before.IsCompleted || after.IsCompleted);
+                Assert.Equal(activeEvent, events?.Admission.IsActive);
+                Assert.Equal(0, events?.Admission.Strikes ?? 0);
 
                 ordinaryPresent = true;
                 target.ClearGameTarget(background);
@@ -341,6 +363,12 @@ public partial class SecondaryViewportPresentationTests
                 desktop?.CheckPositions(previous: false, current: true);
                 Assert.Equal(3, builds);
                 Assert.Equal(4, route.NativeCalls);
+                if (events != null)
+                {
+                    Assert.True(events.Admission.IsActive);
+                    Assert.Equal(1, events.Admission.Deliveries);
+                    Assert.Equal(0, events.Admission.Strikes);
+                }
             }
             finally
             {

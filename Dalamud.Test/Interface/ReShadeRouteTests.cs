@@ -159,10 +159,15 @@ public class ReShadeRouteTests
         Assert.Contains("event 74", SettingsTabExperimental.DescribePresentation(new(Nvidia, Route.Present, RouteReason.Ready)));
         Assert.Contains("event 81", SettingsTabExperimental.DescribePresentation(new(Nvidia, Route.Overlay, RouteReason.Ready)));
         Check(RouteReason.Limited, "limited add-on support");
+        Check(RouteReason.AmbiguousModules, "Multiple possible ReShade modules");
         Check(RouteReason.UnverifiedBuild, "build or add-on interface");
-        Check(RouteReason.UnsafeRegistration, "registration was unavailable");
+        Check(RouteReason.UnsafeRegistration, "registration was unavailable at startup");
+        Check(RouteReason.NoRegistration, "compatible ReShade registration");
+        Check(RouteReason.SetupFailed, "display hooks could not be installed");
         Check(RouteReason.NoRuntime, "No matching ReShade runtime event");
         Check(RouteReason.UnsupportedLegacy, "legacy ReShade handler");
+        Check(RouteReason.Strike, "Checking delivery again");
+        Check(RouteReason.Disabled, "until the target or runtime is replaced");
 
         static void Check(RouteReason reason, string explanation)
         {

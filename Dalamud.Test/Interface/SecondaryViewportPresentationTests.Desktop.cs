@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -36,6 +37,15 @@ public partial class SecondaryViewportPresentationTests
             const uint showWithoutActivating = 0x0040 | 0x0010;
             var x = (GetSystemMetrics(0) - 160) / 2;
             var y = (GetSystemMetrics(1) - 100) / 2;
+            // Allow a clear secondary display when the primary is covered. Use physical screen coordinates.
+            if (Environment.GetEnvironmentVariable("DALAMUD_TEST_DESKTOP_ORIGIN") is { Length: > 0 } origin)
+            {
+                var coordinates = origin.Split(',');
+                Assert.Equal(2, coordinates.Length);
+                x = int.Parse(coordinates[0], CultureInfo.InvariantCulture);
+                y = int.Parse(coordinates[1], CultureInfo.InvariantCulture);
+            }
+
             Assert.True(SetWindowPos(handle, -1, x, y, 160, 100, showWithoutActivating));
             UpdateWindow(handle);
         }

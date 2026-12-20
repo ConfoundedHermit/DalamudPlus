@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -12,6 +13,7 @@ using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Interface.Textures.TextureWraps;
+using Dalamud.Storage.Assets;
 using Dalamud.Utility;
 
 using TerraFX.Interop.DirectX;
@@ -23,6 +25,51 @@ namespace Dalamud.Test.Interface;
 
 public partial class SecondaryViewportPresentationTests
 {
+    [Fact]
+    public void ColdBuiltInTexturesCanLoadDuringDrawWhileConversionWaitsForPresent()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new ExportFixture();
+            var path = Path.Combine(fixture.Directory.FullName, "logo.png");
+            Task save;
+            using (fixture.RenderLock.EnterScope())
+                save = fixture.Textures.SaveToFileAsync(fixture.Source(), GUID.GUID_ContainerFormatPng, path);
+            save.WaitAsync(Limit).GetAwaiter().GetResult();
+
+            using var logo = File.OpenRead(path);
+            using var finalizer = new DisposeSafety.ScopedFinalizer();
+            var assets = (DalamudAssetManager)RuntimeHelpers.GetUninitializedObject(typeof(DalamudAssetManager));
+            var files = new Task<FileStream>[(int)DalamudAsset.Logo + 1];
+            files[(int)DalamudAsset.Logo] = Task.FromResult(logo);
+            SetField(assets, "fileStreams", files);
+            SetField(assets, "textureWraps", new Task<IDalamudTextureWrap>[files.Length]);
+            SetField(assets, "scopedFinalizer", finalizer);
+
+            using var loader = new DynamicPriorityQueueLoader(1);
+            SetField(fixture.Textures, "dynamicPriorityTextureLoader", loader);
+            var queue = (ConcurrentQueue<Action>)typeof(InterfaceManager).GetField("runBeforeImGuiRender", PrivateInstance)!
+                .GetValue(fixture.Route.Manager)!;
+            var conversion = fixture.Textures.CreateFromExistingTextureAsync(fixture.Source(), new() { MakeOpaque = true });
+            Assert.True(SpinWait.SpinUntil(() => !queue.IsEmpty || conversion.IsCompleted, Limit));
+            Assert.Single(queue);
+            using (ThreadSafety.EnterFramework())
+            {
+                // Bound the synchronous wait so a regression fails instead of hanging the owner.
+                var png = assets.GetDalamudTextureWrapAsync(DalamudAsset.Logo).WaitAsync(Limit).GetAwaiter().GetResult();
+                var raw = assets.GetDalamudTextureWrapAsync(DalamudAsset.Empty4X4).WaitAsync(Limit).GetAwaiter().GetResult();
+                Assert.Equal(2, png.Width);
+                Assert.Equal(4, raw.Width);
+                Assert.Same(png, assets.GetDalamudTextureWrap(DalamudAsset.Logo));
+                Assert.False(conversion.IsCompleted);
+            }
+
+            fixture.Route.Present();
+            using var result = conversion.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Empty(queue);
+        });
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]

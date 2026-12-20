@@ -375,18 +375,21 @@ internal sealed class DalamudAssetManager : IInternalDisposableService, IDalamud
                 var length = checked((int)stream.Length);
                 buf = ArrayPool<byte>.Shared.Rent(length);
                 stream.ReadExactly(buf, 0, length);
+                // Draw can wait synchronously for this asset while every loader worker waits for
+                // the same frame. Decode on this asset's worker and keep the device and WIC alive.
+                using var operation = tm.EnterRenderOperation();
                 var name = $"{nameof(DalamudAsset)}[{Enum.GetName(asset)}]";
                 var texture = asset.GetPurpose() switch
                 {
-                    DalamudAssetPurpose.TextureFromPng => await tm.CreateFromImageAsync(buf, name),
+                    DalamudAssetPurpose.TextureFromPng => tm.NoThrottleCreateFromImage(buf.AsMemory(0, length)),
                     DalamudAssetPurpose.TextureFromRaw =>
                         asset.GetAttribute<DalamudAssetRawTextureAttribute>() is { } raw
-                            ? await tm.CreateFromRawAsync(raw.Specification, buf, name)
+                            ? tm.NoThrottleCreateFromRaw(raw.Specification, buf.AsSpan(0, length))
                             : throw new InvalidOperationException(
                                   "TextureFromRaw must accompany a DalamudAssetRawTextureAttribute."),
                     _ => throw new InvalidOperationException(), // cannot happen
                 };
-                return new DisposeSuppressingTextureWrap(dam.scopedFinalizer.Add(texture));
+                return new DisposeSuppressingTextureWrap(tm.BlameSetName(dam.scopedFinalizer.Add(texture), name));
             }
             finally
             {

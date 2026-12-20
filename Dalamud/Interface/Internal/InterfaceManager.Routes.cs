@@ -80,7 +80,7 @@ internal partial class InterfaceManager
             var failed = this.displayUnavailable && this.routeChain == target.Chain;
             // Retain the selected interface until standalone resize validation has either
             // identified the surviving buffer or the game has moved to another chain.
-            if (failed && Volatile.Read(ref this.pendingDisplayValidation) == target.Chain)
+            if (failed && this.displayHooks is { NeedsBufferValidation: true })
                 return;
 
             this.StopPresentationRoute();

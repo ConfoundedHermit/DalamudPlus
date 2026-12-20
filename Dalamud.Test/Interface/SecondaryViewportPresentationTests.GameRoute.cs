@@ -754,6 +754,15 @@ public partial class SecondaryViewportPresentationTests
             return this.hooks.BindDetour<Func<nint, uint, uint, int>>("DxgiSwapChainPresentDetour");
         }
 
+        public Func<nint, int> InstallDisplayResize(Action original, int status)
+        {
+            this.hooks.InstallHook(
+                "dxgiSwapChainResizeBuffersHook", "dxgiSwapChainResizeBuffersFallback", original,
+                () => Assert.Fail("Unexpected display resize fallback."), status);
+            var resize = this.hooks.BindDetour<Func<nint, uint, uint, uint, int, uint, int>>("AsHookDxgiSwapChainResizeBuffersDetour");
+            return chain => resize(chain, 0, 0, 0, 0, 0);
+        }
+
         public void Dispose()
         {
             this.hooks.ClearHooks().WaitAsync(Limit).GetAwaiter().GetResult();

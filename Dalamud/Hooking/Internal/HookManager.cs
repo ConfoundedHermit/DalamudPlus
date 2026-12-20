@@ -79,6 +79,10 @@ internal class HookManager : IInternalDisposableService
     /// <returns>A new Unhooker instance.</returns>
     public static Unhooker RegisterUnhooker(IntPtr address, int minBytes, int maxBytes)
     {
+        using var guard = HookEnableSyncRoot.EnterScope();
+        if (TemporaryTargets.Contains(address))
+            throw new InvalidOperationException("Cannot back up a temporary presentation target.");
+
         // Avoid bootstrapper module enumeration unless verbose diagnostics need it.
         if (Serilog.Log.IsEnabled(Serilog.Events.LogEventLevel.Verbose))
             Log.Verbose($"Registering hook at {Util.DescribeAddress(address)} (minBytes=0x{minBytes:X}, maxBytes=0x{maxBytes:X})");

@@ -6,10 +6,13 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 using Dalamud.Bindings.ImGui;
+using Dalamud.Hooking;
 using Dalamud.Hooking.Internal;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Interface.Utility;
+using Dalamud.Plugin.Services;
+using Dalamud.Utility.Timing;
 
 using TerraFX.Interop.DirectX;
 
@@ -435,7 +438,160 @@ public partial class SecondaryViewportPresentationTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void OnlyDisplacedVTablesAndTheirCopiedDetoursSurviveOwnerCleanup(bool displaced)
+    public void PendingDisplayValidationExpiresWithItsInstallationEvenWhenAnAddressIsReused(bool retireDuringLookup)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var other = new GameTargetFixture(createBackend: false);
+            using var route = new GameRouteFixture(target);
+            route.InstallDisplayPresent();
+            var hooks = Assert.IsType<DisplayHooks>(typeof(InterfaceManager).GetField("displayHooks", PrivateInstance)!.GetValue(route.Manager));
+            var refresh = typeof(InterfaceManager).GetMethod("RefreshPresentationRoute", PrivateInstance)!
+                .CreateDelegate<Action<IFramework>>(route.Manager);
+            var retire = false;
+            var notifications = 0;
+            var builds = 0;
+            var forwards = 0;
+            route.Manager.ResizeBuffers += () => notifications++;
+            target.Backend.BuildUi += () => builds++;
+            SetField(route.Manager, "getGameTarget", (Func<(nint, nint, nint)>)(() =>
+            {
+                var sample = target.GetGameTarget();
+                if (retire && retireDuringLookup)
+                    ReplaceChain();
+                return sample;
+            }));
+            var resize = route.InstallDisplayResize(() =>
+            {
+                forwards++;
+                if (retire && !retireDuringLookup)
+                    ReplaceChain();
+            }, 0);
+
+            // A missing buffer followed by a mismatched texture must keep the original display
+            // chain available for validation, even after the route stopped receiving Present.
+            target.ActiveTexture = 0;
+            Assert.Equal(0, resize(target.SwapChain));
+            target.ActiveTexture = other.Texture;
+            SetField(route.Manager, "displayUnavailable", true);
+            refresh(null!);
+            Assert.True(hooks.IsReady);
+            route.Present();
+            Assert.Equal(0, builds);
+            Assert.False(target.Backend.IsTargetIncompatible);
+
+            // Retire the installation during an admitted callback, either as it samples the
+            // old chain or after announcing the resize. It must never mark the next route.
+            retire = true;
+            Assert.Equal(0, resize(target.SwapChain));
+            Assert.False(hooks.IsReady);
+            hooks.Stop().WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Equal(2, forwards);
+            Assert.Equal(retireDuringLookup ? 1 : 2, notifications);
+
+            // A game-only chain can now reuse the address without a display hook.
+            target.ActiveChain = target.SwapChain;
+            target.ActiveTexture = target.Texture;
+            route.Present();
+            Assert.Equal(1, builds);
+            Assert.Equal(2, route.NativeCalls);
+
+            void ReplaceChain()
+            {
+                retire = false;
+                target.ActiveChain = other.SwapChain;
+                refresh(null!);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public void DisplayResizeChecksTheRetainedDeviceBeforeTheNextMissingTarget(bool nested, bool removed, bool retire)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            var forwards = 0;
+            var notifications = 0;
+            const int status = DXGI.DXGI_ERROR_DEVICE_RESET;
+            var present = route.InstallDisplayPresent();
+            var stop = typeof(InterfaceManager).GetMethod("StopPresentationRoute", PrivateInstance)!.CreateDelegate<Action>(route.Manager);
+            var resize = route.InstallDisplayResize(() =>
+            {
+                if (++forwards == 2 && retire)
+                    stop();
+            }, status);
+            route.Manager.ResizeBuffers += () => notifications++;
+            void DisplayPresent() => Assert.Equal(0, present(target.SwapChain, 0, 0));
+            route.BeforeNative += DisplayPresent;
+            Assert.False(FrameTimingRecorder.Instance.IsEnabled);
+            route.Present();
+            if (retire)
+                route.BeforeNative -= DisplayPresent;
+
+            target.ActiveTexture = 0;
+            var checks = 0;
+            using var renderer = new BackendConstructionTests.NativeComObject(40);
+            renderer.SetCallback(39, new GetDeviceRemovedReasonCallback(_ =>
+            {
+                checks++;
+                return removed ? DXGI.DXGI_ERROR_DEVICE_REMOVED : 0;
+            }));
+            var write = PointerWriter(target.Backend.GetType(), "device");
+            try
+            {
+                write(target.Backend, renderer.Address);
+                Assert.Equal(status, resize(0));
+                Assert.Equal(0, checks);
+                if (nested)
+                {
+                    route.NativeResize += () => Assert.Equal(status, resize(target.SwapChain));
+                    Assert.Equal(1, route.Resize());
+                }
+                else
+                {
+                    Assert.Equal(status, resize(target.SwapChain));
+                }
+
+                Assert.Equal(2, forwards);
+                Assert.Equal(1, notifications);
+                Assert.Equal(1, checks);
+                Assert.Equal(removed, target.Backend.IsDeviceLost);
+                Assert.False(target.Backend.IsResizeInProgress);
+            }
+            finally
+            {
+                write(target.Backend, target.Device);
+            }
+
+            if (removed)
+            {
+                var queued = route.Manager.RunBeforeImGuiRender(() => target.Backend.IsDeviceLost);
+                route.Present();
+                Assert.True(queued.IsCompletedSuccessfully && queued.Result);
+            }
+            else
+            {
+                target.ActiveTexture = target.Texture;
+                route.Present();
+                Assert.Equal(2, route.Manager.CumulativePresentCalls);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void OnlyDisplacedVTablesAndTheirCopiedDetoursSurviveOwnerCleanup(bool replaceTable, bool replaceSlot)
     {
         RunOnOwner(() =>
         {
@@ -450,14 +606,24 @@ public partial class SecondaryViewportPresentationTests
             var newer = Marshal.ReadIntPtr(replacement.Address);
             try
             {
-                var table = Install(fixture.Manager, inspection, target.SwapChain, displaced ? newer : 0);
+                var displaced = replaceTable || replaceSlot;
+                var (table, installed) = Install(fixture.Manager, inspection, target.SwapChain, displaced ? newer : 0, replaceSlot);
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
                 GC.Collect();
-                Assert.Equal(displaced ? newer : original, Marshal.ReadIntPtr(target.SwapChain));
+                Assert.Equal(replaceSlot ? installed : replaceTable ? newer : original, Marshal.ReadIntPtr(target.SwapChain));
                 Assert.Equal(displaced, table.IsAlive);
+                using (HookManager.HookEnableSyncRoot.EnterScope())
+                {
+                    foreach (var slot in new[] { 0, 8, 13, 40 })
+                        Assert.Equal(displaced, HookManager.TemporaryTargets.Contains(installed + slot * nint.Size));
+                }
+
                 if (displaced)
                 {
+                    if (replaceSlot)
+                        Assert.Equal(Marshal.ReadIntPtr(original, 8 * nint.Size), Marshal.ReadIntPtr(installed, 8 * nint.Size));
+
                     // The second owner can call its copied detour even after the first owner has drained.
                     Marshal.WriteIntPtr(target.SwapChain, original);
                     var present = BindDisplayMethod<PresentChain>(Marshal.ReadIntPtr(newer, 8 * nint.Size));
@@ -471,23 +637,32 @@ public partial class SecondaryViewportPresentationTests
         });
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static WeakReference Install(InterfaceManager manager, SwapChainInspection inspection, nint chain, nint newer)
+        static (WeakReference Table, nint Address) Install(
+            InterfaceManager manager, SwapChainInspection inspection, nint chain, nint newer, bool replaceSlot)
         {
+            var original = Marshal.ReadIntPtr(chain);
             Assert.True(DisplayHooks.TryInstall(manager, inspection, SwapChainHelper.HookMode.VTable, true, 0, out var hooks, out _));
             try
             {
                 hooks.Activate();
                 var table = typeof(DisplayHooks).GetField("dxgiSwapChainHook", PrivateInstance)!.GetValue(hooks);
+                var installed = Marshal.ReadIntPtr(chain);
+                var slot = installed + 8 * nint.Size;
+                Assert.Throws<InvalidOperationException>(() => Hook<PresentChain>.FromFunctionPointerVariable(slot, (_, _, _) => 0));
+                Assert.Throws<InvalidOperationException>(() => HookManager.RegisterUnhooker(slot, nint.Size, nint.Size));
+                Assert.False(HookManager.Unhookers.ContainsKey(slot));
                 if (newer != 0)
                 {
                     // The original IUnknown slots still own the chain references released by Stop.
-                    var installed = Marshal.ReadIntPtr(chain);
                     for (var i = 0; i < 41; i++)
                         Marshal.WriteIntPtr(newer, i * nint.Size, Marshal.ReadIntPtr(installed, i * nint.Size));
-                    Marshal.WriteIntPtr(chain, newer);
+                    if (replaceSlot)
+                        Marshal.WriteIntPtr(slot, Marshal.ReadIntPtr(original, 8 * nint.Size));
+                    else
+                        Marshal.WriteIntPtr(chain, newer);
                 }
 
-                return new WeakReference(table);
+                return (new WeakReference(table), installed);
             }
             finally
             {

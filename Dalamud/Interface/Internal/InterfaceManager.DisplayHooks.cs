@@ -59,6 +59,13 @@ internal unsafe partial class InterfaceManager
         /// <summary>Gets a value indicating whether both native hooks and the managed route are active.</summary>
         internal bool IsReady => this.ready;
 
+        /// <summary>Gets or sets a value indicating whether this installation must verify the game's buffer.</summary>
+        internal bool NeedsBufferValidation
+        {
+            get => Volatile.Read(ref field);
+            set => Volatile.Write(ref field, value);
+        }
+
         /// <summary>Installs a pair of forward-only hooks on a verified ReShade-to-system chain.</summary>
         /// <param name="manager">Owner of the managed presentation and resize callbacks.</param>
         /// <param name="inspection">Current, retained chain evidence.</param>
@@ -145,7 +152,7 @@ internal unsafe partial class InterfaceManager
         {
             using var guard = this.lifecycle.EnterScope();
             if (this.cleanup != null || this.manager?.getGameTarget().Chain != this.GameChain ||
-                (this.dxgiSwapChainHook is { } table && *(nint*)this.DisplayChain != table.OverridenVTableAddress))
+                (this.dxgiSwapChainHook is { } table && (*(nint*)this.DisplayChain != table.OverridenVTableAddress || !table.EntriesMatch)))
                 throw new InvalidOperationException("The display hook installation is no longer current.");
 
             this.ready = true;

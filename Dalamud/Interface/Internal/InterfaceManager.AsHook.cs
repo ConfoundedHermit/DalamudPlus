@@ -17,8 +17,6 @@ namespace Dalamud.Interface.Internal;
 /// </summary>
 internal unsafe partial class InterfaceManager
 {
-    private nint pendingDisplayValidation;
-
     // NOTE: Do not use HRESULT as return value type. It appears that .NET marshaller thinks HRESULT needs to be still
     // treated as a type that does not fit into RAX.
 
@@ -83,11 +81,16 @@ internal unsafe partial class InterfaceManager
         route == this.displayHooks && route.IsReady && (nint)chain == route.DisplayChain &&
         this.getGameTarget().Chain == route.GameChain;
 
+    // Validation belongs to the retained installation. A later chain can reuse the same address.
+    private bool CanUseGameBuffer((nint Kernel, nint Chain, nint Texture) target, int generation) =>
+        Volatile.Read(ref this.displayHooks) is not { NeedsBufferValidation: true } route ||
+        route.GameChain != target.Chain || this.ValidateDisplayBuffer(route, target, generation);
+
     // A standalone replacement can return before the game's texture field changes. Treat that
     // field only as an opaque token until GetBuffer identifies it as the live display buffer.
-    private bool ValidateDisplayBuffer((nint Kernel, nint Chain, nint Texture) target, int generation)
+    private bool ValidateDisplayBuffer(DisplayHooks route, (nint Kernel, nint Chain, nint Texture) target, int generation)
     {
-        if (target.Chain == 0 || target.Texture == 0 || this.displayHooks is not { IsReady: true } route ||
+        if (target.Chain == 0 || target.Texture == 0 || this.displayHooks != route || !route.IsReady ||
             route.GameChain != target.Chain || generation != Volatile.Read(ref this.gameTargetGeneration))
             return false;
 
@@ -95,10 +98,10 @@ internal unsafe partial class InterfaceManager
             return false;
 
         using var guard = this.gameTargetLock.EnterScope();
-        if (generation != this.gameTargetGeneration || this.hookCleanupTask != null)
+        if (generation != this.gameTargetGeneration || this.hookCleanupTask != null || this.displayHooks != route || !route.IsReady)
             return false;
 
-        this.pendingDisplayValidation = 0;
+        route.NeedsBufferValidation = false;
         return true;
     }
 
@@ -229,22 +232,29 @@ internal unsafe partial class InterfaceManager
         uint swapChainFlags)
     {
         using var callback = this.callbackLifetime.Enter();
-        // Kernel resize normally owns this transaction, including the one plugin notification.
-        // A standalone resize can also reach us, for example from middleware on the same interface.
-        if (!callback.CanUseBackend || Volatile.Read(ref this.gameResizeCount) != 0 ||
-            !this.MatchesDisplayRoute(route, swapChain))
+        if (!callback.CanUseBackend || !this.MatchesDisplayRoute(route, swapChain))
             return original(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
 
         var active = this.backend as Dx11Win32Backend;
-        IDisposable? scope = null;
-        int generation;
+        // Serialize the announcement with route retirement. A failed display route must retain
+        // this installation while its buffer is unresolved, even if callbacks arrive off-thread.
+        int? standaloneGeneration = null;
         using (this.gameTargetLock.EnterScope())
+        using (this.hookCleanupLock.EnterScope())
         {
-            Interlocked.Increment(ref this.gameResizeCount);
-            generation = Interlocked.Increment(ref this.gameTargetGeneration);
-            this.pendingDisplayValidation = route.GameChain;
+            if (this.gameResizeCount == 0 && route == this.displayHooks && route.IsReady)
+            {
+                Interlocked.Increment(ref this.gameResizeCount);
+                standaloneGeneration = Interlocked.Increment(ref this.gameTargetGeneration);
+                route.NeedsBufferValidation = true;
+            }
         }
 
+        // Kernel resize owns the outer scope and notification, but only DXGI returns the HRESULT.
+        if (standaloneGeneration is not { } generation)
+            return ForwardResize();
+
+        IDisposable? scope = null;
         try
         {
             try
@@ -268,8 +278,8 @@ internal unsafe partial class InterfaceManager
                 Log.Error(ex, "Failed to prepare for display resize");
             }
 
-            var result = original(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
-            if (scope != null && active != null && generation == Volatile.Read(ref this.gameTargetGeneration))
+            var result = ForwardResize();
+            if (scope != null && active is { IsRenderingTerminated: false } && generation == Volatile.Read(ref this.gameTargetGeneration))
             {
                 try
                 {
@@ -277,7 +287,7 @@ internal unsafe partial class InterfaceManager
                     // dereference an old kernel field while the game has yet to publish its replacement.
                     using var acquisition = this.gameAcquisitionLock.EnterScope();
                     var live = this.getGameTarget();
-                    if (this.ValidateDisplayBuffer(live, generation))
+                    if (this.ValidateDisplayBuffer(route, live, generation))
                         active.TryUpdateGameTarget((IDXGISwapChain*)live.Chain, (ID3D11Texture2D*)live.Texture);
                 }
                 catch (Exception ex)
@@ -301,6 +311,14 @@ internal unsafe partial class InterfaceManager
             }
 
             Interlocked.Decrement(ref this.gameResizeCount);
+        }
+
+        int ForwardResize()
+        {
+            var result = original(swapChain, bufferCount, width, height, newFormat, swapChainFlags);
+            // The admitted callback retains the backend even if the native call retired this route.
+            active?.CheckDeviceFailure(result);
+            return result;
         }
     }
 

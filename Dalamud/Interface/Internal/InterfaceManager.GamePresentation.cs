@@ -90,7 +90,7 @@ internal unsafe partial class InterfaceManager
         if (target.Kernel != kernel || target.Chain == 0 || target.Texture == 0)
             return null;
 
-        if (Volatile.Read(ref this.pendingDisplayValidation) == target.Chain && !this.ValidateDisplayBuffer(target, generation))
+        if (!this.CanUseGameBuffer(target, generation))
             return null;
 
         var chain = (IDXGISwapChain*)target.Chain;
@@ -480,8 +480,7 @@ internal unsafe partial class InterfaceManager
                         Volatile.Read(ref this.hookCleanupTask) == null)
                     {
                         var target = this.getGameTarget();
-                        if (target.Kernel == thisPtr &&
-                            (target.Chain != this.pendingDisplayValidation || this.ValidateDisplayBuffer(target, generation)))
+                        if (target.Kernel == thisPtr && this.CanUseGameBuffer(target, generation))
                         {
                             active.SetMultithreadProtectionRequest(this.RequestProtectionForChain(target.Chain));
                             active.TryUpdateGameTarget((IDXGISwapChain*)target.Chain, (ID3D11Texture2D*)target.Texture);

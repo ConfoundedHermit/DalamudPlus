@@ -477,7 +477,7 @@ internal static partial class FrameTimingCaptureFile
             capture = capture with { DetailView = FrameTimingDetailProjection.Create(details, summary, cancellationToken, detailIndex) };
 
         cancellationToken.ThrowIfCancellationRequested();
-        return new(capture, header.CollectorVersion, HasReducedCollectorValidation: !hasCollectorValidation) { IsSanitized = sanitized };
+        return new(capture, HasReducedCollectorValidation: !hasCollectorValidation) { IsSanitized = sanitized };
     }
 
     // Both the reader and the sharing writer must explain the effective result, including missing entry evidence.
@@ -1442,8 +1442,11 @@ internal static partial class FrameTimingCaptureFile
 }
 
 /// <summary>A frozen capture reconstructed from disk with its collector provenance and validation status.</summary>
-internal sealed record FrameTimingCaptureDocument(FrameTimingFrozenCapture Capture, int CollectorVersion, bool HasReducedCollectorValidation)
+internal sealed record FrameTimingCaptureDocument(FrameTimingFrozenCapture Capture, bool HasReducedCollectorValidation)
 {
+    /// <summary>Gets the original collector version retained by the imported capture.</summary>
+    internal int CollectorVersion => this.Capture.CollectorVersion;
+
     /// <summary>Gets a value indicating whether this file passed all sanitized v1 checks.</summary>
     internal bool IsSanitized { get; init; }
 

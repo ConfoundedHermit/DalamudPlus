@@ -134,31 +134,6 @@ internal partial class StaThreadService : IInternalDisposableService
         return await this.StartOnSta(func, cts.Token).ConfigureAwait(false);
     }
 
-    /// <summary>Runs a given delegate in the messaging thread.</summary>
-    /// <param name="func">Delegate to run.</param>
-    /// <param name="cancellationToken">Optional cancellation token.</param>
-    /// <returns>A <see cref="Task{T}"/> representating the state of the operation.</returns>
-    public async Task Run(Func<Task> func, CancellationToken cancellationToken = default)
-    {
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(
-            this.cancellationTokenSource.Token,
-            cancellationToken);
-        await this.StartOnSta(func, cts.Token).Unwrap().ConfigureAwait(false);
-    }
-
-    /// <summary>Runs a given delegate in the messaging thread.</summary>
-    /// <typeparam name="T">Type of the return value.</typeparam>
-    /// <param name="func">Delegate to run.</param>
-    /// <param name="cancellationToken">Optional cancellation token.</param>
-    /// <returns>A <see cref="Task{T}"/> representating the state of the operation.</returns>
-    public async Task<T> Run<T>(Func<Task<T>> func, CancellationToken cancellationToken = default)
-    {
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(
-            this.cancellationTokenSource.Token,
-            cancellationToken);
-        return await this.StartOnSta(func, cts.Token).Unwrap().ConfigureAwait(false);
-    }
-
     [LibraryImport("ole32.dll")]
     private static partial int OleInitialize(nint reserved);
 

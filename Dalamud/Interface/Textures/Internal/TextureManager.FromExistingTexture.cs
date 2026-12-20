@@ -575,12 +575,6 @@ internal sealed partial class TextureManager
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public ComPtr<ID3D11ShaderResourceView> NewSrvRef() => new(this.srv);
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public ComPtr<ID3D11Resource> NewResRef() => new(this.res);
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ComPtr<ID3D11Texture2D> NewTexRef() => new(this.tex);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

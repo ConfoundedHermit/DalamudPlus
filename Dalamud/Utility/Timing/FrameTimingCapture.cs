@@ -67,9 +67,6 @@ internal static class FrameTimingCaptureLimits
     /// <summary>The largest record budget supported by the collector and file format.</summary>
     internal const int MaximumRecords = 640 * 1024;
 
-    /// <summary>Records for one successful update, kernel present, and DXGI present with one replay.</summary>
-    internal const int SimpleDxgiRecordsPerCycle = 34;
-
     /// <summary>The default number of callback cycles per second used for storage planning.</summary>
     internal const int DefaultPlanningCyclesPerSecond = 144;
 

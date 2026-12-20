@@ -15,6 +15,9 @@ namespace Dalamud.Test.Utility;
 
 public class FrameTimingCaptureCapacityTests
 {
+    /// <summary>Records for one synthetic update, kernel present and DXGI present with one replay.</summary>
+    internal const int SimpleDxgiRecordsPerCycle = 34;
+
     private const int TicksPerCycle = 1024;
 
     private static readonly FrameTimingCaptureOptions ManualOptions = new(
@@ -77,7 +80,7 @@ public class FrameTimingCaptureCapacityTests
         Assert.Equal(FrameTimingCaptureStopReason.Deadline, frozen.StopReason);
         Assert.Equal(status.StartTick, frozen.Summary.RetainedFromTick);
         Assert.Equal(deadline, frozen.Summary.CutoffTick);
-        Assert.Equal(cycles * FrameTimingCaptureLimits.SimpleDxgiRecordsPerCycle, frozen.Summary.Records.Count);
+        Assert.Equal(cycles * SimpleDxgiRecordsPerCycle, frozen.Summary.Records.Count);
         Assert.True(frozen.Summary.CoverageComplete);
         Assert.Empty(frozen.Recovery.Operations);
         Assert.Equal(recorder.GetCaptureCapacity(options.Duration, cyclesPerSecond), frozen.Summary.Capacity);

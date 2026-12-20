@@ -203,38 +203,21 @@ internal abstract class SharedImmediateTexture
             this.ContentQueried = true;
         }
 
-        if (this.UnderlyingWrap is null)
-            throw new InvalidOperationException("AddRef returned but UnderlyingWrap is null?");
-
         this.IsOpportunistic = false;
         this.LatestRequestedTick = Environment.TickCount64;
-        var uw = this.UnderlyingWrap;
-        if (cancellationToken != default)
-        {
-            while (!uw.IsCompleted)
-            {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    this.Release();
-                    throw new OperationCanceledException(cancellationToken);
-                }
-
-                await Task.WhenAny(uw, Task.Delay(1000000, cancellationToken));
-            }
-        }
-
-        IDalamudTextureWrap dtw;
         try
         {
-            dtw = await uw;
+            var load = this.UnderlyingWrap ?? throw new InvalidOperationException("AddRef returned but UnderlyingWrap is null?");
+
+            // Cancel only this renter's wait. The final reference may need to be released after the last framework tick.
+            var wrap = await load.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return new RefCountableWrappingTextureWrap(wrap, this);
         }
         catch
         {
             this.Release();
             throw;
         }
-
-        return new RefCountableWrappingTextureWrap(dtw, this);
     }
 
     /// <summary>Adds a plugin to <see cref="ownerPlugins"/>, in a thread-safe way.</summary>
@@ -263,8 +246,23 @@ internal abstract class SharedImmediateTexture
     /// <summary>Cleans up this instance of <see cref="SharedImmediateTexture"/>.</summary>
     protected void ClearUnderlyingWrap()
     {
-        _ = this.UnderlyingWrap?.ToContentDisposedTask(true);
+        if (this.UnderlyingWrap is { } load)
+            _ = DisposeWhenReadyAsync(load);
         this.UnderlyingWrap = null;
+
+        static async Task DisposeWhenReadyAsync(Task<IDalamudTextureWrap> pending)
+        {
+            try
+            {
+                // Even a completed load must retire outside the release lock and without another framework tick.
+                var wrap = await pending.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                wrap.Dispose();
+            }
+            catch (Exception)
+            {
+                // As before, the last release observes failed loads and ignores disposal errors.
+            }
+        }
     }
 
     /// <summary>Attempts to restore the reference to this texture.</summary>

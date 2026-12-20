@@ -2,14 +2,18 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 
 using Dalamud.Bindings.ImGui;
+using Dalamud.Data;
 using Dalamud.Game;
 using Dalamud.Interface.ImGuiBackend.Renderers;
+using Dalamud.Interface.ImGuiSeStringRenderer.Internal;
 using Dalamud.Interface.Internal;
+using Dalamud.Interface.Textures.Internal;
 using Dalamud.Utility.Timing;
 
 using TerraFX.Interop.DirectX;
@@ -22,6 +26,38 @@ namespace Dalamud.Test.Interface;
 
 public partial class SecondaryViewportPresentationTests
 {
+    [Fact]
+    public void TextureManagerSetupFailureReleasesTheDeviceOnceAndClearsTheFinalizerReference()
+    {
+        WithUnpublishedScene((_, hooks, _, _) =>
+        {
+            using var data = new SceneService<DataManager>((DataManager)RuntimeHelpers.GetUninitializedObject(typeof(DataManager)));
+            using var strings = new SceneService<SeStringRenderer>((SeStringRenderer)RuntimeHelpers.GetUninitializedObject(typeof(SeStringRenderer)));
+            using var framework = new SceneService<Framework>((Framework)hooks.GetField("framework")!);
+            using var lifecycle = new SceneService<GameLifecycle>(new());
+            using var scene = new SceneService<InterfaceManager>(hooks.Manager);
+            using var device = new NativeComObject(13);
+            device.SetCallback(12, new CreateOffscreenShader((nint _, nint _, nuint _, nint _, out nint value) =>
+            {
+                value = 0;
+                return unchecked((int)0x80004005);
+            }));
+            var backend = hooks.PrepareStepBackend();
+            PointerWriter(backend.GetType(), "device")(backend, device.Address);
+
+            // Retain the failed instance so the finalizer's field can be checked before the stub is freed.
+            var manager = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
+            GC.SuppressFinalize(manager);
+            MethodBase constructor = Assert.Single(typeof(TextureManager).GetConstructors(PrivateInstance));
+            var failure = Assert.Throws<TargetInvocationException>(() =>
+                constructor.Invoke(manager, [new InterfaceManager.InterfaceManagerWithScene(hooks.Manager)]));
+            Assert.IsType<COMException>(failure.InnerException);
+            Assert.Equal(1, device.ReleaseCalls);
+            Assert.Equal(1, device.ReferenceCount);
+            Assert.Equal(nint.Zero, ReadComPointer(manager, "device"));
+        });
+    }
+
     [Fact]
     public void FirstUseLayoutFailureReleasesTheShaderAndRetriesBeforeBuildingUi()
     {

@@ -208,7 +208,7 @@ internal sealed class SettingsTabExperimental : SettingsTab
                 RouteReason.AvoidNvidia => Loc.Localize("ReShadeReasonAvoidNvidia", "Dalamud draws in the game to avoid hooking NVIDIA’s presentation layer. ReShade effects may include the UI."),
                 RouteReason.Limited => Loc.Localize("ReShadeReasonLimited", "This ReShade edition has limited add-on support."),
                 RouteReason.UnsafeRegistration => Loc.Localize("ReShadeReasonUnsafeRegistration", "Exclusive access for ReShade registration was unavailable at startup."),
-                RouteReason.NoRegistration => Loc.Localize("ReShadeReasonNoRegistration", "A compatible ReShade registration was unavailable."),
+                RouteReason.NoRegistration => Loc.Localize("ReShadeReasonNoRegistration", "A compatible ReShade registration was unavailable. Check the Boot log for the native startup result."),
                 RouteReason.UnsupportedLegacy => Loc.Localize("ReShadeReasonUnsupportedLegacy", "The legacy ReShade handler could not be verified."),
                 RouteReason.SetupFailed => Loc.Localize("ReShadeReasonSetupFailed", "The requested display hooks could not be installed safely."),
                 RouteReason.Changed => Loc.Localize("ReShadeReasonChanged", "The game’s swap chain changed."),

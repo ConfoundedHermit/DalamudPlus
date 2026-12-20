@@ -190,7 +190,7 @@ internal enum FrameTimingSpan : byte
     /// <summary>An overlay listener could not match this entry to an eligible publication.</summary>
     MainRejected,
 
-    /// <summary>A matched delivery failed to acquire the framework guard.</summary>
+    /// <summary>An outer game call or matched overlay delivery failed to acquire the framework guard.</summary>
     MainContention,
 
     /// <summary>Native presentation returned without delivering the selected event.</summary>

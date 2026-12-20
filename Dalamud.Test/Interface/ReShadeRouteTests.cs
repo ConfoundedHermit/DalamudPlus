@@ -162,7 +162,7 @@ public class ReShadeRouteTests
         Check(RouteReason.AmbiguousModules, "Multiple possible ReShade modules");
         Check(RouteReason.UnverifiedBuild, "build or add-on interface");
         Check(RouteReason.UnsafeRegistration, "registration was unavailable at startup");
-        Check(RouteReason.NoRegistration, "compatible ReShade registration");
+        Check(RouteReason.NoRegistration, "A compatible ReShade registration was unavailable. Check the Boot log");
         Check(RouteReason.SetupFailed, "display hooks could not be installed");
         Check(RouteReason.NoRuntime, "No matching ReShade runtime event");
         Check(RouteReason.UnsupportedLegacy, "legacy ReShade handler");

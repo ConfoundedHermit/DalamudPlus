@@ -91,6 +91,27 @@ public sealed class FrameTimingRouteRangeTests
         Assert.Equal(2, Assert.Single(range.Phases, phase => phase.Role == FrameTimingRole.Draw).Samples.Statistics.Count);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void KernelContentionUsesTheDecisionTickEvenWhenTheCallIsUnfinished(bool routePublished)
+    {
+        var summary = Create(new(routePublished ? [new(100, Game)] : []),
+        [
+            Kernel(105), Contention(105, 109),
+            Kernel(119), Contention(119, 120),
+            Kernel(130), Contention(130, 140),
+        ]);
+        var range = FrameTimingRange.Create(summary, 120, 140, 60, null, TestContext.Current.CancellationToken);
+        Assert.Equal(1, range.Presentation.Contentions);
+        Assert.Equal(!routePublished, range.Presentation.Uncertain);
+        Assert.Equal(0, range.Presentation.Deliveries);
+        Assert.Equal(0, range.Presentation.Admissions);
+
+        static FrameTimingRecord Contention(long call, long tick) =>
+            Kernel(tick) with { OperationId = call, Span = FrameTimingSpan.MainContention, Kind = FrameTimingRecordKind.Point, Target = FrameTimingTarget.Display };
+    }
+
     [Fact]
     public void MissingAttributionOrBoundaryDisablesOverlayDeltasButPreservesKernelComparison()
     {
@@ -132,9 +153,11 @@ public sealed class FrameTimingRouteRangeTests
         [
             .. Delivery(100, Early), Entry(110, Early), Point(110, Early, FrameTimingSpan.MainDuplicate), Exit(110, Early),
             .. Delivery(130, Early), Entry(140, Early), Point(140, Early, FrameTimingSpan.MainDuplicate), Exit(140, Early),
-            Kernel(105), Kernel(135), Kernel(107, true), Kernel(137, true),
+            Kernel(105), Kernel(105) with { Span = FrameTimingSpan.MainContention, Kind = FrameTimingRecordKind.Point, Target = FrameTimingTarget.Display },
+            Kernel(135), Kernel(107, true), Kernel(137, true),
         ];
         var matched = ConvertAndInspect(Create(new([new(100, Early)]), rows));
+        Assert.Equal(1, matched.Metadata.Presentation.Contentions);
         var legacy = ConvertAndInspect(Create(null, rows.Where(static row => row.Kind != FrameTimingRecordKind.Point)
                                                          .Select(static row => row with { Role = FrameTimingRole.Unknown }).ToArray()));
         var comparison = legacyFirst ? FrameTimingCaptureComparison.Compare(legacy, matched) : FrameTimingCaptureComparison.Compare(matched, legacy);

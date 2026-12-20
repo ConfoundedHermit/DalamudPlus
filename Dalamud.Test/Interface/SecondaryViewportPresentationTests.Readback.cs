@@ -170,12 +170,13 @@ public partial class SecondaryViewportPresentationTests
                 var renderer = target.Backend.Renderer;
                 Assert.Equal(rendererLost ? 1 : 0, renderer.GetType().GetField("gpuTimingDeviceLost", PrivateInstance)!.GetValue(renderer));
                 Assert.Equal(rendererLost ? 1 : 2, maps);
-                var error = Assert.Throws<COMException>(() => read.WaitAsync(Limit).GetAwaiter().GetResult());
+                var token = TestContext.Current.CancellationToken;
+                var error = Assert.Throws<COMException>(() => read.WaitAsync(Limit, token).GetAwaiter().GetResult());
                 Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, error.HResult);
                 if (rendererLost)
-                    Assert.Throws<InvalidOperationException>(() => next.WaitAsync(Limit).GetAwaiter().GetResult());
+                    Assert.Throws<InvalidOperationException>(() => next.WaitAsync(Limit, token).GetAwaiter().GetResult());
                 else
-                    Assert.Throws<COMException>(() => next.WaitAsync(Limit).GetAwaiter().GetResult());
+                    Assert.Throws<COMException>(() => next.WaitAsync(Limit, token).GetAwaiter().GetResult());
                 Assert.Equal(1, route.NativeCalls);
             }
             finally

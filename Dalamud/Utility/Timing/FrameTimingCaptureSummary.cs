@@ -185,7 +185,9 @@ internal static class FrameTimingCaptureSummary
             if (record.Kind == FrameTimingRecordKind.Cadence && (int)record.Source < entryCounts.Length)
                 entryCounts[(int)record.Source]++;
 
-            if (routes is null || record.Role == FrameTimingRole.Unknown)
+            // The first game call can contend before publishing a route. Its point is
+            // measured evidence even though kernel calls have no overlay listener role.
+            if (routes is null || (record.Role == FrameTimingRole.Unknown && record.Span != FrameTimingSpan.MainContention))
                 continue;
 
             hasAttribution = true;

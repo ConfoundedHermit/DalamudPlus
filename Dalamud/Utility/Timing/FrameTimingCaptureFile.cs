@@ -1228,6 +1228,8 @@ internal static partial class FrameTimingCaptureFile
             FrameTimingSpan.MainAdmission or FrameTimingSpan.MainFrameworkGuard or FrameTimingSpan.MainRenderGuard or
             FrameTimingSpan.MainPreQueue or FrameTimingSpan.MainPostQueue => fromOverlay && elapsed,
             FrameTimingSpan.MainReadyAttempt => fromOverlay && point,
+            FrameTimingSpan.MainContention when source == FrameTimingSource.KernelPresent =>
+                supportsRoutes && point && record.Target == FrameTimingTarget.Display,
             FrameTimingSpan.MainDelivery or FrameTimingSpan.MainDuplicate or FrameTimingSpan.MainAmbiguousRepeat or
             FrameTimingSpan.MainRejected or FrameTimingSpan.MainContention =>
                 supportsRoutes && fromOverlay && point &&

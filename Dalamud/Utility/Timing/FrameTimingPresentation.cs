@@ -50,6 +50,14 @@ internal sealed record FrameTimingPresentation(
                 return;
             }
 
+            // Kernel admission can fail before Step creates any overlay delivery.
+            if (point.Span == FrameTimingSpan.MainContention &&
+                (point.Source == FrameTimingSource.KernelPresent || point.Role == FrameTimingRole.Draw))
+            {
+                this.contentions++;
+                return;
+            }
+
             if (point.Role != FrameTimingRole.Draw)
                 return;
 
@@ -67,9 +75,6 @@ internal sealed record FrameTimingPresentation(
                     break;
                 case FrameTimingSpan.MainReadyAttempt:
                     this.admissions++;
-                    break;
-                case FrameTimingSpan.MainContention:
-                    this.contentions++;
                     break;
                 case FrameTimingSpan.MainDuplicate:
                     this.duplicates++;

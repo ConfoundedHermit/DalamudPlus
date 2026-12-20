@@ -24,6 +24,46 @@ namespace Dalamud.Test.Interface;
 public partial class SecondaryViewportPresentationTests
 {
     [Fact]
+    public void GameAdmissionContentionCountsWithoutAnOverlayOrPublication()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var timedOut = false;
+            var worker = new Thread(() =>
+            {
+                using var guard = ThreadSafety.EnterFramework();
+                entered.Set();
+                timedOut = !release.Wait(Limit);
+            }) { IsBackground = true };
+            worker.Start();
+            try
+            {
+                Assert.True(entered.Wait(Limit));
+                CaptureOptionalWork(DetailGroup.Synchronization, route.Present);
+                var capture = FrameTimingRecorder.Instance.FrozenCapture!;
+                var point = Assert.Single(capture.Summary.Records, row => row.Span == FrameTimingSpan.MainContention);
+                Assert.Equal(FrameTimingSource.KernelPresent, point.Source);
+                var summary = FrameTimingCaptureComparison.Analyze(capture).Metadata.Presentation;
+                Assert.Equal(1, summary.Contentions);
+                Assert.Equal((0, 0, 0), (summary.Deliveries, summary.Admissions, summary.Misses));
+                Assert.DoesNotContain(capture.Summary.Records, row => row.Kind == FrameTimingRecordKind.Publication);
+                Assert.Equal(1, route.NativeCalls);
+            }
+            finally
+            {
+                release.Set();
+                Assert.True(worker.Join(Limit));
+            }
+
+            Assert.False(timedOut);
+        });
+    }
+
+    [Fact]
     public void FrameTimingQueuesLinkWorkAcrossThreadsAndPreserveFailureAndRetirementOrder()
     {
         var manager = (InterfaceManager)RuntimeHelpers.GetUninitializedObject(typeof(InterfaceManager));

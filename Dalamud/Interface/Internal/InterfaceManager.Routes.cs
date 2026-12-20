@@ -154,11 +154,9 @@ internal partial class InterfaceManager
                     return;
                 }
 
-                selection = selection with
-                {
-                    Route = PresentationRoute.Game,
-                    Reason = startup.Registered ? RouteReason.NoRegistration : RouteReason.UnsafeRegistration,
-                };
+                // Adoption can fail even after an exclusive native attempt. Only Boot knows
+                // whether the window was unsafe, registration was rejected or the module was absent.
+                selection = selection with { Route = PresentationRoute.Game, Reason = RouteReason.NoRegistration };
             }
             else if (selection.IsDisplay)
             {

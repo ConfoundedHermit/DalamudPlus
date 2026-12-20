@@ -250,7 +250,10 @@ internal unsafe partial class InterfaceManager
     {
         using var frameworkGuard = ThreadSafety.EnterFramework(tryOnly: true);
         if (!frameworkGuard.Acquired)
+        {
+            timing.RecordPoint(FrameTimingSpan.MainContention, FrameTimingTarget.Display);
             return FrameTimingOutcome.Contended;
+        }
 
         Dx11Win32Backend? active;
         using (var admission = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.KernelStepAdmission)))

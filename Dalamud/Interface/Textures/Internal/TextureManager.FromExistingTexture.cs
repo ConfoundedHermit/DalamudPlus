@@ -200,9 +200,9 @@ internal sealed partial class TextureManager
         return await this.GetAllRetainedRawImagesAsync(retained, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Preserves the conversion outcome if plugin cleanup fails, as the loader does for its inputs.</summary>
+    /// <summary>Preserves the texture request's outcome if plugin cleanup fails, as the loader does for its inputs.</summary>
     /// <param name="input">The owned input.</param>
-    internal static void ReleaseConversionInput(IDalamudTextureWrap input)
+    internal static void ReleaseConversionInput(IDisposable input)
     {
         try
         {

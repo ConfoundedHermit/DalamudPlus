@@ -51,8 +51,8 @@ internal sealed partial class TextureManager
         string? debugName = null,
         CancellationToken cancellationToken = default)
     {
-        var omts = await Service<StaThreadService>.GetAsync();
-        var (stgm, clipboardFormat) = await omts.Run(GetSupportedClipboardData, cancellationToken);
+        var omts = await Service<StaThreadService>.GetAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+        var (stgm, clipboardFormat) = await omts.Run(GetSupportedClipboardData, cancellationToken).ConfigureAwait(false);
 
         try
         {
@@ -63,7 +63,7 @@ internal sealed partial class TextureManager
                         clipboardFormat is CF.CF_DIB or CF.CF_DIBV5
                             ? CreateTextureFromStorageMediumDib(this, stgm, ct)
                             : CreateTextureFromStorageMedium(this, stgm, ct),
-                    cancellationToken),
+                    cancellationToken).ConfigureAwait(false),
                 debugName ?? $"{nameof(this.CreateFromClipboardAsync)}({(TYMED)stgm.tymed})");
         }
         finally

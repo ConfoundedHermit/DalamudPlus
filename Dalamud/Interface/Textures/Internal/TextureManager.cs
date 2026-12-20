@@ -160,8 +160,9 @@ internal sealed partial class TextureManager
         bool leaveOpen = false,
         string? debugName = null,
         CancellationToken cancellationToken = default) =>
-        this.DynamicPriorityTextureLoader.LoadAsync(
-            null,
+        this.LoadStreamAsync(
+            stream,
+            leaveOpen,
             async ct =>
             {
                 await using var ms = stream.CanSeek ? new MemoryStream((int)stream.Length) : new();
@@ -171,8 +172,7 @@ internal sealed partial class TextureManager
                     debugName ??
                     $"{nameof(this.CreateFromImageAsync)}(stream)");
             },
-            cancellationToken,
-            leaveOpen ? null : stream);
+            cancellationToken);
 
     /// <inheritdoc/>
     // It probably doesn't make sense to throttle this, as it copies the passed bytes to GPU without any transformation.
@@ -206,8 +206,9 @@ internal sealed partial class TextureManager
         bool leaveOpen = false,
         string? debugName = null,
         CancellationToken cancellationToken = default) =>
-        this.DynamicPriorityTextureLoader.LoadAsync(
-            null,
+        this.LoadStreamAsync(
+            stream,
+            leaveOpen,
             async ct =>
             {
                 await using var ms = stream.CanSeek ? new MemoryStream((int)stream.Length) : new();
@@ -217,8 +218,7 @@ internal sealed partial class TextureManager
                     debugName ??
                     $"{nameof(this.CreateFromRawAsync)}({specs}, stream)");
             },
-            cancellationToken,
-            leaveOpen ? null : stream);
+            cancellationToken);
 
     /// <inheritdoc/>
     // Step runs Draw before presentation queues drain; loader workers may be waiting on those queues.
@@ -459,6 +459,21 @@ internal sealed partial class TextureManager
     }
 
     private void ReleaseUnmanagedResources() => this.device.Reset();
+
+    private Task<IDalamudTextureWrap> LoadStreamAsync(
+        Stream stream,
+        bool leaveOpen,
+        Func<CancellationToken, Task<IDalamudTextureWrap>> load,
+        CancellationToken cancellationToken)
+    {
+        // The loader owns the stream even on rejection, but shutdown may already have detached it.
+        if (this.dynamicPriorityTextureLoader is { } loader)
+            return loader.LoadAsync(null, load, cancellationToken, leaveOpen ? null : stream);
+
+        if (!leaveOpen)
+            ReleaseConversionInput(stream);
+        return Task.FromException<IDalamudTextureWrap>(new ObjectDisposedException(nameof(TextureManager)));
+    }
 
     private Task RunDuringPresent(Action action, CancellationToken cancellationToken = default) =>
         this.RunDuringPresent(() =>

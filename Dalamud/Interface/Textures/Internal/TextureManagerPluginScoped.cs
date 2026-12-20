@@ -191,8 +191,8 @@ internal sealed class TextureManagerPluginScoped
         string? debugName = null,
         CancellationToken cancellationToken = default)
     {
-        var manager = await this.ManagerTask;
-        var textureWrap = await manager.CreateFromImageAsync(bytes, debugName, cancellationToken);
+        var manager = await this.ManagerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var textureWrap = await manager.CreateFromImageAsync(bytes, debugName, cancellationToken).ConfigureAwait(false);
         manager.Blame(textureWrap, this.plugin);
         return textureWrap;
     }
@@ -204,8 +204,8 @@ internal sealed class TextureManagerPluginScoped
         string? debugName = null,
         CancellationToken cancellationToken = default)
     {
-        var manager = await this.ManagerTask;
-        var textureWrap = await manager.CreateFromImageAsync(stream, leaveOpen, debugName, cancellationToken);
+        var manager = await this.GetManagerForStreamAsync(stream, leaveOpen, cancellationToken).ConfigureAwait(false);
+        var textureWrap = await manager.CreateFromImageAsync(stream, leaveOpen, debugName, cancellationToken).ConfigureAwait(false);
         manager.Blame(textureWrap, this.plugin);
         return textureWrap;
     }
@@ -229,8 +229,8 @@ internal sealed class TextureManagerPluginScoped
         string? debugName = null,
         CancellationToken cancellationToken = default)
     {
-        var manager = await this.ManagerTask;
-        var textureWrap = await manager.CreateFromRawAsync(specs, bytes, debugName, cancellationToken);
+        var manager = await this.ManagerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var textureWrap = await manager.CreateFromRawAsync(specs, bytes, debugName, cancellationToken).ConfigureAwait(false);
         manager.Blame(textureWrap, this.plugin);
         return textureWrap;
     }
@@ -243,8 +243,8 @@ internal sealed class TextureManagerPluginScoped
         string? debugName = null,
         CancellationToken cancellationToken = default)
     {
-        var manager = await this.ManagerTask;
-        var textureWrap = await manager.CreateFromRawAsync(specs, stream, leaveOpen, debugName, cancellationToken);
+        var manager = await this.GetManagerForStreamAsync(stream, leaveOpen, cancellationToken).ConfigureAwait(false);
+        var textureWrap = await manager.CreateFromRawAsync(specs, stream, leaveOpen, debugName, cancellationToken).ConfigureAwait(false);
         manager.Blame(textureWrap, this.plugin);
         return textureWrap;
     }
@@ -264,8 +264,8 @@ internal sealed class TextureManagerPluginScoped
         string? debugName = null,
         CancellationToken cancellationToken = default)
     {
-        var manager = await this.ManagerTask;
-        var textureWrap = await manager.CreateFromTexFileAsync(file, debugName, cancellationToken);
+        var manager = await this.ManagerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var textureWrap = await manager.CreateFromTexFileAsync(file, debugName, cancellationToken).ConfigureAwait(false);
         manager.Blame(textureWrap, this.plugin);
         return textureWrap;
     }
@@ -275,8 +275,8 @@ internal sealed class TextureManagerPluginScoped
         string? debugName = null,
         CancellationToken cancellationToken = default)
     {
-        var manager = await this.ManagerTask;
-        var textureWrap = await manager.CreateFromClipboardAsync(debugName, cancellationToken);
+        var manager = await this.ManagerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var textureWrap = await manager.CreateFromClipboardAsync(debugName, cancellationToken).ConfigureAwait(false);
         manager.Blame(textureWrap, this.plugin);
         return textureWrap;
     }
@@ -466,6 +466,21 @@ internal sealed class TextureManagerPluginScoped
         using var retained = wrap.CreateWrapSharingLowLevelResource();
         var manager = await this.ManagerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
         await manager.CopyRetainedToClipboardAsync(retained, preferredFileNameWithoutExtension, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask<TextureManager> GetManagerForStreamAsync(Stream stream, bool leaveOpen, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await this.ManagerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // The manager only takes ownership once we can call its stream overload.
+            if (!leaveOpen)
+                TextureManager.ReleaseConversionInput(stream);
+            throw;
+        }
     }
 
     private async Task<TextureManager> ObserveManagerAsync(Task<TextureManager> ready, CancellationToken shutdown)

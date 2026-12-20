@@ -14,6 +14,8 @@ using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Utility;
 
+using Lumina.Data.Files;
+
 using TerraFX.Interop.Windows;
 
 using Xunit;
@@ -22,6 +24,108 @@ namespace Dalamud.Test.Interface;
 
 public partial class SecondaryViewportPresentationTests
 {
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void PluginTextureCreationCancelsWithoutAnotherTick(bool managerReady, bool cancelCaller)
+    {
+        RunOnOwner(() =>
+        {
+            var testToken = TestContext.Current.CancellationToken;
+            using var caller = new CancellationTokenSource();
+            var token = caller.Token;
+            var ready = new TaskCompletionSource<TextureManager>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var provider = (TextureManagerPluginScoped)RuntimeHelpers.GetUninitializedObject(typeof(TextureManagerPluginScoped));
+            SetField(provider, "managerTaskNullable", ready.Task);
+
+            // With a ready manager, hold requests in the loader and at STA service readiness.
+            using var loader = new DynamicPriorityQueueLoader(0);
+            using var sta = new SceneService<StaThreadService>();
+            if (managerReady)
+            {
+                var manager = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
+                GC.SuppressFinalize(manager);
+                SetField(manager, "dynamicPriorityTextureLoader", loader);
+                ready.SetResult(manager);
+            }
+
+            using var image = new ExportStream();
+            using var raw = new ExportStream();
+            using var borrowedImage = new ExportStream();
+            using var borrowedRaw = new ExportStream();
+            var scheduler = new ThreadBoundTaskScheduler(Thread.CurrentThread);
+            var start = new TaskFactory(scheduler).StartNew<Task[]>(
+                () =>
+                [
+                    provider.CreateFromImageAsync(image, cancellationToken: token),
+                    provider.CreateFromRawAsync(default, raw, cancellationToken: token),
+                    provider.CreateFromImageAsync(borrowedImage, leaveOpen: true, cancellationToken: token),
+                    provider.CreateFromRawAsync(default, borrowedRaw, leaveOpen: true, cancellationToken: token),
+                    provider.CreateFromImageAsync(ReadOnlyMemory<byte>.Empty, cancellationToken: token),
+                    provider.CreateFromRawAsync(default, ReadOnlyMemory<byte>.Empty, cancellationToken: token),
+                    provider.CreateFromTexFileAsync(new TexFile(), cancellationToken: token),
+                    provider.CreateFromClipboardAsync(cancellationToken: token),
+                ],
+                testToken);
+            scheduler.Run();
+            var requests = start.GetAwaiter().GetResult();
+            Assert.All(requests, request => Assert.False(request.IsCompleted, request.Exception?.ToString()));
+            Assert.True(image.CanRead && raw.CanRead);
+
+            // A cancellation on the bound thread could inline a captured continuation.
+            var cancel = Task.Run(cancelCaller ? caller.Cancel : ready.SetCanceled, testToken);
+            cancel.WaitAsync(Limit, testToken).GetAwaiter().GetResult();
+            Assert.ThrowsAny<OperationCanceledException>(() => Task.WhenAll(requests).WaitAsync(Limit, testToken).GetAwaiter().GetResult());
+            Assert.All(requests, request => Assert.True(request.IsCanceled));
+            Assert.Equal(1, image.Disposals);
+            Assert.Equal(1, raw.Disposals);
+            Assert.Equal(0, borrowedImage.Disposals);
+            Assert.Equal(0, borrowedRaw.Disposals);
+            Assert.True(borrowedImage.CanRead && borrowedRaw.CanRead);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PluginStreamOwnershipSurvivesManagerFailureAndLoaderShutdown(bool leaveOpen)
+    {
+        var provider = (TextureManagerPluginScoped)RuntimeHelpers.GetUninitializedObject(typeof(TextureManagerPluginScoped));
+        var failure = new InvalidOperationException("Texture manager failed to start.");
+        SetField(provider, "managerTaskNullable", Task.FromException<TextureManager>(failure));
+        await CheckFailure<InvalidOperationException>(failure);
+
+        var manager = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
+        GC.SuppressFinalize(manager);
+        SetField(provider, "managerTaskNullable", Task.FromResult(manager));
+        await CheckFailure<ObjectDisposedException>();
+
+        var loader = new DynamicPriorityQueueLoader(1);
+        loader.Dispose();
+        SetField(manager, "dynamicPriorityTextureLoader", loader);
+        await CheckFailure<ObjectDisposedException>();
+
+        async Task CheckFailure<T>(Exception? expected = null) where T : Exception
+        {
+            var token = TestContext.Current.CancellationToken;
+            using var image = new ExportStream();
+            using var raw = new ExportStream();
+            var imageError = await Assert.ThrowsAsync<T>(() => provider.CreateFromImageAsync(image, leaveOpen, cancellationToken: token));
+            var rawError = await Assert.ThrowsAsync<T>(() => provider.CreateFromRawAsync(default, raw, leaveOpen, cancellationToken: token));
+            if (expected is not null)
+            {
+                Assert.Same(expected, imageError);
+                Assert.Same(expected, rawError);
+            }
+
+            Assert.Equal(leaveOpen ? 0 : 1, image.Disposals);
+            Assert.Equal(leaveOpen ? 0 : 1, raw.Disposals);
+            Assert.Equal(leaveOpen, image.CanRead);
+            Assert.Equal(leaveOpen, raw.CanRead);
+        }
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]

@@ -111,7 +111,7 @@ internal unsafe partial class Dx11Renderer
 
         this.wholeFrameLayer = range == 0;
         using var render = FrameTimingDetail.Begin(DetailPhase.CaptureRender, DetailGroup.Renderer, pass);
-        this.RenderDrawDataInternal(null, null, data, false, CallbackPass.Capture);
+        this.RenderDrawDataInternal(null, null, data, CallbackPass.Capture);
         if (this.removalReason != 0)
         {
             this.callbackLayerCount = 0;

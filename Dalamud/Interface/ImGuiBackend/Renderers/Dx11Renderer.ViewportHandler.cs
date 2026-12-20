@@ -143,7 +143,7 @@ internal unsafe partial class Dx11Renderer
         private int height;
         private Vector2? requestedSize;
         private int? failedFrame;
-        private int setupRetryFrames;
+        private int retryFrames;
         private bool stopped;
 
         public ViewportData(Dx11Renderer parent, HWND window)
@@ -175,10 +175,8 @@ internal unsafe partial class Dx11Renderer
 
         public void* Handle => GCHandle.ToIntPtr(this.selfGcHandle).ToPointer();
 
-        private DXGI_FORMAT RtvFormat => this.parent.rtvFormat;
-
         private bool RetryPending => this.failedFrame is { } frame &&
-                                     unchecked(ImGui.GetFrameCount() - frame) < Math.Max(1, this.setupRetryFrames);
+                                     unchecked(ImGui.GetFrameCount() - frame) < Math.Max(1, this.retryFrames);
 
         public static ViewportData? TryAttach(void* handle)
         {
@@ -224,7 +222,7 @@ internal unsafe partial class Dx11Renderer
             return new(this.renderTarget.Get());
         }
 
-        public void Draw(ImDrawDataPtr drawData, bool clearRenderTarget, CallbackPass pass = CallbackPass.Direct)
+        public void Draw(ImDrawDataPtr drawData, CallbackPass pass = CallbackPass.Direct)
         {
             if (this.width < 1 || this.height < 1)
                 return;
@@ -234,7 +232,6 @@ internal unsafe partial class Dx11Renderer
                 this.renderTarget,
                 this.renderTargetView,
                 drawData,
-                clearRenderTarget,
                 pass,
                 secondary: !ReferenceEquals(this, this.parent.mainViewport));
         }
@@ -261,13 +258,13 @@ internal unsafe partial class Dx11Renderer
             if (view.IsEmpty())
                 throw new InvalidOperationException("The game texture has no render target view.");
 
-            this.parent.RenderDrawDataInternal(texture, view, drawData, false, this.parent.MainCallbackPass);
+            this.parent.RenderDrawDataInternal(texture, view, drawData, this.parent.MainCallbackPass);
         }
 
         public void RequestResize(Vector2 size)
         {
             if (this.requestedSize != size)
-                this.setupRetryFrames = 0;
+                this.retryFrames = 0;
 
             this.requestedSize = size;
             this.TryPrepare();
@@ -297,7 +294,7 @@ internal unsafe partial class Dx11Renderer
 
                     if (this.swapChain.IsEmpty())
                         this.CreateWindowChain();
-                    this.setupRetryFrames = 0;
+                    this.retryFrames = 0;
                 }
 
                 if (this.requestedSize is { } size)
@@ -309,7 +306,7 @@ internal unsafe partial class Dx11Renderer
 
                     this.ResizeBuffers((int)size.X, (int)size.Y, true);
                     this.requestedSize = null;
-                    this.setupRetryFrames = 0;
+                    this.retryFrames = 0;
                 }
 
                 return this.width > 0 && this.height > 0;
@@ -317,10 +314,6 @@ internal unsafe partial class Dx11Renderer
             catch (Exception ex)
             {
                 this.FailSecondary(ex);
-                // Retry next frame, then space out repeated factory or resize failures
-                // while the other windows continue drawing under the same device guard.
-                if (!this.stopped)
-                    this.setupRetryFrames = Math.Clamp(this.setupRetryFrames * 2, 1, 16);
                 return false;
             }
         }
@@ -333,7 +326,7 @@ internal unsafe partial class Dx11Renderer
             try
             {
                 using var draw = new FrameTimingSpanScope(probe.Begin(FrameTimingSpan.SecondaryDraw));
-                this.Draw(drawData, true);
+                this.Draw(drawData);
                 var outcome = this.parent.removalReason == 0 ? FrameTimingOutcome.Completed : FrameTimingOutcome.Suspended;
                 draw.End(outcome);
                 return outcome;
@@ -358,6 +351,7 @@ internal unsafe partial class Dx11Renderer
                 present.End(status.FAILED ? FrameTimingOutcome.Failed : FrameTimingOutcome.Completed, (int)status);
                 status.ThrowOnError();
                 this.failedFrame = null;
+                this.retryFrames = 0;
                 return FrameTimingOutcome.Completed;
             }
             catch (Exception ex)
@@ -530,6 +524,10 @@ internal unsafe partial class Dx11Renderer
             if (!this.failedFrame.HasValue)
                 Log.Warning(ex, "Failed to render a secondary viewport.");
             this.failedFrame = ImGui.GetFrameCount();
+
+            // Retry next frame, then space out repeated setup, draw, or Present failures for this window.
+            if (!this.stopped)
+                this.retryFrames = Math.Clamp(this.retryFrames * 2, 1, 16);
         }
 
         private bool CheckRemoval()
@@ -547,6 +545,8 @@ internal unsafe partial class Dx11Renderer
         {
             if (this.gameMain)
                 throw new InvalidOperationException("The main game texture must be supplied for each operation.");
+            if (this.swapChain.IsEmpty())
+                throw new InvalidOperationException("The viewport has no swap chain.");
 
             if (!this.renderTarget.IsEmpty() && !this.renderTargetView.IsEmpty())
                 return;
@@ -555,33 +555,9 @@ internal unsafe partial class Dx11Renderer
 
             fixed (ID3D11Texture2D** pprt = &this.renderTarget.GetPinnableReference())
             fixed (ID3D11RenderTargetView** pprtv = &this.renderTargetView.GetPinnableReference())
+            fixed (Guid* piid = &IID.IID_ID3D11Texture2D)
             {
-                if (this.swapChain.IsEmpty())
-                {
-                    var desc = new D3D11_TEXTURE2D_DESC
-                    {
-                        Width = (uint)this.width,
-                        Height = (uint)this.height,
-                        MipLevels = 1,
-                        ArraySize = 1,
-                        Format = this.RtvFormat,
-                        SampleDesc = new(1, 0),
-                        Usage = D3D11_USAGE.D3D11_USAGE_DEFAULT,
-                        BindFlags = (uint)D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE,
-                        CPUAccessFlags = 0,
-                        MiscFlags = (uint)D3D11_RESOURCE_MISC_FLAG.D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
-                    };
-                    this.parent.device.Get()->CreateTexture2D(&desc, null, pprt).ThrowOnError();
-                }
-                else
-                {
-                    fixed (Guid* piid = &IID.IID_ID3D11Texture2D)
-                    {
-                        this.swapChain.Get()->GetBuffer(0u, piid, (void**)pprt)
-                            .ThrowOnError();
-                    }
-                }
-
+                this.swapChain.Get()->GetBuffer(0u, piid, (void**)pprt).ThrowOnError();
                 this.parent.device.Get()->CreateRenderTargetView((ID3D11Resource*)*pprt, null, pprtv).ThrowOnError();
             }
         }

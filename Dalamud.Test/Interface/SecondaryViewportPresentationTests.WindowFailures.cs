@@ -222,6 +222,13 @@ public partial class SecondaryViewportPresentationTests
                 Assert.Equal(1, acquisitions);
                 Assert.Equal(0, presentations);
                 Assert.False(backend.TryReadViewportBackBuffer(viewport.ID, _ => Assert.Fail("Incomplete frame.")));
+
+                // A second failed draw delays the next buffer acquisition by one extra frame.
+                Assert.Equal(FrameTimingOutcome.Completed, backend.Step(default));
+                Assert.Equal(2, acquisitions);
+                Assert.Equal(FrameTimingOutcome.Completed, backend.Step(default));
+                Assert.Equal(2, acquisitions);
+                Assert.Equal(0, presentations);
             }
             finally
             {
@@ -231,6 +238,39 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(FrameTimingOutcome.Completed, backend.Render(default));
             Assert.Equal(FrameTimingOutcome.Completed, backend.Step(default));
             Assert.True(backend.TryReadViewportBackBuffer(viewport.ID, _ => { }));
+        });
+    }
+
+    [Fact]
+    public void RepeatedSecondaryPresentFailuresBackOffUntilPresentationSucceeds()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var backend = fixture.Backend;
+            backend.Step();
+            backend.Step();
+            var viewport = ImGui.GetPlatformIO().Viewports[1];
+            var data = GCHandle.FromIntPtr(ReadPointer<ImGuiViewport, ImGuiViewportPtr>(viewport, "RendererUserData")).Target!;
+            var original = ReadComPointer(data, "swapChain");
+            var write = PointerWriter(data.GetType(), "swapChain");
+            var calls = 0;
+            using var chain = new NativeComObject(9);
+            chain.SetCallback(8, new PresentChain((_, _, _) => ++calls == 3 ? 0 : E.E_FAIL));
+            try
+            {
+                write(data, chain.Address);
+                // The third attempt succeeds. The next failure must again retry on the very next frame.
+                foreach (var expected in new[] { 1, 2, 2, 3, 4, 5, 5 })
+                {
+                    Assert.Equal(FrameTimingOutcome.Completed, backend.Step(default));
+                    Assert.Equal(expected, calls);
+                }
+            }
+            finally
+            {
+                write(data, original);
+            }
         });
     }
 

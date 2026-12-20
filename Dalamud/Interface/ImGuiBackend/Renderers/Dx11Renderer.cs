@@ -203,7 +203,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
     /// <inheritdoc/>
     public void RenderDrawData(ImDrawDataPtr drawData) =>
-        this.mainViewport.Draw(drawData, this.mainViewport.SwapChain == null, this.MainCallbackPass);
+        this.mainViewport.Draw(drawData, this.MainCallbackPass);
 
     /// <inheritdoc/>
     public void RenderViewport(nint rendererUserData, ImDrawDataPtr drawData) =>
@@ -446,7 +446,6 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         ID3D11Texture2D* renderTargetTexture,
         ID3D11RenderTargetView* renderTargetView,
         ImDrawDataPtr drawData,
-        bool clearRenderTarget,
         CallbackPass pass,
         bool secondary = false)
     {
@@ -464,7 +463,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         // Set up render target
         if (pass != CallbackPass.Capture)
             this.context.Get()->OMSetRenderTargets(1, &renderTargetView, null);
-        if (clearRenderTarget)
+        if (secondary)
         {
             var color = default(Vector4);
             this.context.Get()->ClearRenderTargetView(renderTargetView, (float*)&color);

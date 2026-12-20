@@ -22,7 +22,7 @@ internal partial class InterfaceManager
     private (Type Type, string Message)? lastConfigurationFailure;
 
     private unsafe Dx11Win32Backend InitBackend(
-        IDXGISwapChain* swapChain, ID3D11Texture2D* gameTexture = null, int generation = 0)
+        IDXGISwapChain* swapChain, ID3D11Texture2D* gameTexture, int generation)
     {
         Dx11Win32Backend? candidate = null;
         string forwarderIdentity;
@@ -33,9 +33,7 @@ internal partial class InterfaceManager
             using (Timings.Start("IM Scene Init"))
             {
                 var protection = this.RequestProtectionForChain((nint)swapChain);
-                candidate = gameTexture is null
-                                ? new Dx11Win32Backend(swapChain, protection)
-                                : new Dx11Win32Backend(swapChain, protection, gameTexture, this.getGameTarget);
+                candidate = new Dx11Win32Backend(swapChain, protection, gameTexture, this.getGameTarget);
                 var kernel = KernelDevice.StaticAddressPointers.ppInstance == null ? null : KernelDevice.Instance();
                 forwarderIdentity = candidate.CompareForwarderIdentity(kernel == null ? 0 : (nint)kernel->D3D11Forwarder);
                 this.assertHandler.Setup();
@@ -45,8 +43,7 @@ internal partial class InterfaceManager
                 this.lastConfigurationFailure = null;
                 candidate.BuildUi += this.Display;
                 candidate.NewInputFrame += this.OnNewInputFrame;
-                if (gameTexture is not null)
-                    candidate.NewRenderFrame += this.UpdateGameViewportFlags;
+                candidate.NewRenderFrame += this.UpdateGameViewportFlags;
                 candidate.PostCopy += this.PostImGuiCopy;
                 candidate.RendererDeviceLost += this.OnRendererDeviceLost;
                 candidate.TargetIncompatible += this.OnTargetIncompatible;
@@ -59,8 +56,7 @@ internal partial class InterfaceManager
             using (this.gameTargetLock.EnterScope())
             using (this.hookCleanupLock.EnterScope())
             {
-                if (this.hookCleanupTask is not null || this.backend is not null ||
-                    (gameTexture is not null && !this.CanPublishGameBackend(swapChain, gameTexture, generation)))
+                if (!this.CanPublishGameBackend(swapChain, gameTexture, generation))
                     throw new OperationCanceledException("The interface stopped or the game presentation target changed during initialization.");
 
                 this.wndProcHookManager.PreWndProc += this.WndProcHookManagerOnPreWndProc;
@@ -92,8 +88,7 @@ internal partial class InterfaceManager
 
                 candidate.BuildUi -= this.Display;
                 candidate.NewInputFrame -= this.OnNewInputFrame;
-                if (gameTexture is not null)
-                    candidate.NewRenderFrame -= this.UpdateGameViewportFlags;
+                candidate.NewRenderFrame -= this.UpdateGameViewportFlags;
                 candidate.PostCopy -= this.PostImGuiCopy;
                 candidate.RendererDeviceLost -= this.OnRendererDeviceLost;
                 candidate.TargetIncompatible -= this.OnTargetIncompatible;

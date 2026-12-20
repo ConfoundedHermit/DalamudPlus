@@ -10,7 +10,7 @@ Last reviewed against `main` at **`db256cf5c368f0181f38417c9329c68a67cafafe`** (
 
 - Game-thread `Step` processes input, builds plugin/Dalamud UI, completes ImGui platform-window updates, captures the main viewport, and renders/presents secondary viewports.
 - The game call admits at most one main draw per published snapshot, either before native Present or at the selected synchronous presentation callback.
-- The game kernel `SwapChain::Present` hook is required for scene setup in default DXGI, legacy ReShade, addon Present, and addon overlay modes. Missing the signature faults setup and cleans up partial hooks.
+- All routes require the game kernel `SwapChain::Present` hook. An early display callback on the owner thread can start initialization, but [scene publication](../Dalamud/Interface/Internal/InterfaceManager.Initialization.cs) requires the current game chain, texture and generation. A missing kernel signature faults setup and cleans up partial hooks.
 - Successful, skipped, and failed Steps converge on one original kernel Present call.
 
 New [DrawDataSnapshot](../Dalamud/Interface/ImGuiBackend/DrawDataSnapshot.cs) copies main-viewport draw commands, vertices, indices, and supporting headers into owned unmanaged buffers. Copied draw-list headers expose only the three copied vectors. Texture IDs and callback payloads are borrowed. Buffer/header growth preserves allocation ownership on failure. Replay is disabled before capture and published only after copying, callback processing, secondary submission, and `PostCopy` succeed.
@@ -50,11 +50,11 @@ The backend logs the request and reads the effective state before and after init
 
 In Debug, `DALAMUD_BYPASS_D3D11_MULTITHREAD_PROTECTION=1` skips all protection changes, including reassertion and disposal. Explicit locking remains in place. Release ignores this variable. Debug logs the number of protected observations per 1,024 game frames at Information level. The read occurs before Step, outside native Present, independently of the previous DXGI result. Discard windows that include runtime creation, teardown, resize or route changes. Identical observed states or an unavailable interface make a comparison inconclusive.
 
-`BeginResize()` introduces independent, idempotent scopes that can finish on another thread. Pending/active scopes revoke replay and advance a generation under short writer transactions. Native `ResizeBuffers` calls and ReShade destroy/init gaps execute without retaining a thread-owned device or snapshot writer lock.
+The [game replacement hook](../Dalamud/Interface/Internal/InterfaceManager.GamePresentation.cs) owns the resize notification and buffer validation. A [display hook](../Dalamud/Interface/Internal/InterfaceManager.AsHook.cs) handles a standalone `ResizeBuffers` on the selected interface and forwards calls nested inside game resize. `BeginResize()` revokes replay under short writer transactions. The native call runs outside the device and snapshot writer locks.
 
 Step skips work if resize is active on entry. Resize overlapping an already-started Step completes ImGui platform bookkeeping, then skips capture, secondary submission, and retirement. Replay resumes after all resize scopes finish and a fresh Step succeeds.
 
-[ReShade lifecycle handling](../Dalamud/Interface/Internal/InterfaceManager.AsReShadeAddon.cs) retains each destroy callback's exact backend and resize scope, keyed by API-object identity. It separates nested destroy/init scopes from failed-init recovery, preserves outer pending scopes during recovery, ignores unrelated targets, and keeps unsuccessful targets suspended until recovery or cleanup.
+[ReShade lifecycle callbacks](../Dalamud/Interface/Internal/InterfaceManager.AsReShadeAddon.cs) revoke pending event draws for the selected chain or runtime. They leave plugin notifications and resize scopes to the replacement hooks. A failed resize or color-space change can produce the same destroy/init pair. Only verified target replacement or runtime restart resets the two-strike limit.
 
 ## Resource lifetime and textures
 
@@ -84,7 +84,9 @@ Callback capture and overlay replay now restore the exact viewport and scissor r
 
 ## Swap-chain discovery and ownership
 
-[SwapChainInspection](../Dalamud/Interface/Internal/Unwrapper/SwapChainInspection.cs) inspects an owned reference to the live game chain during route setup. It checks the three IUnknown method owners and follows verified ReShade proxies with cycle detection and a 64-step limit. Inspection stops at NvPresent without unwrapping it or hooking its methods. The result describes chain participation and cannot establish the driver's Smooth Motion setting.
+[SwapChainInspection](../Dalamud/Interface/Internal/Unwrapper/SwapChainInspection.cs) retains the live game chain and requires a single module to own all three `IUnknown` methods. [NvPresentDetector](../Dalamud/Interface/Internal/Unwrapper/NvPresentDetector.cs) matches that module's filename against `NvPresent64.dll`. Inspection stops there before querying the wrapper or inspecting its display methods. This identifies participation and cannot establish the driver's Smooth Motion setting.
+
+Verified ReShade proxies expose the underlying interface through `QueryInterface`. Traversal rejects cycles and stops after 64 steps. Only a verified ReShade proxy above a verified system terminal can use [display hooks](../Dalamud/Interface/Internal/InterfaceManager.DisplayHooks.cs). The display cache borrows the exact interface retained by the hook owner. A shared window alone cannot select a secondary chain. Game and add-on routes install no display hooks.
 
 | Result | Evidence |
 | --- | --- |
@@ -103,14 +105,14 @@ New [InterfaceCallbackLifetime](../Dalamud/Interface/Internal/InterfaceCallbackL
 Interface teardown becomes asynchronous:
 
 1. Stop admission, detach handlers, and disable interception on the framework thread, retaining hooks/trampolines for running callbacks.
-2. Await callback/native continuation completion off-thread without graphics/framework guards, then dispose hooks and the ReShade receiver and release resize scopes.
+2. Revoke event admission and clear the cached display identity. Drain native continuations and the selected route's callbacks off-thread, outside graphics and framework guards, before releasing their resources.
 3. Return graphics/window teardown to the framework thread; dispose font resources, backend/contexts and secondary windows, release display-chain ownership, and drain retirement queues.
 
 Scene-setup failure uses the same hook cleanup before releasing the chain, without synchronously waiting inside the failing setup callback.
 
-ReShade addon disposal replaces native callback unregistration with atomic managed-receiver detachment. One rooted process-lifetime registration keeps native callbacks valid and inert after detachment. Successful registration can accept a replacement receiver; repeat disposal of an old receiver cannot detach its replacement. Partial registration remains rooted and unavailable for retry. Temporary import-hook callbacks and original delegates are retained for callers that already fetched a detour.
+[ReShade registration](../Dalamud/Interface/Internal/ReShadeHandling/ReShadeAddonInterface.Registration.cs) requires verified exclusion for first registration. The launcher cannot provide that guarantee. Without a complete compatible registration, add-on requests fall back to game drawing. Shutdown stops admission, drains the managed receiver and detaches it. The rooted native callbacks remain inert until a compatible receiver attaches. Partial registration stays inert for the rest of the process.
 
-ReShade export discovery is deferred and uses the process-module cache instead of running in the outer class's static initializer.
+[ReShade discovery](../Dalamud/Interface/Internal/ReShadeHandling/ReShadeAddonInterface.Exports.cs) takes a fresh process-module snapshot at setup. It retains the selected module while checking its identity and exports. Steady-state presentation callbacks reuse that evidence.
 
 ## Hook registration and diagnostics
 
@@ -207,7 +209,9 @@ Upstream sync, dependency updates, and backups run on six-hour schedules, with m
 
 ## Regression-test additions
 
-New fixtures cover snapshot allocation/resize, backend construction/admission, draw-list and texture dispatch synchronization, secondary-viewport presentation, native-presentation lock handoff, callback draining, asynchronous shutdown, ReShade registration lifetime, NvPresent forwarding decoding, duplicate hooks, and addon dispatch. A shared presentation fixture supplies controlled swap-chain/backend behavior.
+New fixtures cover snapshot allocation and resize, backend construction and admission, draw-list and texture dispatch synchronization, secondary viewports, native presentation lock handoff, asynchronous shutdown, duplicate hooks and add-on dispatch.
+
+[Swap-chain tests](../Dalamud.Test/Interface/SwapChainInspectionTests.cs) check exact NvPresent ownership, conflicting method owners, misleading filenames, bounded ReShade traversal and cycles. [Initialization tests](../Dalamud.Test/Interface/BackendInitializationAdmissionTests.cs) exercise failures and retries against a controlled game target. [Shutdown tests](../Dalamud.Test/Interface/InterfaceShutdownTests.cs) dispatch registered chain and runtime callbacks, check revocation without a second resize notification and verify that cleanup drains the old receiver before another can attach.
 
 [Presentation tests](../Dalamud.Test/Interface/SecondaryViewportPresentationTests.cs) cover one-shot callbacks over changing back buffers, live blur between layers, direct replay fallback, and independent viewport and scissor restoration. [Renderer tests](../Dalamud.Test/Interface/SecondaryViewportPresentationTests.RendererDetails.cs) exercise the layer limit and delayed retry after allocation failure.
 

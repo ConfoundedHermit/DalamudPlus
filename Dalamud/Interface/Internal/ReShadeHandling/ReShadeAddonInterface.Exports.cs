@@ -112,8 +112,8 @@ internal sealed class ReShadeModule : IDisposable
                 var build = ReShadeBuild.Identify(Convert.ToHexString(SHA256.HashData(file)));
                 if (build != null && result.RegisterAddon == result.Handle + build.RegisterRva &&
                     result.RegisterEventForAddon == result.Handle + build.EventRva &&
-                    ComHookUnwrapper.IsValidExecutableMemoryAddress(result.RegisterAddon, 1) &&
-                    ComHookUnwrapper.IsValidExecutableMemoryAddress(result.RegisterEventForAddon, 1))
+                    NativeMemoryValidation.IsValidExecutableMemoryAddress(result.RegisterAddon, 1) &&
+                    NativeMemoryValidation.IsValidExecutableMemoryAddress(result.RegisterEventForAddon, 1))
                     result.Build = build;
             }
 
@@ -137,7 +137,7 @@ internal sealed class ReShadeModule : IDisposable
         // called by Present and Present1. Require that location and an unchanged prologue.
         var entry = this.Handle + build.LegacyRva;
         ReadOnlySpan<byte> signature = [0xCC, 0xF6, 0xC2, 0x01, 0x0F, 0x85];
-        return ComHookUnwrapper.IsValidReadableMemoryAddress(entry - 1, signature.Length) &&
+        return NativeMemoryValidation.IsValidReadableMemoryAddress(entry - 1, signature.Length) &&
                new ReadOnlySpan<byte>((void*)(entry - 1), signature.Length).SequenceEqual(signature) ? entry : 0;
     }
 }

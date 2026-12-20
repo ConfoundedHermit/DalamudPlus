@@ -57,7 +57,7 @@ public partial class SecondaryViewportPresentationTests
             var error = new InvalidOperationException();
             Install(0, () => throw error);
             Assert.Same(error, Assert.Throws<InvalidOperationException>(() => present(presentation.SwapChain, 0, 0)));
-            Assert.Equal(0, presentation.ConstructorCalls);
+            Assert.Equal(0, presentation.GetDeviceCalls);
 
             var deviceCalls = 0;
             GetDeviceCallback getDevice = (nint _, nint _, out nint result) =>
@@ -89,7 +89,7 @@ public partial class SecondaryViewportPresentationTests
             }
 
             Assert.Equal(7, calls);
-            Assert.Equal(1, deviceCalls + presentation.ConstructorCalls);
+            Assert.Equal(1, deviceCalls + presentation.GetDeviceCalls);
             var entry = Assert.Single(log.Entries);
             Assert.Contains(deviceAvailable ? "same COM device True" : "same COM device unknown", entry);
             Assert.Contains(deviceAvailable ? "removal reason 0x00000000" : "removal reason unknown", entry);

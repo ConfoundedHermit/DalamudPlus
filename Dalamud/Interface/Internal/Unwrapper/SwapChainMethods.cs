@@ -3,7 +3,7 @@ using Iced.Intel;
 using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
 
-using static Dalamud.Interface.Internal.Unwrapper.ComHookUnwrapper;
+using static Dalamud.Interface.Internal.Unwrapper.NativeMemoryValidation;
 using static TerraFX.Interop.Windows.Windows;
 
 namespace Dalamud.Interface.Internal.Unwrapper;

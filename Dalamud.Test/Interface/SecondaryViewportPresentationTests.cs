@@ -701,7 +701,7 @@ public partial class SecondaryViewportPresentationTests
         scope.End(backend.Render(callback));
     }
 
-    private static void RunOnOwner(Action action)
+    internal static void RunOnOwner(Action action)
     {
         ExceptionDispatchInfo? failure = null;
         var owner = new Thread(() =>

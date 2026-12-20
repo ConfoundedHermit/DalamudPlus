@@ -69,7 +69,8 @@ public class SwapChainInspectionTests
     {
         using var proxy = new SwapChainProxyFixture(0);
         using var nvidia = new SwapChainProxyFixture(proxy.Address);
-        using var result = SwapChainInspection.Inspect(nvidia.Address, ReShade, (_, _) => (Nvidia, "NvPresent64.dll"));
+        nvidia.SetSlot(12, 0); // Detection must not depend on GetDesc.
+        using var result = SwapChainInspection.Inspect(nvidia.Address, ReShade, (_, _) => (Nvidia, @"C:\Graphics\NVPRESENT64.DLL"));
         Assert.Equal(SwapChainOrder.NvPresent, result.Order);
         Assert.Equal(NvPresentDetector.DetectionResult.Detected, result.NvPresent);
         Assert.False(result.ReShadeRecognized);
@@ -79,6 +80,33 @@ public class SwapChainInspectionTests
         Assert.Null(result.GameOwners.ResizeBuffers);
         Assert.Equal(0, nvidia.Queries);
         Assert.Equal(0, proxy.Queries);
+    }
+
+    [Theory]
+    [InlineData(@"C:\Graphics\OtherNvPresent64.dll")]
+    [InlineData(@"C:\NvPresent64.dll\dxgi.dll")]
+    public void SimilarModuleNamesCannotEstablishNvidiaParticipation(string path)
+    {
+        using var chain = new SwapChainProxyFixture(0);
+        using var result = SwapChainInspection.Inspect(chain.Address, ReShade, (_, _) => (Nvidia, path));
+        Assert.Equal(NvPresentDetector.DetectionResult.Unknown, result.NvPresent);
+        Assert.Equal(SwapChainOrder.Unknown, result.Order);
+        Assert.Equal(0, chain.Queries);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void NvidiaRequiresOneModuleToOwnAllThreeIUnknownSlots(int slot)
+    {
+        using var chain = new SwapChainProxyFixture(0);
+        var foreign = chain.GetSlot(slot);
+        using var result = SwapChainInspection.Inspect(chain.Address, ReShade, (_, address) =>
+            address == foreign ? (Nvidia + 1, @"C:\Other\NvPresent64.dll") : (Nvidia, @"C:\Graphics\NvPresent64.dll"));
+        Assert.Equal(NvPresentDetector.DetectionResult.Unknown, result.NvPresent);
+        Assert.Equal(SwapChainOrder.Unknown, result.Order);
+        Assert.Equal(0, chain.Queries);
     }
 
     [Fact]

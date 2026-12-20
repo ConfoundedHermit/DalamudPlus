@@ -42,8 +42,11 @@ internal sealed class PresentationTestFixture : IDisposable
     private readonly ReferenceCallback release;
     private readonly QueryInterfaceCallback queryInterface;
     private readonly Action<InterfaceManager, nint, uint> present;
+    private readonly BackendConstructionTests.NativeComObject? texture;
+    private readonly BackendConstructionTests.NativeComObject? device;
     private int references = 1;
     private int descriptorCalls;
+    private int getDeviceCalls;
     private int constructorCalls;
 
     /// <summary>
@@ -51,10 +54,11 @@ internal sealed class PresentationTestFixture : IDisposable
     /// </summary>
     /// <param name="initialized">
     /// Whether to bypass backend construction. When enabled, unset configuration causes rendering to fail
-    /// after queue dispatch and before native ImGui access; otherwise, construction fails at GetDevice.
+    /// after queue dispatch and before native ImGui access.
     /// </param>
     /// <param name="manager">An optional manager whose callback state the fixture reuses.</param>
-    public PresentationTestFixture(bool initialized = false, InterfaceManager? manager = null)
+    /// <param name="gameSetup">Offer a game texture whose device fails render-target view creation.</param>
+    public PresentationTestFixture(bool initialized = false, InterfaceManager? manager = null, bool gameSetup = false)
     {
         // Supply only the manager state used by admission and queued presentation work.
         this.Manager = manager ?? (InterfaceManager)RuntimeHelpers.GetUninitializedObject(typeof(InterfaceManager));
@@ -87,17 +91,7 @@ internal sealed class PresentationTestFixture : IDisposable
         this.getDevice = (nint _, nint _, out nint device) =>
         {
             device = 0;
-            Interlocked.Increment(ref this.constructorCalls);
-            try
-            {
-                this.DuringConstruction?.Invoke();
-            }
-            catch (Exception exception)
-            {
-                // Capture assertions for rethrow after returning across the COM boundary.
-                this.CallbackFailure = ExceptionDispatchInfo.Capture(exception);
-            }
-
+            Interlocked.Increment(ref this.getDeviceCalls);
             return InitializationError;
         };
         this.addRef = _ => (uint)Interlocked.Increment(ref this.references);
@@ -114,7 +108,25 @@ internal sealed class PresentationTestFixture : IDisposable
         this.SetSlot(12, this.getDesc);
         this.previousDisplaySwapChain = ReadDisplaySwapChain();
         WriteDisplaySwapChain(this.swapChain);
-        this.SetField<Func<(nint, nint, nint)>>("getGameTarget", () => (1, this.swapChain, 1));
+        if (gameSetup)
+        {
+            this.texture = new(11);
+            this.device = new(10);
+            this.texture.SetCallback(10, new TextureDescriptionCallback((nint _, out D3D11_TEXTURE2D_DESC desc) =>
+                desc = new()
+                {
+                    Width = 160, Height = 100, MipLevels = 1, ArraySize = 1, SampleDesc = new(1, 0),
+                    Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
+                    BindFlags = (uint)D3D11_BIND_FLAG.D3D11_BIND_RENDER_TARGET,
+                }));
+            this.texture.SetCallback(3, new TextureDeviceCallback((nint _, out nint device) => device = this.device.Acquire()));
+            this.device.SetCallback(9, new CreateViewCallback(this.FailViewCreation));
+            this.SetField("gameSetupStarted", true);
+            this.SetField("gameAcquisitionLock", new Lock());
+            this.SetField<Func<bool>>("hasFullFramePresent", () => true);
+        }
+
+        this.SetField<Func<(nint, nint, nint)>>("getGameTarget", () => (1, this.swapChain, this.texture?.Address ?? 1));
 
         // Bridge native-sized handles to the private pointer-based presentation entry point.
         var method = new DynamicMethod("PresentTestSwapChain", typeof(void), [typeof(InterfaceManager), typeof(nint), typeof(uint)], typeof(PresentationTestFixture), true);
@@ -135,6 +147,15 @@ internal sealed class PresentationTestFixture : IDisposable
     private delegate int GetDeviceCallback(nint self, nint iid, out nint device);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void TextureDescriptionCallback(nint self, out D3D11_TEXTURE2D_DESC desc);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void TextureDeviceCallback(nint self, out nint device);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CreateViewCallback(nint self, nint resource, nint description, out nint view);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate uint ReferenceCallback(nint self);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -152,9 +173,15 @@ internal sealed class PresentationTestFixture : IDisposable
 
     public int DescriptorCalls => Volatile.Read(ref this.descriptorCalls);
 
+    public int GetDeviceCalls => Volatile.Read(ref this.getDeviceCalls);
+
     public int ConstructorCalls => Volatile.Read(ref this.constructorCalls);
 
     public int ReferenceCount => Volatile.Read(ref this.references);
+
+    public int TextureReferences => this.texture!.ReferenceCount;
+
+    public int DeviceReferences => this.device!.ReferenceCount;
 
     public nint SwapChain => this.swapChain;
 
@@ -167,6 +194,8 @@ internal sealed class PresentationTestFixture : IDisposable
     public void Dispose()
     {
         WriteDisplaySwapChain(this.previousDisplaySwapChain);
+        this.texture?.Dispose();
+        this.device?.Dispose();
         Marshal.FreeHGlobal(this.swapChain);
         Marshal.FreeHGlobal(this.foreignSwapChain);
         Marshal.FreeHGlobal(this.vtable);
@@ -176,6 +205,23 @@ internal sealed class PresentationTestFixture : IDisposable
         GC.KeepAlive(this.addRef);
         GC.KeepAlive(this.release);
         GC.KeepAlive(this.queryInterface);
+    }
+
+    private int FailViewCreation(nint self, nint resource, nint description, out nint view)
+    {
+        view = 0;
+        Interlocked.Increment(ref this.constructorCalls);
+        try
+        {
+            this.DuringConstruction?.Invoke();
+        }
+        catch (Exception exception)
+        {
+            // Capture assertions for rethrow after returning across the COM boundary.
+            this.CallbackFailure = ExceptionDispatchInfo.Capture(exception);
+        }
+
+        return InitializationError;
     }
 
     private static Func<nint> CreateDisplayReader()

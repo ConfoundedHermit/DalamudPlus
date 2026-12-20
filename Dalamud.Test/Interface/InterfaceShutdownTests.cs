@@ -21,6 +21,7 @@ using Dalamud.Interface.ImGuiBackend.InputHandler;
 using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Interface.ManagedFontAtlas;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
 using Dalamud.IoC.Internal;
@@ -32,6 +33,8 @@ using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
 
 using Xunit;
+
+using AddonEvent = Dalamud.Interface.Internal.ReShadeHandling.ReShadeAddonInterface.AddonEvent;
 
 namespace Dalamud.Test.Interface;
 
@@ -289,6 +292,7 @@ public class InterfaceShutdownTests
         Assert.Equal(0, notifications);
         Assert.Equal(0, (int)fixture.GetField("gameTargetGeneration")!);
         Assert.Equal(0, presentation.DescriptorCalls);
+        Assert.Equal(0, presentation.GetDeviceCalls);
         Assert.Equal(0, presentation.ConstructorCalls);
         await fixture.ClearHooks().WaitAsync(WorkerTimeout);
     }
@@ -434,6 +438,113 @@ public class InterfaceShutdownTests
         using var fixture = new ShutdownFixture();
         fixture.InvokeStoppedEventCallbacks();
         Assert.True(fixture.ClearHooks().Wait(WorkerTimeout));
+    }
+
+    [Theory]
+    [InlineData(nameof(AddonEvent.DestroySwapChain), false)]
+    [InlineData(nameof(AddonEvent.DestroySwapChain), true)]
+    [InlineData(nameof(AddonEvent.InitSwapChain), false)]
+    [InlineData(nameof(AddonEvent.InitSwapChain), true)]
+    [InlineData(nameof(AddonEvent.DestroyEffectRuntime), false)]
+    public async Task ReShadeLifecycleRevokesReservedDrawWithoutResizing(string eventName, bool resize)
+    {
+        using var fixture = new ShutdownFixture();
+        var registration = new ReShadeAddonLifetimeTests.RegistrationFixture();
+        using var receiver = fixture.AttachReceiver(registration);
+        using var api = new BackendConstructionTests.NativeComObject(9);
+        api.SetCallback(0, new ShutdownFixture.GetNativeCallback(_ => 10));
+        api.SetCallback(8, new ShutdownFixture.GetNativeCallback(_ => 20));
+        var notifications = 0;
+        fixture.Manager.ResizeBuffers += () => ++notifications;
+        var admission = Assert.IsType<ReShadeEventAdmission>(fixture.GetField("eventAdmission"));
+
+        Deliver(false);
+        admission.EndFrame(true);
+        Assert.True(admission.BeginFrame(10, 1));
+        admission.Publish();
+        Assert.Equal(1, admission.EndFrame(true).Strike);
+        Deliver(false);
+        admission.EndFrame(true);
+        Deliver(true);
+        fixture.BindDetour<Action<bool, bool>>("ReportFrameRoute")(true, false);
+        Assert.Equal(PresentationRoute.Late, fixture.Manager.RouteStatus?.Route);
+
+        var id = Enum.Parse<AddonEvent>(eventName);
+        registration.DispatchLifecycle(id, api.Address, resize);
+
+        Assert.Null(receiver.CallbackError);
+        Assert.False(admission.CanDraw(1));
+        Assert.Equal(0, admission.EndFrame(true).Strike);
+        Assert.Equal(ReShadeEventAdmission.Observation.Observing, admission.Reason);
+        Assert.Equal(1, admission.Strikes);
+        Assert.Equal(PresentationRoute.Game, fixture.Manager.RouteStatus?.Route);
+
+        // Only a distinct runtime on the same queue following runtime destruction proves a restart.
+        using var replacement = new BackendConstructionTests.NativeComObject(9);
+        replacement.SetCallback(0, new ShutdownFixture.GetNativeCallback(_ => 10));
+        replacement.SetCallback(8, new ShutdownFixture.GetNativeCallback(_ => 20));
+        registration.DispatchLifecycle(AddonEvent.InitEffectRuntime, replacement.Address);
+        Assert.Null(receiver.CallbackError);
+        Assert.Equal(id == AddonEvent.DestroyEffectRuntime ? 0 : 1, admission.Strikes);
+        Assert.False(admission.IsActive);
+        Assert.Equal(0, notifications);
+        await fixture.ClearHooks().WaitAsync(WorkerTimeout, TestContext.Current.CancellationToken);
+
+        void Deliver(bool active)
+        {
+            Assert.Equal(active, admission.BeginFrame(10, 1));
+            admission.Publish();
+            admission.ExecuteCommandList(20);
+            Assert.False(admission.Present(20, 30, 10, true));
+            Assert.Equal(active, admission.RuntimeEvent(api.Address, 20, 10));
+        }
+    }
+
+    [Fact]
+    public async Task ClearHooksDrainsTheReShadeReceiverAfterTheManagerCallbackReturns()
+    {
+        using var fixture = new ShutdownFixture();
+        var registration = new ReShadeAddonLifetimeTests.RegistrationFixture();
+        using var receiver = fixture.AttachReceiver(registration);
+        using var runtime = new BackendConstructionTests.NativeComObject(9);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        var calls = 0;
+        // The manager subscribed first. Only the receiver's own lifetime still covers this subscriber.
+        receiver.DestroyEffectRuntime += (ref ReShadeAddonInterface.EffectRuntime _) =>
+        {
+            ++calls;
+            entered.TrySetResult();
+            if (!resume.Wait(WorkerTimeout))
+                throw new TimeoutException();
+        };
+
+        var worker = Task.Factory.StartNew(Dispatch, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Task cleanup;
+        try
+        {
+            await entered.Task.WaitAsync(WorkerTimeout, TestContext.Current.CancellationToken);
+            cleanup = fixture.ClearHooks();
+            Assert.Null(fixture.GetField("eventAdmission"));
+            Assert.Null(fixture.GetField("reShadeAddonInterface"));
+            Assert.False(registration.TryAttach(out _));
+            await Assert.ThrowsAsync<TimeoutException>(() =>
+                cleanup.WaitAsync(TimeSpan.FromMilliseconds(100), TestContext.Current.CancellationToken));
+        }
+        finally
+        {
+            resume.Set();
+            await worker.WaitAsync(WorkerTimeout, CancellationToken.None);
+        }
+
+        await cleanup.WaitAsync(WorkerTimeout, TestContext.Current.CancellationToken);
+        Assert.Null(receiver.CallbackError);
+        Dispatch();
+        Assert.Equal(1, calls);
+        Assert.True(registration.TryAttach(out var replacement));
+        replacement!.Dispose();
+
+        void Dispatch() => registration.DispatchLifecycle(AddonEvent.DestroyEffectRuntime, runtime.Address);
     }
 
     [Theory]
@@ -917,11 +1028,24 @@ public class InterfaceShutdownTests
         }
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate nint GetNativeCallback(nint apiObject);
+        internal delegate nint GetNativeCallback(nint apiObject);
 
         public InterfaceManager Manager => this.manager;
 
         public Task ClearHooks() => this.clearHooks();
+
+        public ReShadeAddonInterface AttachReceiver(ReShadeAddonLifetimeTests.RegistrationFixture registration)
+        {
+            Assert.True(registration.Register());
+            Assert.True(registration.TryAttach(out var attached));
+            var receiver = Assert.IsType<ReShadeAddonInterface>(attached);
+            this.SetField("nativeChain", (nint)10);
+            this.SetField("selectedRoute", new ReShadeRoute(SwapChainOrder.ReShadeAboveNvPresent, PresentationRoute.Late, RouteReason.Ready));
+            this.BindDetour<Action<ReShadeHandlingMode>>("StartEventObservation")(ReShadeHandlingMode.Default);
+            this.SetField("reShadeAddonInterface", receiver);
+            this.BindDetour<Action<ReShadeAddonInterface, PresentationRoute>>("AttachReShadeReceiver")(receiver, PresentationRoute.Late);
+            return receiver;
+        }
 
         public Task DisposeServiceAsync() => ((IInternalAsyncDisposableService)this.manager).DisposeServiceAsync();
 

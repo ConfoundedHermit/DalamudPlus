@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -597,7 +598,7 @@ public class ReShadeAddonLifetimeTests
 
     // The native dispatcher below calls managed thunks directly. It deliberately supplies no
     // registration resolver or module-based recursion suppression.
-    private sealed class RegistrationFixture : IRegistrationApi, IRegistrationWindow, IDisposable
+    internal sealed class RegistrationFixture : IRegistrationApi, IRegistrationWindow, IDisposable
     {
         public readonly NativeRegistration Registration = new();
         public readonly Dictionary<AddonEvent, nint> Events = new();
@@ -617,6 +618,27 @@ public class ReShadeAddonLifetimeTests
 
         public bool TryAttach(out ReShadeAddonInterface? addon)
             => this.Registration.TryAttach(Module, this.ApiVersion, this.Mode, out addon);
+
+        // Enter the registered callback with a stable object address, including across separate notifications.
+        public void DispatchLifecycle(AddonEvent id, nint instance, bool resize = false)
+        {
+            var chain = id switch
+            {
+                AddonEvent.InitSwapChain or AddonEvent.DestroySwapChain => true,
+                AddonEvent.InitEffectRuntime or AddonEvent.DestroyEffectRuntime => false,
+                _ => throw new ArgumentOutOfRangeException(nameof(id)),
+            };
+            var method = new DynamicMethod("DispatchLifecycle", typeof(void), [typeof(nint), typeof(nint), typeof(byte)]);
+            var il = method.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_1);
+            if (chain)
+                il.Emit(OpCodes.Ldarg_2);
+            il.Emit(OpCodes.Ldarg_0);
+            il.EmitCalli(OpCodes.Calli, CallingConvention.Cdecl, typeof(void), chain ? [typeof(nint), typeof(byte)] : [typeof(nint)]);
+            il.Emit(OpCodes.Ret);
+            method.CreateDelegate<Action<nint, nint, byte>>()(this.Events[id], instance, resize ? (byte)1 : (byte)0);
+            GC.KeepAlive(this);
+        }
 
         public IDisposable? TryEnter(nint module, uint apiVersion)
         {

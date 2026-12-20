@@ -157,7 +157,7 @@ internal sealed unsafe class SwapChainInspection : IDisposable
                 return "Unknown or conflicting IUnknown method owners.";
 
             // Do not query, decode, unwrap or select a hook on NvPresent.
-            if (string.Equals(Path.GetFileName(path), "NvPresent64.dll", StringComparison.OrdinalIgnoreCase))
+            if (NvPresentDetector.IsOwner(path))
             {
                 this.NvPresent = NvPresentDetector.DetectionResult.Detected;
                 if (!methodsVerified)

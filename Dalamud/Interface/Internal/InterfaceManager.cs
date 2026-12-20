@@ -669,7 +669,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         }
     }
 
-    /// <summary>Drains complete callbacks before disposing hooks and outstanding resize scopes.</summary>
+    /// <summary>Drains native continuations, releases hooks and waits for the selected route to shut down.</summary>
     private void FinishClearHooks()
     {
         // Hold no framework, device, render, or snapshot guard while native continuations finish.
@@ -756,20 +756,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         }
 
         if (activeBackend is null)
-        {
-            if (this.isInitializingBackend || this.gameSetupStarted)
-                return (null, FrameTimingOutcome.BackendUnavailable);
-
-            this.isInitializingBackend = true;
-            try
-            {
-                activeBackend = this.InitBackend(swapChain);
-            }
-            finally
-            {
-                this.isInitializingBackend = false;
-            }
-        }
+            return (null, FrameTimingOutcome.BackendUnavailable);
 
         // Keep startup work moving even when the atlas depends on work in these queues.
         // A consumed snapshot also appears empty. After the first publication the next

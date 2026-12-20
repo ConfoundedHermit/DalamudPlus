@@ -1,7 +1,6 @@
 using System;
 using System.Linq;
 using System.Threading;
-using System.Threading.Tasks;
 
 using Dalamud.Utility;
 using Dalamud.Utility.Timing;
@@ -18,9 +17,25 @@ public class BackendInitializationAdmissionTests
     private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(5);
 
     [Fact]
+    public void DisplayPresentCannotConstructABackendBeforeGameSetup()
+    {
+        SecondaryViewportPresentationTests.RunOnOwner(() =>
+        {
+            using var fixture = new PresentationTestFixture();
+            fixture.BeforeRender.Enqueue(() => Assert.Fail("A display-only call dispatched queued work."));
+            fixture.Present();
+            Assert.Null(fixture.Manager.Backend);
+            Assert.Equal(0, fixture.GetDeviceCalls);
+            Assert.Equal(0, fixture.ConstructorCalls);
+            Assert.Equal(1, fixture.ReferenceCount);
+            Assert.Single(fixture.BeforeRender);
+        });
+    }
+
+    [Fact]
     public void OverlappingFirstPresentationsEnterOnlyOneConstructor()
     {
-        using var fixture = new PresentationTestFixture();
+        using var fixture = new PresentationTestFixture(gameSetup: true);
         using var constructorEntered = new ManualResetEventSlim();
         using var releaseConstructor = new ManualResetEventSlim();
         fixture.DuringConstruction = () =>
@@ -36,6 +51,7 @@ public class BackendInitializationAdmissionTests
         {
             try
             {
+                ThreadSafety.MarkMainThread();
                 fixture.Present();
             }
             catch (Exception exception)
@@ -63,20 +79,20 @@ public class BackendInitializationAdmissionTests
         fixture.CallbackFailure?.Throw();
         Assert.NotNull(firstFailure);
         Assert.Equal(PresentationTestFixture.InitializationError, firstFailure.HResult);
-        Assert.Equal(1, fixture.ReferenceCount);
+        AssertReleased(fixture);
         Assert.Null(fixture.Manager.Backend);
 
         // A failed constructor must release ownership and allow retry.
         fixture.DuringConstruction = null;
-        AssertInitializationFails(fixture);
+        SecondaryViewportPresentationTests.RunOnOwner(() => AssertInitializationFails(fixture));
         Assert.Equal(2, fixture.ConstructorCalls);
-        Assert.Equal(1, fixture.ReferenceCount);
+        AssertReleased(fixture);
     }
 
     [Fact]
     public void DeviceOwningCallbackSkipsInitializationWhileFrameworkAdmissionIsUnavailable()
     {
-        using var fixture = new PresentationTestFixture();
+        using var fixture = new PresentationTestFixture(gameSetup: true);
         var deviceGate = new Lock();
         var queuedWorkRan = false;
         fixture.BeforeRender.Enqueue(() => queuedWorkRan = true);
@@ -86,6 +102,7 @@ public class BackendInitializationAdmissionTests
         {
             try
             {
+                ThreadSafety.MarkMainThread();
                 // Model an incoming middleware callback that already owns the device critical section.
                 using (deviceGate.EnterScope())
                     fixture.Present();
@@ -126,11 +143,14 @@ public class BackendInitializationAdmissionTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task ReentrantPresentationDoesNotConstructAnotherBackend(bool recording)
+    public void ReentrantPresentationDoesNotConstructAnotherBackend(bool recording) =>
+        SecondaryViewportPresentationTests.RunOnOwner(() => CheckReentrantPresentation(recording));
+
+    private static void CheckReentrantPresentation(bool recording)
     {
         const int originalStatus = 17;
         using var shutdown = new InterfaceShutdownTests.ShutdownFixture();
-        using var fixture = new PresentationTestFixture(manager: shutdown.Manager);
+        using var fixture = new PresentationTestFixture(manager: shutdown.Manager, gameSetup: true);
         var originalCalls = 0;
         shutdown.InstallHook(
             "dxgiSwapChainPresentHook",
@@ -160,7 +180,7 @@ public class BackendInitializationAdmissionTests
             Assert.Equal(originalStatus, Present());
             fixture.CallbackFailure?.Throw();
             Assert.Equal(1, fixture.ConstructorCalls);
-            Assert.Equal(1, fixture.ReferenceCount);
+            AssertReleased(fixture);
             Assert.Equal(2, originalCalls);
             Assert.Equal(0, fixture.Manager.CumulativePresentCalls);
             Assert.Null(fixture.Manager.Backend);
@@ -218,12 +238,12 @@ public class BackendInitializationAdmissionTests
             Assert.Equal(originalStatus, Present());
             Assert.Equal(2, fixture.ConstructorCalls);
             Assert.Equal(3, originalCalls);
-            Assert.Equal(1, fixture.ReferenceCount);
+            AssertReleased(fixture);
         }
         finally
         {
             recorder.SetEnabled(false);
-            await shutdown.ClearHooks().WaitAsync(WorkerTimeout);
+            Assert.True(shutdown.ClearHooks().Wait(WorkerTimeout));
         }
     }
 
@@ -231,9 +251,12 @@ public class BackendInitializationAdmissionTests
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(3)]
-    public void InitializationFailureRestoresCallingThreadsFrameworkRecursion(int recursionDepth)
+    public void InitializationFailureRestoresCallingThreadsFrameworkRecursion(int recursionDepth) =>
+        SecondaryViewportPresentationTests.RunOnOwner(() => CheckFrameworkRecursion(recursionDepth));
+
+    private static void CheckFrameworkRecursion(int recursionDepth)
     {
-        using var fixture = new PresentationTestFixture();
+        using var fixture = new PresentationTestFixture(gameSetup: true);
         var frameworkGate = ThreadSafety.NativeFrameworkRenderSyncRoot;
         for (var i = 0; i < recursionDepth; i++)
             frameworkGate.Enter();
@@ -244,7 +267,7 @@ public class BackendInitializationAdmissionTests
             Assert.Null(fixture.Manager.Backend);
             Assert.False(fixture.RenderLock.IsHeldByCurrentThread);
             Assert.Equal(0, fixture.Manager.CumulativePresentCalls);
-            Assert.Equal(1, fixture.ReferenceCount);
+            AssertReleased(fixture);
             for (var i = 0; i < recursionDepth; i++)
             {
                 Assert.True(frameworkGate.IsHeldByCurrentThread);
@@ -254,6 +277,7 @@ public class BackendInitializationAdmissionTests
             Assert.False(frameworkGate.IsHeldByCurrentThread);
             AssertInitializationFails(fixture);
             Assert.Equal(2, fixture.ConstructorCalls);
+            AssertReleased(fixture);
         }
         finally
         {
@@ -263,9 +287,12 @@ public class BackendInitializationAdmissionTests
     }
 
     [Fact]
-    public void TestPresentationAndForeignTargetDoNotInitializeOrDispatchWork()
+    public void TestPresentationAndForeignTargetDoNotInitializeOrDispatchWork() =>
+        SecondaryViewportPresentationTests.RunOnOwner(CheckIneligiblePresentations);
+
+    private static void CheckIneligiblePresentations()
     {
-        using var fixture = new PresentationTestFixture();
+        using var fixture = new PresentationTestFixture(gameSetup: true);
         fixture.BeforeRender.Enqueue(() => throw new InvalidOperationException("Ineligible presentation dispatched queued work."));
 
         fixture.Present(DXGI.DXGI_PRESENT_TEST);
@@ -279,6 +306,14 @@ public class BackendInitializationAdmissionTests
         Assert.Single(fixture.BeforeRender);
         Assert.False(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
         Assert.False(fixture.RenderLock.IsHeldByCurrentThread);
+    }
+
+    private static void AssertReleased(PresentationTestFixture fixture)
+    {
+        Assert.Equal(0, fixture.GetDeviceCalls);
+        Assert.Equal(1, fixture.ReferenceCount);
+        Assert.Equal(1, fixture.TextureReferences);
+        Assert.Equal(1, fixture.DeviceReferences);
     }
 
     private static void AssertInitializationFails(PresentationTestFixture fixture)

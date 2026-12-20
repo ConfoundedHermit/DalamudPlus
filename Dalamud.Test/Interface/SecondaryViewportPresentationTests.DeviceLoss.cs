@@ -359,7 +359,7 @@ public partial class SecondaryViewportPresentationTests
 
                 Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, present(presentation.SwapChain, 0, DXGI.DXGI_PRESENT_TEST));
                 Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, present(presentation.ForeignSwapChain, 0, 0));
-                Assert.Equal(0, deviceCalls + presentation.ConstructorCalls);
+                Assert.Equal(0, deviceCalls + presentation.GetDeviceCalls);
 
                 var drained = 0;
                 for (var i = 0; i < 2; i++)
@@ -371,7 +371,7 @@ public partial class SecondaryViewportPresentationTests
                 Assert.Equal(4, calls);
                 Assert.Equal(2, drained);
                 // Only the first display failure looks up the device, even when GetDevice fails.
-                Assert.Equal(1, deviceCalls + presentation.ConstructorCalls);
+                Assert.Equal(1, deviceCalls + presentation.GetDeviceCalls);
                 var records = recorder.ReadSummary()!.Records;
                 var renders = records.Where(x => x.Span == FrameTimingSpan.MainRender).ToArray();
                 Assert.Equal(2, renders.Length);
@@ -485,7 +485,7 @@ public partial class SecondaryViewportPresentationTests
                 Assert.True(before.IsCompletedSuccessfully && after.IsCompletedSuccessfully);
                 Assert.Equal(1 + (wrapperFailsFirst ? 1 : 0) + (lossDuringStep ? 0 : 1), calls);
                 Assert.Equal(wrapperFailsFirst ? 2 : 1, queries);
-                Assert.Equal(1, presentation.ConstructorCalls);
+                Assert.Equal(1, presentation.GetDeviceCalls);
             }
             finally
             {

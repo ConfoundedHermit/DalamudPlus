@@ -22,7 +22,7 @@ internal sealed unsafe partial class ReShadeAddonInterface
     }
 
     /// <summary>Owns both modules for the lifetime of the native callback vector.</summary>
-    internal interface IRegistrationApi
+    internal interface IRegistrationApi : IDisposable
     {
         /// <summary>Gets the module containing every native callback.</summary>
         nint AddonModule { get; }
@@ -31,8 +31,8 @@ internal sealed unsafe partial class ReShadeAddonInterface
         /// <param name="module">The verified module.</param>
         /// <param name="apiVersion">The verified SDK version.</param>
         /// <param name="mode">The session's add-on selection.</param>
-        /// <returns>Whether all three values match the native registration.</returns>
-        bool HasRegistration(nint module, uint apiVersion, ReShadeHandlingMode mode);
+        /// <returns>Ready for a match, otherwise the known reason for refusing attachment.</returns>
+        RouteReason CheckRegistration(nint module, uint apiVersion, ReShadeHandlingMode mode);
 
         /// <summary>Binds a managed thunk to the native wrapper and verifies its owner.</summary>
         /// <param name="id">The selected event.</param>
@@ -88,32 +88,32 @@ internal sealed unsafe partial class ReShadeAddonInterface
         /// <param name="open">Opens and retains verified native exports.</param>
         /// <returns>Whether all callbacks were bound to a matching native registration.</returns>
         internal bool TryAdopt(nint module, uint apiVersion, ReShadeHandlingMode mode, Func<IRegistrationApi?> open)
+            => this.Adopt(module, apiVersion, mode, open) == RouteReason.Ready;
+
+        /// <summary>Retries managed discovery at route setup if Boot's registration was missed at startup.</summary>
+        /// <param name="module">The verified proxy.</param>
+        /// <param name="apiVersion">The API level verified for this binary.</param>
+        /// <param name="mode">The session's add-on selection.</param>
+        /// <param name="open">Opens the verified exports without modifying the ReShade dispatcher.</param>
+        /// <param name="addon">The attached receiver, or null if unavailable.</param>
+        /// <param name="reason">The result of matching and attaching the receiver.</param>
+        /// <returns>Whether the receiver was attached.</returns>
+        internal bool TryAttachVerified(
+            nint module, uint apiVersion, ReShadeHandlingMode mode, Func<IRegistrationApi?> open,
+            [NotNullWhen(true)] out ReShadeAddonInterface? addon, out RouteReason reason)
         {
-            lock (this.syncRoot)
-            {
-                if (this.api is not null)
-                    return false;
+            reason = RouteReason.Ready;
+            if (this.TryAttach(module, apiVersion, mode, out addon))
+                return true;
 
-                try
-                {
-                    var binding = open();
-                    if (binding is null || !binding.HasRegistration(module, apiVersion, mode))
-                        return false;
+            reason = this.Adopt(module, apiVersion, mode, open);
+            if (reason != RouteReason.Ready)
+                return false;
+            if (this.TryAttach(module, apiVersion, mode, out addon))
+                return true;
 
-                    // A partially bound bridge stays rooted and can never acquire a receiver.
-                    this.api = binding;
-                    this.module = module;
-                    this.apiVersion = apiVersion;
-                    this.mode = mode;
-                    this.BindCallbacks(binding);
-                    this.complete = true;
-                    return true;
-                }
-                catch (Exception)
-                {
-                    return false;
-                }
-            }
+            reason = RouteReason.NoRegistration;
+            return false;
         }
 
         /// <summary>Attempts registration once under verified module-wide exclusion.</summary>
@@ -203,6 +203,44 @@ internal sealed unsafe partial class ReShadeAddonInterface
         /// <param name="addon">The receiver being disposed.</param>
         internal void Detach(ReShadeAddonInterface addon)
             => Interlocked.CompareExchange(ref this.target, null, addon);
+
+        private RouteReason Adopt(nint module, uint apiVersion, ReShadeHandlingMode mode, Func<IRegistrationApi?> open)
+        {
+            lock (this.syncRoot)
+            {
+                if (this.api is not null)
+                    return RouteReason.NoRegistration;
+
+                IRegistrationApi? binding = null;
+                try
+                {
+                    binding = open();
+                    if (binding is null)
+                        return RouteReason.NoRegistration;
+                    var status = binding.CheckRegistration(module, apiVersion, mode);
+                    if (status != RouteReason.Ready)
+                        return status;
+
+                    // A partially bound bridge stays rooted and can never acquire a receiver.
+                    this.api = binding;
+                    this.module = module;
+                    this.apiVersion = apiVersion;
+                    this.mode = mode;
+                    this.BindCallbacks(binding);
+                    this.complete = true;
+                    return RouteReason.Ready;
+                }
+                catch (Exception)
+                {
+                    return RouteReason.NoRegistration;
+                }
+                finally
+                {
+                    if (this.api is null)
+                        binding?.Dispose();
+                }
+            }
+        }
 
         private List<(AddonEvent Id, nint Entry)> BindCallbacks(IRegistrationApi binding)
         {

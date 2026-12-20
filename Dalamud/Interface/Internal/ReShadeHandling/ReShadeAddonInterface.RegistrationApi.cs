@@ -29,11 +29,26 @@ internal sealed unsafe partial class ReShadeAddonInterface
         public nint AddonModule => this.boot.DangerousGetHandle();
 
         /// <inheritdoc/>
-        public bool HasRegistration(nint module, uint apiVersion, ReShadeHandlingMode mode)
+        public RouteReason CheckRegistration(nint module, uint apiVersion, ReShadeHandlingMode mode)
         {
             var query = this.boot.GetExport("BootReShadeHasRegistration\0"u8);
-            return module == this.reShade.DangerousGetHandle() && OwnedBy(this.AddonModule, query) &&
-                   ((delegate* unmanaged[Cdecl]<nint, uint, ReShadeHandlingMode, byte>)query)(module, apiVersion, mode) != 0;
+            if (module != this.reShade.DangerousGetHandle() || !OwnedBy(this.AddonModule, query))
+                return RouteReason.NoRegistration;
+            if (((delegate* unmanaged[Cdecl]<nint, uint, ReShadeHandlingMode, byte>)query)(module, apiVersion, mode) != 0)
+                return RouteReason.Ready;
+
+            // Older Boot builds cannot distinguish an unsafe window from a mismatch.
+            var refused = this.boot.GetExport("BootReShadeWasStartupUnsafe\0"u8);
+            return OwnedBy(this.AddonModule, refused) && ((delegate* unmanaged[Cdecl]<byte>)refused)() != 0
+                       ? RouteReason.UnsafeRegistration
+                       : RouteReason.NoRegistration;
+        }
+
+        /// <inheritdoc/>
+        public void Dispose()
+        {
+            this.reShade.Dispose();
+            this.boot.Dispose();
         }
 
         /// <inheritdoc/>

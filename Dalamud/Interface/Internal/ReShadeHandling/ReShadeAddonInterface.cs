@@ -100,6 +100,25 @@ internal sealed unsafe partial class ReShadeAddonInterface : IDisposable
                window,
                () => RegistrationApi.TryOpen(module.Handle, module.RegisterAddon, module.RegisterEventForAddon));
 
+    /// <summary>Attaches after live proxy verification, including when early managed discovery failed.</summary>
+    /// <param name="module">The unique, verified proxy.</param>
+    /// <param name="mode">The session's ReShade selection.</param>
+    /// <param name="addon">The attached receiver, or null on failure.</param>
+    /// <param name="reason">The result of matching and attaching the receiver.</param>
+    /// <returns>Whether the receiver was attached to a complete registration.</returns>
+    public static bool TryAttachVerified(
+        ReShadeModule module, ReShadeHandlingMode mode,
+        [NotNullWhen(true)] out ReShadeAddonInterface? addon, out RouteReason reason)
+    {
+        addon = null;
+        reason = RouteReason.NoRegistration;
+        return module.Candidates == 1 && module.Build is { Full: true } build &&
+               ProcessRegistration.TryAttachVerified(
+                   module.Handle, build.Api, mode,
+                   () => RegistrationApi.TryOpen(module.Handle, module.RegisterAddon, module.RegisterEventForAddon),
+                   out addon, out reason);
+    }
+
     /// <summary>Attaches a managed receiver without modifying ReShade's registry or callback vectors.</summary>
     /// <param name="module">The verified wrapper's retained module.</param>
     /// <param name="apiVersion">The verified SDK API level.</param>

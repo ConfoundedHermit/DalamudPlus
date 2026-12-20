@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Reactive.Disposables;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -249,6 +250,38 @@ public class ReShadeAddonLifetimeTests
     }
 
     [Fact]
+    public void FrameworkDiscoveryCanAdoptACompleteRegistrationAfterAnEarlyMiss()
+    {
+        var fixture = new RegistrationFixture { PreRegistered = true };
+        var registration = fixture.Registration;
+        Assert.False(registration.TryAdopt(Module, 21, fixture.Mode, () => null));
+        Assert.True(registration.TryAttachVerified(Module, 21, fixture.Mode, () => fixture, out var addon, out var reason));
+        Assert.Equal(RouteReason.Ready, reason);
+        var callbacks = fixture.Events.Count;
+        Assert.Equal(7, callbacks);
+        addon.Dispose();
+        Assert.True(registration.TryAttachVerified(Module, 21, fixture.Mode, () => fixture, out var next, out reason));
+        next.Dispose();
+        Assert.Equal(callbacks, fixture.Events.Count);
+        Assert.Equal(0, fixture.NativeRegistrations);
+        Assert.Equal(0, fixture.Releases);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyAnExplicitBootRefusalReportsUnsafeRegistration(bool refused)
+    {
+        var fixture = new RegistrationFixture { UnsafeStartup = refused };
+        Assert.False(fixture.Registration.TryAttachVerified(Module, 21, fixture.Mode, () => fixture, out var addon, out var reason));
+        Assert.Null(addon);
+        Assert.Equal(refused ? RouteReason.UnsafeRegistration : RouteReason.NoRegistration, reason);
+        Assert.Equal(1, fixture.Releases);
+        Assert.Empty(fixture.Events);
+        Assert.Equal(0, fixture.NativeRegistrations);
+    }
+
+    [Fact]
     public void IncompleteBootBindingCannotAttachOrRetry()
     {
         var fixture = new RegistrationFixture { PreRegistered = true, BindingFailure = AddonEvent.Present };
@@ -257,6 +290,9 @@ public class ReShadeAddonLifetimeTests
         Assert.False(fixture.TryAttach(out _));
         fixture.BindingFailure = null;
         Assert.False(registration.TryAdopt(Module, 21, fixture.Mode, () => fixture));
+        Assert.False(registration.TryAttachVerified(Module, 21, fixture.Mode, () => fixture, out _, out var reason));
+        Assert.Equal(RouteReason.NoRegistration, reason);
+        Assert.Equal(0, fixture.Releases);
         Assert.False(fixture.Register());
         Assert.Equal(0, fixture.NativeRegistrations);
         using var dispatcher = new NativeDispatcher(fixture.Events[AddonEvent.InitEffectRuntime]);
@@ -643,7 +679,7 @@ public class ReShadeAddonLifetimeTests
 
     // The native dispatcher below calls managed thunks directly. It deliberately supplies no
     // registration resolver or module-based recursion suppression.
-    internal sealed class RegistrationFixture : IRegistrationApi, IRegistrationWindow, IDisposable
+    internal sealed class RegistrationFixture : IRegistrationApi, IRegistrationWindow
     {
         public readonly NativeRegistration Registration = new();
         public readonly Dictionary<AddonEvent, nint> Events = new();
@@ -657,6 +693,8 @@ public class ReShadeAddonLifetimeTests
         public int Opens;
         public int NativeRegistrations;
         public bool PreRegistered;
+        public bool UnsafeStartup;
+        public int Releases;
 
         public nint AddonModule => 0x111;
 
@@ -691,7 +729,14 @@ public class ReShadeAddonLifetimeTests
             if (module != Module || apiVersion != this.ApiVersion || !Monitor.TryEnter(this.Registry))
                 return null;
             if (Monitor.TryEnter(this.Listeners))
-                return this;
+            {
+                return Disposable.Create(() =>
+                {
+                    Monitor.Exit(this.Listeners);
+                    Monitor.Exit(this.Registry);
+                });
+            }
+
             Monitor.Exit(this.Registry);
             return null;
         }
@@ -703,8 +748,14 @@ public class ReShadeAddonLifetimeTests
             return this;
         }
 
-        public bool HasRegistration(nint module, uint apiVersion, ReShadeHandlingMode mode)
-            => this.PreRegistered && module == Module && apiVersion == this.ApiVersion && mode == this.Mode;
+        public RouteReason CheckRegistration(nint module, uint apiVersion, ReShadeHandlingMode mode)
+        {
+            if (this.UnsafeStartup)
+                return RouteReason.UnsafeRegistration;
+            return this.PreRegistered && module == Module && apiVersion == this.ApiVersion && mode == this.Mode
+                       ? RouteReason.Ready
+                       : RouteReason.NoRegistration;
+        }
 
         public nint Bind(AddonEvent id, nint callback)
         {
@@ -735,11 +786,7 @@ public class ReShadeAddonLifetimeTests
             this.Events.Add(id, callback);
         }
 
-        public void Dispose()
-        {
-            Monitor.Exit(this.Listeners);
-            Monitor.Exit(this.Registry);
-        }
+        public void Dispose() => this.Releases++;
 
         private void AssertExclusive()
         {

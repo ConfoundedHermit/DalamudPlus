@@ -144,7 +144,7 @@ internal partial class InterfaceManager
             if (selection.IsEvent)
             {
                 // Native registration is closed. Attachment never alters the live dispatcher.
-                if (ReShadeAddonInterface.TryAttach(module.Handle, build!.Api, startup.Mode, out var receiver))
+                if (ReShadeAddonInterface.TryAttachVerified(module, startup.Mode, out var receiver, out var reason))
                 {
                     this.nativeChain = (nint)inspection.Terminal;
                     this.StartEventObservation(startup.Mode);
@@ -154,9 +154,7 @@ internal partial class InterfaceManager
                     return;
                 }
 
-                // Adoption can fail even after an exclusive native attempt. Only Boot knows
-                // whether the window was unsafe, registration was rejected or the module was absent.
-                selection = selection with { Route = PresentationRoute.Game, Reason = RouteReason.NoRegistration };
+                selection = selection with { Route = PresentationRoute.Game, Reason = reason };
             }
             else if (selection.IsDisplay)
             {

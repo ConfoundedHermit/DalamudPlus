@@ -19,9 +19,15 @@ namespace {
     enum selection : int32_t { automatic = 0, present = 2, overlay = 3 };
 
     std::atomic_flag attempted{};
+    std::atomic_bool unsafe_startup{};
     std::atomic<HMODULE> completed{};
     uint32_t registered_api;
     int32_t registered_mode;
+
+    result refuse_unsafe_start() noexcept {
+        unsafe_startup.store(true);
+        return unsafe_start;
+    }
 
     int32_t read_mode(const char* path) {
         if (!*path)
@@ -109,8 +115,10 @@ const char* reshade::registration_status(uint32_t value) noexcept {
 }
 
 extern "C" uint32_t __cdecl BootReShadeRegisterAtEntryPoint(const char* configuration_path) noexcept try {
-    if (attempted.test_and_set() || !configuration_path)
+    if (attempted.test_and_set())
         return unsafe_start;
+    if (!configuration_path)
+        return refuse_unsafe_start();
 
     auto module = reshade::find_module();
     if (!module.handle)
@@ -137,13 +145,13 @@ extern "C" uint32_t __cdecl BootReShadeRegisterAtEntryPoint(const char* configur
     reshade::module_reference boot(retained, FreeLibrary);
     const auto ntdll = GetModuleHandleW(L"ntdll.dll");
     if (retained != g_hModule || !known_layout(ntdll))
-        return unsafe_start;
+        return refuse_unsafe_start();
 
     // All module discovery, hashing, configuration and callback preparation precede
     // this guard. The pinned registration calls support use during DLL initialization.
     const reshade::startup_window window(ntdll);
     if (!window || !only_loader_workers(ntdll))
-        return unsafe_start;
+        return refuse_unsafe_start();
 
     // No game code, message pump, thread creation, CLR or DXGI calls between the
     // owner check and completion. The qualified SDK calls run synchronously here.
@@ -167,4 +175,9 @@ extern "C" uint32_t __cdecl BootReShadeRegisterAtEntryPoint(const char* configur
 // No late mutation or retry. The managed side binds only to this complete registration.
 extern "C" __declspec(dllexport) bool __cdecl BootReShadeHasRegistration(HMODULE module, uint32_t api, int32_t mode) noexcept {
     return module && completed.load(std::memory_order_acquire) == module && registered_api == api && registered_mode == mode;
+}
+
+// Only the first attempt can establish why an exclusive window was unavailable.
+extern "C" __declspec(dllexport) bool __cdecl BootReShadeWasStartupUnsafe() noexcept {
+    return unsafe_startup.load();
 }

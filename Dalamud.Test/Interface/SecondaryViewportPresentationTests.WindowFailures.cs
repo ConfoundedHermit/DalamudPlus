@@ -22,10 +22,11 @@ public partial class SecondaryViewportPresentationTests
     private delegate int CreateCompositionTarget(nint device, nint window, int topmost, out nint target);
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public void FailedCompositionTargetFallsBackOrRetriesCreationOnALaterStep(bool failFallback, bool destroy)
+    [InlineData(false, false, 1)]
+    [InlineData(true, false, 1)]
+    [InlineData(true, true, 1)]
+    [InlineData(true, false, 47)]
+    public void FailedCompositionTargetFallsBackOrRetriesCreationOnALaterStep(bool failFallback, bool destroy, int recoveryFrame)
     {
         RunOnOwner(() =>
         {
@@ -58,6 +59,24 @@ public partial class SecondaryViewportPresentationTests
             {
                 writeComposition(renderer, composition.Address);
                 ViewportCallback<ImGuiViewportHelpers.CreateWindowDelegate>("RendererCreateWindow")(viewport);
+                Assert.Equal(1, calls);
+
+                // Both factories keep failing. The first retry is immediate, then the
+                // spacing doubles up to 16 frames between attempts (31 to 47).
+                for (var frame = 1; frame < recoveryFrame; ++frame)
+                {
+                    writeDevice(renderer, device);
+                    Assert.Equal(FrameTimingOutcome.Completed, backend.Step(default));
+                    var expected = frame switch
+                    {
+                        < 3 => 2,
+                        < 7 => 3,
+                        < 15 => 4,
+                        < 31 => 5,
+                        _ => 6,
+                    };
+                    Assert.Equal(expected, calls);
+                }
             }
             finally
             {
@@ -65,7 +84,6 @@ public partial class SecondaryViewportPresentationTests
                 writeDevice(renderer, device);
             }
 
-            Assert.Equal(1, calls);
             var handle = ReadPointer<ImGuiViewport, ImGuiViewportPtr>(viewport, "RendererUserData");
             Assert.NotEqual(0, handle);
             // Creation has already failed this frame. Submission must not retry it immediately.
@@ -86,6 +104,49 @@ public partial class SecondaryViewportPresentationTests
                 Assert.Equal(0, ReadPointer<ImGuiViewport, ImGuiViewportPtr>(viewport, "RendererUserData"));
             else
                 Assert.True(backend.TryReadViewportBackBuffer(viewport.ID, _ => { }));
+        });
+    }
+
+    [Fact]
+    public void AChangedSizeResetsOnlyTheFailingSecondaryWindowsRetryDelay()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var backend = fixture.Backend;
+            backend.BuildUi += () =>
+            {
+                ImGui.SetNextWindowPos(new Vector2(600, 100), ImGuiCond.Always);
+                ImGui.SetNextWindowSize(new Vector2(120, 80), ImGuiCond.Always);
+                ImGui.Begin("Independent secondary viewport", ImGuiWindowFlags.NoSavedSettings);
+                ImGui.TextUnformatted("Independent");
+                ImGui.End();
+            };
+            backend.Step();
+            backend.Step();
+            Assert.Equal(3, ImGui.GetPlatformIO().Viewports.Size);
+            var viewport = ImGui.GetPlatformIO().Viewports[1];
+            using var sibling = new SynchronousPresent(ImGui.GetPlatformIO().Viewports[2]);
+            var handle = ReadPointer<ImGuiViewport, ImGuiViewportPtr>(viewport, "RendererUserData");
+            var resize = ViewportCallback<ImGuiViewportHelpers.SetWindowSizeDelegate>("RendererSetWindowSize");
+            var size = new Vector2(140, 90);
+            using (((Dx11Renderer)backend.Renderer).GetViewportBackBuffer(handle))
+            {
+                // Two failed resizes leave one frame to skip, even after releasing the buffer.
+                resize(viewport, size);
+                Assert.Equal(FrameTimingOutcome.Completed, backend.Step(default));
+            }
+
+            Assert.Equal(FrameTimingOutcome.Completed, backend.Step(default));
+            Assert.Equal(2, sibling.PresentCalls);
+            resize(viewport, size);
+            backend.Renderer.RenderViewport(handle, viewport.DrawData);
+            Assert.False(backend.TryReadViewportBackBuffer(viewport.ID, _ => Assert.Fail("Retried the same size too early.")));
+
+            resize(viewport, new(150, 90));
+            backend.Renderer.RenderViewport(handle, viewport.DrawData);
+            Assert.True(backend.TryReadViewportBackBuffer(viewport.ID, _ => { }));
+            Assert.Equal(FrameTimingOutcome.Completed, backend.Render(default));
         });
     }
 

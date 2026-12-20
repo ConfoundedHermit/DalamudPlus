@@ -143,6 +143,7 @@ internal unsafe partial class Dx11Renderer
         private int height;
         private Vector2? requestedSize;
         private int? failedFrame;
+        private int setupRetryFrames;
         private bool stopped;
 
         public ViewportData(Dx11Renderer parent, HWND window)
@@ -176,7 +177,8 @@ internal unsafe partial class Dx11Renderer
 
         private DXGI_FORMAT RtvFormat => this.parent.rtvFormat;
 
-        private bool FailedThisFrame => this.failedFrame.HasValue && this.failedFrame == ImGui.GetFrameCount();
+        private bool RetryPending => this.failedFrame is { } frame &&
+                                     unchecked(ImGui.GetFrameCount() - frame) < Math.Max(1, this.setupRetryFrames);
 
         public static ViewportData? TryAttach(void* handle)
         {
@@ -264,13 +266,16 @@ internal unsafe partial class Dx11Renderer
 
         public void RequestResize(Vector2 size)
         {
+            if (this.requestedSize != size)
+                this.setupRetryFrames = 0;
+
             this.requestedSize = size;
             this.TryPrepare();
         }
 
         public bool TryPrepare()
         {
-            if (this.stopped || this.parent.removalReason != 0 || this.FailedThisFrame)
+            if (this.stopped || this.parent.removalReason != 0 || this.RetryPending)
                 return false;
 
             try
@@ -292,6 +297,7 @@ internal unsafe partial class Dx11Renderer
 
                     if (this.swapChain.IsEmpty())
                         this.CreateWindowChain();
+                    this.setupRetryFrames = 0;
                 }
 
                 if (this.requestedSize is { } size)
@@ -303,6 +309,7 @@ internal unsafe partial class Dx11Renderer
 
                     this.ResizeBuffers((int)size.X, (int)size.Y, true);
                     this.requestedSize = null;
+                    this.setupRetryFrames = 0;
                 }
 
                 return this.width > 0 && this.height > 0;
@@ -310,6 +317,10 @@ internal unsafe partial class Dx11Renderer
             catch (Exception ex)
             {
                 this.FailSecondary(ex);
+                // Retry next frame, then space out repeated factory or resize failures
+                // while the other windows continue drawing under the same device guard.
+                if (!this.stopped)
+                    this.setupRetryFrames = Math.Clamp(this.setupRetryFrames * 2, 1, 16);
                 return false;
             }
         }
@@ -336,7 +347,7 @@ internal unsafe partial class Dx11Renderer
 
         public FrameTimingOutcome PresentSecondary(FrameTimingProbe probe = default)
         {
-            if (this.FailedThisFrame || this.stopped || this.requestedSize.HasValue || this.parent.removalReason != 0 ||
+            if (this.RetryPending || this.stopped || this.requestedSize.HasValue || this.parent.removalReason != 0 ||
                 this.width < 1 || this.height < 1 || this.swapChain.IsEmpty())
                 return FrameTimingOutcome.Skipped;
 

@@ -86,11 +86,21 @@ public sealed class FrameTimingSanitizedDetailTests : IDisposable
     }
 
     [Theory]
-    [InlineData("role")]
-    [InlineData("thread")]
-    [InlineData("start")]
-    [InlineData("end")]
-    public void ContributorOnlyParentMustBeAbleToEncloseTheRendererEntry(string conflict)
+    [InlineData("role", false)]
+    [InlineData("thread", false)]
+    [InlineData("start", false)]
+    [InlineData("end", false)]
+    [InlineData("framework", false)]
+    [InlineData("framework", true)]
+    [InlineData("kernel", false)]
+    [InlineData("kernel", true)]
+    [InlineData("replay", false)]
+    [InlineData("replay", true)]
+    [InlineData("frameworkSource", false)]
+    [InlineData("frameworkSource", true)]
+    [InlineData("kernelSource", false)]
+    [InlineData("kernelSource", true)]
+    public void ContributorOnlyParentMustBeAbleToEncloseTheRendererEntry(string conflict, bool gpu)
     {
         var parent = Row(310, DetailPhase.OverlayCallback) with
         {
@@ -103,16 +113,23 @@ public sealed class FrameTimingSanitizedDetailTests : IDisposable
             "thread" => parent with { ThreadId = parent.ThreadId + 1 },
             "start" => parent with { StartTick = 1500 },
             "end" => parent with { EndTick = 1400, EndThreadId = parent.ThreadId, Result = DetailResult.Completed },
+            "framework" => parent with { Phase = DetailPhase.FrameworkUpdate, Source = FrameTimingSource.FrameworkUpdate, Role = default },
+            "kernel" => parent with { Phase = DetailPhase.KernelPresent, Source = FrameTimingSource.KernelPresent, Role = default },
+            "replay" => parent with { Phase = DetailPhase.MainReplay },
+            "frameworkSource" => parent with { Source = FrameTimingSource.FrameworkUpdate, Role = default },
+            "kernelSource" => parent with { Source = FrameTimingSource.KernelPresent, Role = default },
             _ => throw new ArgumentOutOfRangeException(nameof(conflict)),
         };
-        var capture = Capture(DetailGroup.Core, [parent], [], records:
+        var source = conflict is "frameworkSource" or "kernelSource" ? FrameTimingSource.None : FrameTimingSource.ReShadePresent;
+        var capture = Capture(gpu ? FrameTimingGpu.RequiredGroups : DetailGroup.Core, [parent], [], gpu ? [] : default, records:
         [
-            new(991, 1450, 1450, 710, FrameTimingSource.ReShadePresent, FrameTimingSpan.CaptureReplayEntry,
+            new(991, 1450, 1450, 710, source, FrameTimingSpan.CaptureReplayEntry,
                 FrameTimingRecordKind.Point, ReplayParentId: 700),
         ]);
         var path = this.PathFor("bad-parent");
         FrameTimingCaptureFile.Write(path, capture);
-        Assert.Contains("parent contributor", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        var token = TestContext.Current.CancellationToken;
+        Assert.Contains("parent contributor", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.ReadForInspection(path, token)).Message);
         Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Write(this.PathFor("shared"), capture, sanitize: true));
     }
 
@@ -313,11 +330,18 @@ public sealed class FrameTimingSanitizedDetailTests : IDisposable
             Row(950, DetailPhase.Step) with { EndTick = 1300 },
             Row(970, DetailPhase.UiFinalize) with { ParentId = 950, RootId = 950 },
             Row(990, DetailPhase.ViewportReadback) with { Target = 77 });
-        var document = FrameTimingCaptureFile.Read(this.WriteBothWays(Capture(DetailGroup.All, rows, [])), TestContext.Current.CancellationToken);
+        // The missing callback and the missing ExecuteAfter submission can have the same numeric ID.
+        var capture = Capture(DetailGroup.All, rows, [], records:
+        [
+            new(991, 1450, 1450, 710, FrameTimingSource.GameOverlay, FrameTimingSpan.CaptureReplayEntry,
+                FrameTimingRecordKind.Point, ReplayParentId: 530),
+        ]);
+        var document = FrameTimingCaptureFile.Read(this.WriteBothWays(capture), TestContext.Current.CancellationToken);
         Assert.Equal(7, document.CollectorVersion);
         var mapped = document.Capture.Details!.Records;
         Assert.Equal([9L, 1L, 10L, 11L, 8L, 4L, 5L, 6L, 7L, 14L, 12L, 13L, 15L], mapped.Select(row => row.Id));
-        Assert.Equal([1L, 0L, 2L, 2L, 3L, 3L, 1L, 2L, 4L, 0L, 0L, 0L, 0L], mapped.Select(row => row.Link));
+        Assert.Equal([1L, 0L, 2L, 2L, 3L, 3L, 1L, 2L, 5L, 0L, 0L, 0L, 0L], mapped.Select(row => row.Link));
+        Assert.Equal(4L, Assert.Single(document.Capture.Recovery.Operations).ParentOperationId);
         Assert.Equal((1U, 1U), (mapped[^4].Target, mapped[^1].Target));
         var view = document.Capture.DetailView!;
         Assert.Equal(3, view.MissingLinks);

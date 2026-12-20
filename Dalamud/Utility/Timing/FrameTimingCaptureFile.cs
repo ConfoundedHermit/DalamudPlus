@@ -626,12 +626,14 @@ internal static partial class FrameTimingCaptureFile
         }
 
         // A callback that crossed the measurement boundary may survive only as a contributor.
+        // Only callback roots and renderer entries link to Summary operations. Queue and retirement links use contributor IDs.
         if (SupportsRoutes(collectorVersion) && details is not null)
         {
             foreach (ref readonly var detail in details.Records.AsSpan())
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (detail.Link == 0 || detail.Phase is not (DetailPhase.OverlayCallback or DetailPhase.MainReplay))
+                if (detail.Link == 0 || detail.Phase is not (DetailPhase.FrameworkUpdate or DetailPhase.KernelPresent or
+                                                            DetailPhase.OverlayCallback or DetailPhase.MainReplay))
                     continue;
 
                 var contributor = mapping is null ? detail : mapping.Map(detail);
@@ -642,8 +644,10 @@ internal static partial class FrameTimingCaptureFile
                      (detail.Role != FrameTimingRole.Unknown && operation.Role != FrameTimingRole.Unknown && detail.Role != operation.Role)))
                     throw new InvalidDataException("Contributor disagrees with the linked presentation operation.");
 
-                if (detail.Phase == DetailPhase.OverlayCallback && linkedEntries != null && linkedEntries.TryGetValue(link, out var entry) &&
-                    (contributor.ThreadId != entry.ThreadId || contributor.StartTick > entry.Tick ||
+                if (linkedEntries != null && linkedEntries.TryGetValue(link, out var entry) &&
+                    (detail.Phase != DetailPhase.OverlayCallback ||
+                     (detail.Source != FrameTimingSource.None && !IsOverlay(detail.Source)) ||
+                     contributor.ThreadId != entry.ThreadId || contributor.StartTick > entry.Tick ||
                      (contributor.EndTick != 0 && contributor.EndTick < entry.Tick) ||
                      detail.Role is FrameTimingRole.Observation or FrameTimingRole.Correlation ||
                      (entry.Source != FrameTimingSource.None && detail.Source != FrameTimingSource.None && entry.Source != detail.Source)))

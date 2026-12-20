@@ -1227,18 +1227,8 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
 
         if (this.IsDispatchingEvents)
         {
-            try
-            {
-                this.Draw?.Invoke();
-            }
-            catch (Exception ex)
-            {
-                Log.Error(ex, "Error when invoking global Draw");
-
-                // We should always handle this in the callbacks.
-                Util.Fatal("An internal error occurred while drawing the Dalamud UI and the game must close.\nPlease report this error.", "Dalamud");
-            }
-
+            // UiBuilder isolates plugin errors. Let the backend finish or suspend an interrupted frame.
+            this.Draw?.Invoke();
             Service<NotificationManager>.GetNullable()?.Draw();
         }
         else

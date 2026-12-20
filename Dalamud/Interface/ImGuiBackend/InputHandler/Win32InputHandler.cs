@@ -535,6 +535,10 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
         return true;
     }
 
+    // The TerraFX import does not capture the last error. Scene startup needs the registration failure code.
+    [LibraryImport("user32.dll", EntryPoint = "RegisterClassExW", SetLastError = true)]
+    private static partial ushort RegisterViewportClass(WNDCLASSEXW* windowClass);
+
     private void CaptureMouse(HWND window)
     {
         if (SetCapture(window) != window && GetCapture() == window)
@@ -834,7 +838,7 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
                     lpszClassName = windowClassNamePtr,
                 };
 
-                if (RegisterClassExW(&wcex) == 0)
+                if (RegisterViewportClass(&wcex) == 0)
                     throw Marshal.GetExceptionForHR(Marshal.GetHRForLastWin32Error()) ?? new("RegisterClassEx Fail");
                 this.windowClassRegistered = true;
             }

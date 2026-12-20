@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.ImGuiBackend;
+using Dalamud.Interface.Utility;
 using Dalamud.Utility.Timing;
 
 using Xunit;
@@ -16,6 +18,68 @@ public partial class SecondaryViewportPresentationTests
         BuildUi,
         AfterRender,
         AfterPlatformUpdate,
+    }
+
+    [Fact]
+    public void GlobalDrawFailureForwardsPresentOnceAndDrawsTheNextFrame()
+    {
+        WithUnpublishedScene((target, hooks, style, scene) =>
+        {
+            var previousViewport = ImGuiHelpers.MainViewport;
+            var events = new List<string>();
+            DrawCallback draw = (_, _) => events.Add("draw");
+            var pointer = Marshal.GetFunctionPointerForDelegate(draw);
+            var builds = 0;
+            var retired = 0;
+            style.OnApply = () => ImGui.GetIO().Fonts.Build();
+            hooks.Manager.Draw += () =>
+            {
+                events.Add("build");
+                AddCallback(NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport())), pointer, ++builds);
+                if (builds >= 3)
+                    hooks.Manager.DeferUntilFrameRetired(() => retired++);
+                if (builds != 2)
+                    throw new InvalidOperationException("Interrupted global Draw");
+            };
+            hooks.InstallHook("kernelDeviceSwapchainPresentHook", "kernelDeviceSwapchainPresentFallback",
+                () => events.Add("native"), () => Assert.Fail("Unexpected Present fallback."));
+            var present = hooks.BindDetour<Action<nint>>("KernelDeviceSwapChainPresentDetour");
+            try
+            {
+                present(target.Kernel);
+                Assert.True(scene.IsCompletedSuccessfully);
+                var backend = Assert.IsType<Dx11Win32Backend>(hooks.Manager.Backend);
+                Assert.Equal<string>(["build", "native"], events);
+                Assert.False(backend.HasGameSnapshot || backend.IsRenderingTerminated);
+                Assert.Equal(1, ImGui.GetCurrentContext().FrameCountEnded);
+                Assert.Equal(1, ImGui.GetCurrentContext().FrameCountPlatformEnded);
+
+                present(target.Kernel);
+                Assert.Same(backend, hooks.Manager.Backend);
+                Assert.Equal<string>(["build", "native", "build", "draw", "native"], events);
+
+                // A successful build resets the retry. Consecutive failures must still
+                // settle requests and retire resources even if the subscriber never recovers.
+                var queued = hooks.Manager.RunBeforeImGuiRender(() => builds);
+                present(target.Kernel);
+                Assert.False(backend.IsRenderingTerminated || queued.IsCompleted);
+                present(target.Kernel);
+                Assert.True(backend.IsRenderingTerminated);
+                Assert.True(queued.IsCanceled);
+                Assert.False(backend.IsDeviceLost);
+                present(target.Kernel);
+                Assert.Equal(2, retired);
+                Assert.Equal(4, builds);
+                Assert.Equal<string>(["build", "native", "build", "draw", "native", "build", "native", "build", "native", "native"], events);
+            }
+            finally
+            {
+                hooks.ClearHooks().WaitAsync(Limit).GetAwaiter().GetResult();
+                hooks.Manager.Backend?.Dispose();
+                ImGuiHelpers.MainViewport = previousViewport;
+                GC.KeepAlive(draw);
+            }
+        });
     }
 
     [Theory]

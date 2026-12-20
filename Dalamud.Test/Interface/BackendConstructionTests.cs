@@ -439,7 +439,7 @@ public class BackendConstructionTests
         }
     }
 
-    private sealed class RegisteredInputWindowClass : IDisposable
+    internal sealed class RegisteredInputWindowClass : IDisposable
     {
         private readonly string name = typeof(Win32InputHandler).GetNestedType("ViewportHandler", BindingFlags.NonPublic)!.FullName!;
         private readonly nint instance = Marshal.GetHINSTANCE(typeof(Win32InputHandler).Module);

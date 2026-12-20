@@ -11,6 +11,9 @@ using Dalamud.Utility.Timing;
 
 using TerraFX.Interop.DirectX;
 
+using static TerraFX.Interop.Windows.Windows;
+
+using ERROR = TerraFX.Interop.Windows.ERROR;
 using KernelDevice = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Device;
 
 namespace Dalamud.Interface.Internal;
@@ -19,6 +22,7 @@ namespace Dalamud.Interface.Internal;
 internal partial class InterfaceManager
 {
     private bool backendInitializationFailed;
+    private int? viewportClassCollisionGeneration;
     private (Type Type, string Message)? lastConfigurationFailure;
 
     private unsafe Dx11Win32Backend InitBackend(
@@ -34,6 +38,7 @@ internal partial class InterfaceManager
             {
                 var protection = this.RequestProtectionForChain((nint)swapChain);
                 candidate = new Dx11Win32Backend(swapChain, protection, gameTexture, this.getGameTarget);
+                this.viewportClassCollisionGeneration = null;
                 var kernel = KernelDevice.StaticAddressPointers.ppInstance == null ? null : KernelDevice.Instance();
                 forwarderIdentity = candidate.CompareForwarderIdentity(kernel == null ? 0 : (nint)kernel->D3D11Forwarder);
                 this.assertHandler.Setup();
@@ -107,6 +112,13 @@ internal partial class InterfaceManager
                 var failure = (error.GetType(), error.Message);
                 repeated = this.lastConfigurationFailure == failure;
                 this.lastConfigurationFailure = failure;
+            }
+            else if (candidate == null && error.HResult == (int)HRESULT_FROM_WIN32(ERROR.ERROR_CLASS_ALREADY_EXISTS) &&
+                     this.IsGameFrameCurrent(generation))
+            {
+                // Only bound a repeated viewport class collision. Other target acquisition errors can be transient.
+                repeated = this.viewportClassCollisionGeneration == generation;
+                this.viewportClassCollisionGeneration = generation;
             }
 
             // Native type initializer and binding failures cannot be retried in this process.

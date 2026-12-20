@@ -63,6 +63,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     private bool implotImGuiContextSet;
     private bool disposed;
     private volatile bool frameInterrupted;
+    private bool retryingUiBuild;
 
     // Protected by drawDataLock. Timing metadata belongs to the same published draw data.
     private volatile bool hasSnapshot;
@@ -741,13 +742,19 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
                 throw;
 
             this.hasSnapshot = false;
-            if (!this.IsRenderingTerminated && this.TryFinishInterruptedFrame(progress))
+            var finished = !this.IsRenderingTerminated && this.TryFinishInterruptedFrame(progress);
+            if (finished && (progress != FrameProgress.Building || !this.retryingUiBuild))
+            {
+                // A failed build skips retirement and both render queues. Give the UI one
+                // retry before suspending so a persistent subscriber cannot strand that work.
+                this.retryingUiBuild = progress == FrameProgress.Building;
                 throw;
+            }
 
             // A partially executed native call cannot be retried. Keep the ordinary loss
             // classification if a device check already established the cause.
             this.frameInterrupted = !this.IsRenderingTerminated;
-            Log.Error(e, "Could not safely finish the interrupted ImGui frame.");
+            Log.Error(e, finished ? "Repeated failure building the ImGui frame." : "Could not safely finish the interrupted ImGui frame.");
             if (ImGui.GetCurrentContext() != this.imguiContext)
                 this.SetCurrentImGuiContext(this.imguiContext);
             this.SuspendRendering(step);
@@ -876,6 +883,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             // Build live UI before acquiring snapshot write access. Resources referenced by the previous snapshot
             // must remain valid until retirement, even if UI construction requests their disposal.
             this.BuildUi?.Invoke();
+            this.retryingUiBuild = false;
             uiBuild.End();
         }
 

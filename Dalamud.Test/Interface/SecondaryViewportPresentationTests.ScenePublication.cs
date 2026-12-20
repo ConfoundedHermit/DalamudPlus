@@ -72,6 +72,41 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
+    [Fact]
+    public void GameSceneRetriesViewportClassCollisionOnlyOncePerGeneration()
+    {
+        WithUnpublishedScene((target, hooks, _, scene) =>
+        {
+            using var existingClass = new BackendConstructionTests.RegisteredInputWindowClass();
+            var acquire = hooks.BindDetour<Func<nint, int, Dx11Win32Backend?>>("AcquireGameBackend");
+            hooks.InstallHook("kernelSwapChainResizeHook", "kernelSwapChainResizeFallback",
+                () => { }, () => Assert.Fail("Unexpected resize fallback."), 1);
+            var resize = hooks.BindDetour<Func<nint, byte>>("KernelSwapChainResizeDetour");
+            try
+            {
+                using var callback = ((InterfaceCallbackLifetime)hooks.GetField("callbackLifetime")!).Enter();
+                using var framework = ThreadSafety.EnterFramework();
+                Assert.ThrowsAny<ExternalException>(() => acquire(target.Kernel, 0));
+                Assert.False(scene.IsCompleted);
+
+                // A failed attempt on the old target must not consume the retry after resize.
+                Assert.Equal((byte)1, resize(target.Kernel));
+                var generation = (int)hooks.GetField("gameTargetGeneration")!;
+                Assert.ThrowsAny<ExternalException>(() => acquire(target.Kernel, generation));
+                Assert.False(scene.IsCompleted);
+                var error = Assert.ThrowsAny<ExternalException>(() => acquire(target.Kernel, generation));
+                Assert.Same(error, scene.Exception?.InnerException);
+                Assert.Null(acquire(target.Kernel, generation));
+                Assert.Null(hooks.Manager.Backend);
+                Assert.True(existingClass.IsRegistered());
+            }
+            finally
+            {
+                hooks.ClearHooks().WaitAsync(Limit).GetAwaiter().GetResult();
+            }
+        });
+    }
+
     [Theory]
     [InlineData("configuration")]
     [InlineData("nested display")]

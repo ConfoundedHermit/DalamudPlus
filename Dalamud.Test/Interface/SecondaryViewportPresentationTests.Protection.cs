@@ -198,7 +198,7 @@ public partial class SecondaryViewportPresentationTests
 
             route.Present();
             Assert.Equal(1, route.Manager.CumulativePresentCalls);
-            Assert.True(backend.IsAttachedToPresentationTarget(target.SwapChain));
+            Assert.Equal(target.SwapChain, ReadComPointer(backend, "swapChain"));
             Assert.Equal(expected, backend.MultithreadProtected);
         });
     }

@@ -26,9 +26,9 @@ public class BackendConstructionTests
     private static readonly Action<Dx11Win32Backend, nint, bool> InitializeBackend = CreateConstructorAdapter();
 
     [Theory]
-    [InlineData("GetDevice", 2, 0, 0, 0)]
-    [InlineData("GetBuffer", 2, 1, 1, 0)]
-    [InlineData("GetDesc", 2, 1, 1, 1)]
+    [InlineData("GetDevice", 1, 0, 0, 0)]
+    [InlineData("GetBuffer", 1, 1, 1, 0)]
+    [InlineData("GetDesc", 1, 1, 1, 1)]
     public void FailedConstructionPreservesInitializationErrorAndReleasesAcquiredReferences(
         string failure,
         int swapChainReleases,
@@ -101,7 +101,7 @@ public class BackendConstructionTests
         Assert.Equal<bool>(protectedOnEntry ? [true] : [true, false], writes);
         Assert.Equal(1, gate.ReferenceCount);
         Assert.Equal(1, gate.ReleaseCalls);
-        fixture.AssertReleased(2, 1, 1, 0);
+        fixture.AssertReleased(1, 1, 1, 0);
     }
 
     [Theory]
@@ -127,9 +127,9 @@ public class BackendConstructionTests
 
             // Main-viewport creation queries the descriptor after the renderer acquires its references.
             var rendererReferences = failedDescCall == 3 ? 2 : 1;
-            fixture.AssertReleased(2, rendererReferences, rendererReferences, 1);
+            fixture.AssertReleased(1, rendererReferences, rendererReferences, 1);
             backend.Dispose();
-            fixture.AssertReleased(2, rendererReferences, rendererReferences, 1);
+            fixture.AssertReleased(1, rendererReferences, rendererReferences, 1);
         }
         finally
         {

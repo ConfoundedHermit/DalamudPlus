@@ -82,8 +82,6 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     // Counts pending and active resize scopes, regardless of their acquiring or completing thread.
     private int resizeRequests;
 
-    // Retain the input interface for presentation-target identity checks, even when drawing uses a peeled chain.
-    private ComPtr<IDXGISwapChain> swapChainPossiblyWrapped;
     // The game route keeps only the unmodified chain for window/description queries.
     private ComPtr<IDXGISwapChain> swapChain;
     private ComPtr<ID3D11Device> device;
@@ -165,7 +163,6 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             }
             else
             {
-                this.swapChainPossiblyWrapped = new(swapChain);
                 fixed (ComPtr<IDXGISwapChain>* ppSwapChain = &this.swapChain)
                     ReShadePeeler.PeelSwapChain(ppSwapChain);
 
@@ -436,13 +433,6 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
 
     /// <inheritdoc/>
     public bool IsImGuiCursor(nint cursorHandle) => this.imguiInput.IsImGuiCursor(cursorHandle);
-
-    /// <inheritdoc/>
-    public bool IsAttachedToPresentationTarget(nint targetHandle) =>
-        this.IsGameBackend
-            ? targetHandle != 0 && (nint)this.SwapChain == targetHandle
-            : AreIUnknownEqual(this.swapChain.Get(), (IUnknown*)targetHandle) == true
-              || AreIUnknownEqual(this.swapChainPossiblyWrapped.Get(), (IUnknown*)targetHandle) == true;
 
     /// <inheritdoc/>
     public bool IsMainViewportFullScreen()
@@ -1203,7 +1193,6 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             this.swapChain.Dispose();
             this.deviceContext.Dispose();
             this.device.Dispose();
-            this.swapChainPossiblyWrapped.Dispose();
         }
     }
 

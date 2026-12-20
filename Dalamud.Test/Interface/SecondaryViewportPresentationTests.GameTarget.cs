@@ -202,7 +202,7 @@ public partial class SecondaryViewportPresentationTests
             target.CreateBackend(protection);
             var backend = target.Backend;
             Assert.True(backend.IsMainViewportFullScreen());
-            Assert.True(backend.IsAttachedToPresentationTarget(proxy.Address));
+            Assert.Equal(proxy.Address, ReadComPointer(backend, "swapChain"));
             Assert.Equal(target.Device, backend.DeviceHandle);
             var calls = 0;
             DrawCallback draw = (_, _) => calls++;
@@ -237,8 +237,7 @@ public partial class SecondaryViewportPresentationTests
                 Assert.False(backend.HasGameSnapshot);
                 Assert.True(target.TryUpdate());
                 Assert.Equal(1, proxy.ReferenceCount);
-                Assert.False(backend.IsAttachedToPresentationTarget(proxy.Address));
-                Assert.True(backend.IsAttachedToPresentationTarget(target.SwapChain));
+                Assert.Equal(target.SwapChain, ReadComPointer(backend, "swapChain"));
                 Assert.False(backend.IsMainViewportFullScreen());
                 Assert.Equal(FrameTimingOutcome.MissingSnapshot, backend.Render(default));
                 target.ClearGameTarget(Vector4.Zero);

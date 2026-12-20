@@ -125,12 +125,6 @@ internal interface IImGuiBackend : IDisposable
     /// <returns>Whether it is the case.</returns>
     bool IsImGuiCursor(nint cursorHandle);
 
-    /// <summary>Determines if this instance of <see cref="IImGuiBackend"/> is rendering to
-    /// <paramref name="targetHandle"/>. </summary>
-    /// <param name="targetHandle">The present target handle.</param>
-    /// <returns>Whether it is the case.</returns>
-    bool IsAttachedToPresentationTarget(nint targetHandle);
-
     /// <summary>Determines if the main viewport is full screen. </summary>
     /// <returns>Whether it is the case.</returns>
     bool IsMainViewportFullScreen();

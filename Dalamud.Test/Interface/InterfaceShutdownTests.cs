@@ -1373,8 +1373,6 @@ public class InterfaceShutdownTests
 
         public bool IsImGuiCursor(nint cursorHandle) => throw new NotSupportedException();
 
-        public bool IsAttachedToPresentationTarget(nint targetHandle) => throw new NotSupportedException();
-
         public bool IsMainViewportFullScreen() => throw new NotSupportedException();
 
         public nint? ProcessWndProcW(HWND hWnd, uint msg, WPARAM wParam, LPARAM lParam) => throw new NotSupportedException();

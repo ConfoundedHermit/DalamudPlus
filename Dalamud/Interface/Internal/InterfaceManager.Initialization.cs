@@ -134,7 +134,7 @@ internal partial class InterfaceManager
         // The game backend takes its device directly from the texture and verifies view creation on it.
         Log.Information(
             "[IM] Scene & ImGui setup OK! Renderer and game texture owner {Owner:l}, renderer and kernel D3D11 forwarder COM identity {Identity:l}.",
-            candidate.IsGameBackend ? "same" : "unknown", forwarderIdentity);
+            "same", forwarderIdentity);
         return candidate;
 
         static void Cleanup(Action action)

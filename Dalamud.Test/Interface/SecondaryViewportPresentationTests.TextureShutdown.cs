@@ -354,7 +354,7 @@ public partial class SecondaryViewportPresentationTests
             Assert.True(SpinWait.SpinUntil(() => !queue.IsEmpty || converted.IsCompleted, Limit));
             Assert.Single(queue);
             using var scope = renderLock.EnterScope();
-            typeof(InterfaceManager).GetMethod("PreImGuiRender", PrivateInstance)!.CreateDelegate<Action>(manager)();
+            PresentationTestFixture.Drain(queue);
             using var result = converted.WaitAsync(Limit, token).GetAwaiter().GetResult();
             Assert.Equal(0xFF634221u, textures.ReadPixel(result));
             Assert.Equal(1, retained.Disposals);

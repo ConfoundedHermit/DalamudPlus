@@ -743,16 +743,19 @@ public partial class SecondaryViewportPresentationTests
 
         public byte Resize() => this.resize(this.target.Kernel);
 
-        public Func<nint, uint, uint, int> InstallDisplayPresent(int status = 0)
+        public Func<nint, uint, uint, int> InstallDisplayPresent(int status = 0, nint? displayChain = null, Action? original = null)
         {
-            this.hooks.SelectDisplayRoute(this.target.SwapChain);
+            this.hooks.SelectDisplayRoute(this.target.SwapChain, displayChain);
             this.hooks.SetField("routeChain", this.target.SwapChain);
             this.hooks.SetField("selectedRoute", new ReShadeRoute(SwapChainOrder.ReShadeAboveSystem, PresentationRoute.Dxgi, RouteReason.Ready));
-            this.hooks.InstallHook(
-                "dxgiSwapChainPresentHook", "dxgiSwapChainPresentFallback", () => { },
-                () => Assert.Fail("Unexpected display Present fallback."), status);
+            this.SetDisplayPresentResult(status, original ?? (() => { }));
             return this.hooks.BindDetour<Func<nint, uint, uint, int>>("DxgiSwapChainPresentDetour");
         }
+
+        public void SetDisplayPresentResult(int status, Action original) =>
+            this.hooks.InstallHook(
+                "dxgiSwapChainPresentHook", "dxgiSwapChainPresentFallback", original,
+                () => Assert.Fail("Unexpected display Present fallback."), status);
 
         public Func<nint, int> InstallDisplayResize(Action original, int status)
         {

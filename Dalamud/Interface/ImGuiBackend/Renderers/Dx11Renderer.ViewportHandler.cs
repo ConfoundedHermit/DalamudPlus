@@ -26,7 +26,7 @@ namespace Dalamud.Interface.ImGuiBackend.Renderers;
     Justification = "Multiple fixed/using scopes")]
 internal unsafe partial class Dx11Renderer
 {
-    /// <summary>Acquires an owned reference to a secondary viewport's current back buffer.</summary>
+    /// <summary>Acquires an owned reference to a swap-chain viewport's current back buffer.</summary>
     /// <remarks>The caller must exclude viewport destruction, resize, and other renderer operations.</remarks>
     /// <param name="rendererUserData">The live viewport's renderer GCHandle.</param>
     /// <returns>An independently retained texture reference, or an empty reference during recovery.</returns>

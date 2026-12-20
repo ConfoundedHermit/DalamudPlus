@@ -262,13 +262,15 @@ public class NativePresentationScopeTests
         using var fixture = new PresentationTestFixture(initialized: true);
         var manager = fixture.Manager;
         var renderLock = fixture.RenderLock;
+        var failure = new InvalidOperationException("Atlas readiness failed.");
+        fixture.Atlas.OnReadiness = () => throw failure;
         for (var depth = 0; depth < recursionDepth; depth++)
             syncRoot.Enter();
 
         try
         {
-            Assert.Throws<NullReferenceException>(() => fixture.Present());
-            Assert.Equal(1, manager.CumulativePresentCalls);
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() => fixture.Present()));
+            Assert.Equal(0, manager.CumulativePresentCalls);
             Assert.False(manager.IsCurrentThreadInPresent);
             Assert.False(renderLock.IsHeldByCurrentThread);
 

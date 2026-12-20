@@ -10,7 +10,6 @@ using Dalamud.Interface.ImGuiBackend.Helpers;
 using Dalamud.Interface.ImGuiBackend.Helpers.D3D11;
 using Dalamud.Interface.ImGuiBackend.InputHandler;
 using Dalamud.Interface.ImGuiBackend.Renderers;
-using Dalamud.Interface.Internal;
 using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Utility;
 using Dalamud.Utility.Timing;
@@ -120,7 +119,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
         IDXGISwapChain* swapChain,
         bool enableMultithreadProtection,
         ID3D11Texture2D* gameTexture,
-        Func<(nint Kernel, nint Chain, nint Texture)>? getGameTarget = null)
+        Func<(nint Kernel, nint Chain, nint Texture)>? getGameTarget)
     {
 #if DEBUG
         this.forceGameThreadCallbackCapture = Environment.GetEnvironmentVariable("DALAMUD_FORCE_GAME_THREAD_CALLBACK_CAPTURE") == "1";
@@ -133,14 +132,14 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
 
         try
         {
-            if (swapChain is null || (gameTexture is null && getGameTarget != null))
+            if (swapChain is null || (gameTexture is null) != (getGameTarget is null))
                 throw new InvalidOperationException("The game presentation target is unavailable.");
 
             this.swapChain = new(swapChain);
             var gameTargetDescriptor = default(D3D11_TEXTURE2D_DESC);
-            if (gameTexture is not null)
+            if (getGameTarget != null)
             {
-                this.getGameTarget = getGameTarget ?? SwapChainHelper.GetGameTarget;
+                this.getGameTarget = getGameTarget;
                 var live = this.getGameTarget();
                 if (live.Chain != (nint)swapChain || live.Texture != (nint)gameTexture)
                     throw new OperationCanceledException("The game presentation target changed during acquisition.");
@@ -364,10 +363,12 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
     /// <inheritdoc/>
     public FrameTimingOutcome Step(FrameTimingProbe probe) => this.MeasureStep(probe.Begin(FrameTimingSpan.Step));
 
-    /// <inheritdoc/>
+    /// <summary>Replays the latest snapshot without invoking <see cref="BuildUi"/>.</summary>
     public void Render() => this.MeasureRender(FrameTimingRecorder.Instance.Begin(FrameTimingSpan.MainRender, out _));
 
-    /// <inheritdoc/>
+    /// <inheritdoc cref="Render()"/>
+    /// <param name="probe">The presentation callback timing probe.</param>
+    /// <returns>The replay outcome.</returns>
     public FrameTimingOutcome Render(FrameTimingProbe probe) => this.MeasureRender(probe.Begin(FrameTimingSpan.MainRender));
 
     /// <inheritdoc/>
@@ -722,9 +723,9 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
                 if (viewport.ID != viewportId)
                     continue;
 
-                using var texture = i != 0
-                                        ? this.imguiRenderer.GetViewportBackBuffer((nint)viewport.RendererUserData)
-                                        : this.IsGameBackend ? this.AcquireGameTexture() : GetMainViewportBackBuffer();
+                using var texture = i == 0 && this.IsGameBackend
+                                        ? this.AcquireGameTexture()
+                                        : this.imguiRenderer.GetViewportBackBuffer((nint)viewport.RendererUserData);
                 if (texture.IsEmpty())
                     return false;
                 reader((nint)texture.Get());
@@ -732,27 +733,6 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             }
 
             throw new ArgumentOutOfRangeException(nameof(viewportId), viewportId, "Could not find a viewport with the given ID.");
-        }
-
-        static ComPtr<ID3D11Texture2D> GetMainViewportBackBuffer()
-        {
-            // Middleware can make the effective display chain differ from the raw game swap chain.
-            var texture = default(ComPtr<ID3D11Texture2D>);
-            try
-            {
-                fixed (Guid* piid = &IID.IID_ID3D11Texture2D)
-                {
-                    SwapChainHelper.GameDisplaySwapChain->GetBuffer(0, piid, (void**)texture.GetAddressOf())
-                        .ThrowOnError();
-                }
-
-                return texture;
-            }
-            catch
-            {
-                texture.Dispose();
-                throw;
-            }
         }
     }
 

@@ -755,7 +755,7 @@ public partial class SecondaryViewportPresentationTests
     private static T ComMethod<T>(nint instance, int slot)
         where T : Delegate => Marshal.GetDelegateForFunctionPointer<T>(Marshal.ReadIntPtr(Marshal.ReadIntPtr(instance), slot * nint.Size));
 
-    private static Action<object, nint> PointerWriter(Type type, string name)
+    internal static Action<object, nint> PointerWriter(Type type, string name)
     {
         var adapter = new DynamicMethod("WritePresentationTest" + name, typeof(void), [typeof(object), typeof(nint)], typeof(SecondaryViewportPresentationTests), true);
         var il = adapter.GetILGenerator();

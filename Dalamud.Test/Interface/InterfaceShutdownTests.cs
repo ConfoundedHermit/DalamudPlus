@@ -1155,22 +1155,27 @@ public class InterfaceShutdownTests
                 typeof(InterfaceManager).GetMethod("ReShadeAddonInterfaceOn" + name, PrivateInstance)!.CreateDelegate<T>(this.manager);
         }
 
-        public void SelectDisplayRoute(nint chain)
+        public void SelectDisplayRoute(nint chain, nint? displayChain = null) =>
+            this.displayHooks = CreateDisplayRoute(this.manager, chain, displayChain);
+
+        internal static InterfaceManager.DisplayHooks CreateDisplayRoute(InterfaceManager manager, nint chain, nint? displayChain = null)
         {
             // Use the real activation check, then allow the live target to be different during
             // a callback. The fixture owns the chains and substitutes only the native hooks.
-            var liveTarget = this.GetField("getGameTarget")!;
-            this.displayHooks = (InterfaceManager.DisplayHooks)Activator.CreateInstance(
-                typeof(InterfaceManager.DisplayHooks), PrivateInstance, null, [this.manager, chain, chain], null)!;
-            this.SetField("displayHooks", this.displayHooks);
-            this.SetField("getGameTarget", (Func<(nint, nint, nint)>)(() => (1, chain, 1)));
+            var target = typeof(InterfaceManager).GetField("getGameTarget", PrivateInstance)!;
+            var liveTarget = target.GetValue(manager);
+            var hooks = (InterfaceManager.DisplayHooks)Activator.CreateInstance(
+                typeof(InterfaceManager.DisplayHooks), PrivateInstance, null, [manager, chain, displayChain ?? chain], null)!;
+            typeof(InterfaceManager).GetField("displayHooks", PrivateInstance)!.SetValue(manager, hooks);
+            target.SetValue(manager, (Func<(nint, nint, nint)>)(() => (1, chain, 1)));
             try
             {
-                this.displayHooks.Activate();
+                hooks.Activate();
+                return hooks;
             }
             finally
             {
-                this.SetField("getGameTarget", liveTarget);
+                target.SetValue(manager, liveTarget);
             }
         }
 
@@ -1358,8 +1363,6 @@ public class InterfaceShutdownTests
         public void Step() => throw new NotSupportedException();
 
         public FrameTimingOutcome Step(FrameTimingProbe probe) => throw new NotSupportedException();
-
-        public void Render() => throw new NotSupportedException();
 
         public bool TryReadViewportBackBuffer(uint viewportId, Action<nint> reader) => throw new NotSupportedException();
 

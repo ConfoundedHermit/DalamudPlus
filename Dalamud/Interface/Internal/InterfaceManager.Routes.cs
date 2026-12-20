@@ -163,7 +163,6 @@ internal partial class InterfaceManager
                         selection.Route == PresentationRoute.Legacy ? legacy : 0, out var hooks, out this.routeCleanup))
                 {
                     this.displayHooks = hooks;
-                    SwapChainHelper.SetGameDisplaySwapChain(hooks.DisplayChain);
                     hooks.Activate();
                 }
                 else
@@ -230,7 +229,6 @@ internal partial class InterfaceManager
         var receiver = Interlocked.Exchange(ref this.reShadeAddonInterface, null);
         var module = Interlocked.Exchange(ref this.routeModule, null);
         var inspection = Interlocked.Exchange(ref this.routeInspection, null);
-        SwapChainHelper.ResetGameDisplaySwapChain();
         var display = Interlocked.Exchange(ref this.displayHooks, null);
         var drain = display?.Stop() ?? this.routeCleanup ?? Task.CompletedTask;
         this.displayUnavailable = false;

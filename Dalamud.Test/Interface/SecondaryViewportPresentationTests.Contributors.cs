@@ -68,12 +68,12 @@ public partial class SecondaryViewportPresentationTests
     {
         var manager = (InterfaceManager)RuntimeHelpers.GetUninitializedObject(typeof(InterfaceManager));
         GC.SuppressFinalize(manager);
-        SetField(manager, "runBeforeImGuiRender", new ConcurrentQueue<Action>());
-        SetField(manager, "runAfterImGuiRender", new ConcurrentQueue<Action>());
+        var before = new ConcurrentQueue<Action>();
+        var after = new ConcurrentQueue<Action>();
+        SetField(manager, "runBeforeImGuiRender", before);
+        SetField(manager, "runAfterImGuiRender", after);
         SetField(manager, "pendingRetireQueue", new ConcurrentQueue<InterfaceManager.Retirement>());
         SetField(manager, "frameRetireActions", new List<InterfaceManager.Retirement>());
-        var before = typeof(InterfaceManager).GetMethod("PreImGuiRender", PrivateInstance)!.CreateDelegate<Action>(manager);
-        var after = typeof(InterfaceManager).GetMethod("PostImGuiRender", PrivateInstance)!.CreateDelegate<Action>(manager);
         var retire = typeof(InterfaceManager).GetMethod("PostImGuiCopy", PrivateInstance)!.CreateDelegate<Action>(manager);
         var order = new List<int>();
         var expected = new InvalidOperationException("Controlled failure");
@@ -89,8 +89,8 @@ public partial class SecondaryViewportPresentationTests
 
             var worker = new Thread(() =>
             {
-                before();
-                after();
+                PresentationTestFixture.Drain(before);
+                PresentationTestFixture.Drain(after);
             }) { IsBackground = true };
             worker.Start();
             Assert.True(worker.Join(Limit));
@@ -135,8 +135,7 @@ public partial class SecondaryViewportPresentationTests
         using var fixture = new PresentationTestFixture(initialized: true);
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
-        var drain = typeof(InterfaceManager).GetMethod("PreImGuiRender", PrivateInstance)!.CreateDelegate<Action>(fixture.Manager);
-        var worker = new Thread(() => drain()) { IsBackground = true };
+        var worker = new Thread(() => PresentationTestFixture.Drain(fixture.BeforeRender)) { IsBackground = true };
         var timedOut = false;
         var path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.frametime");
         ImmutableArray<DetailRecord> second;

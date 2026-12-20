@@ -10,9 +10,9 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using Dalamud.Configuration.Internal;
-using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Utility;
+using Dalamud.Utility.Timing;
 
 using Lumina.Data.Files;
 using Lumina.Data.Parsing.Tex.Buffers;
@@ -347,9 +347,6 @@ public class TexturePresentationDispatchTests
 
         public DispatchFixture()
         {
-            this.DrainBeforeRender = typeof(InterfaceManager).GetMethod("PreImGuiRender", PrivateInstance)!
-                .CreateDelegate<Action>(this.presentation.Manager);
-
             var textures = this.Textures = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
             GC.SuppressFinalize(textures);
             typeof(TextureManager).GetField("disposeCts", PrivateInstance)!.SetValue(textures, new CancellationTokenSource());
@@ -367,7 +364,7 @@ public class TexturePresentationDispatchTests
 
         public ConcurrentQueue<Action> BeforeRender => this.presentation.BeforeRender;
 
-        public Action DrainBeforeRender { get; }
+        public void DrainBeforeRender() => PresentationTestFixture.Drain(this.BeforeRender);
 
         public void Dispose() => this.presentation.Dispose();
 
@@ -379,32 +376,23 @@ public class TexturePresentationDispatchTests
         {
             // Retain framework ownership so presentation admission succeeds deterministically.
             Assert.True(ThreadSafety.NativeFrameworkRenderSyncRoot.TryEnter(WorkerTimeout));
+            var previous = this.presentation.Atlas.OnReadiness;
             try
             {
                 var callbackFinished = false;
-                ExceptionDispatchInfo? callbackFailure = null;
-                this.BeforeRender.Enqueue(() =>
+                // Atlas readiness runs inside the admitted render transaction even on reentry.
+                this.presentation.Atlas.OnReadiness = () =>
                 {
-                    try
-                    {
-                        action();
-                    }
-                    catch (Exception exception)
-                    {
-                        callbackFailure = ExceptionDispatchInfo.Capture(exception);
-                    }
-                    finally
-                    {
-                        callbackFinished = true;
-                    }
-                });
+                    action();
+                    callbackFinished = true;
+                };
 
-                Assert.Throws<NullReferenceException>(() => this.presentation.Present());
+                Assert.Equal(FrameTimingOutcome.MissingSnapshot, this.presentation.Present());
                 Assert.True(callbackFinished);
-                callbackFailure?.Throw();
             }
             finally
             {
+                this.presentation.Atlas.OnReadiness = previous;
                 ThreadSafety.NativeFrameworkRenderSyncRoot.Exit();
             }
         }

@@ -626,16 +626,13 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         }
     }
 
-    /// <summary>Removes partially installed hooks before releasing the retained display target.</summary>
+    /// <summary>Removes partially installed hooks after setup fails.</summary>
     /// <returns>A task that completes after cleanup has finished or its failure has been logged.</returns>
     private async Task ClearHooksAfterSetupFailure()
     {
         try
         {
             await this.ClearHooks().ConfigureAwait(false);
-            // Serialize cache release with service disposal, which awaits the same hook cleanup task.
-            using (this.hookCleanupLock.EnterScope())
-                SwapChainHelper.ResetGameDisplaySwapChain();
         }
         catch (Exception ex)
         {
@@ -705,8 +702,6 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
 
         Interlocked.Exchange(ref this.dalamudAtlas, null)?.Dispose();
         Interlocked.Exchange(ref this.backend, null)?.Dispose();
-        using (this.hookCleanupLock.EnterScope())
-            SwapChainHelper.ResetGameDisplaySwapChain();
 
         // Once the backend has drained, a release either joins this final batch or can run immediately.
         lock (this.pendingRetireQueue)
@@ -723,18 +718,18 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
     /// <param name="swapChain">The presentation target.</param>
     /// <param name="flags">Flags passed to <see cref="IDXGISwapChain.Present"/>.</param>
     /// <param name="target">Classification by exact interface identity.</param>
-    /// <param name="route">Owner of the native callback, if any.</param>
+    /// <param name="route">Owner of the native callback.</param>
     /// <returns>The initialized backend, if any, and the readiness outcome.</returns>
     /// <remarks>The caller must hold <see cref="ThreadSafety.NativeFrameworkRenderSyncRoot"/>
     /// and <see cref="renderDalamudLock"/>.</remarks>
-    private unsafe (IImGuiBackend? Backend, FrameTimingOutcome Outcome) RenderDalamudCheckAndInitialize(
-        IDXGISwapChain* swapChain, uint flags, ref FrameTimingTarget target, DisplayHooks? route)
+    private unsafe (Dx11Win32Backend? Backend, FrameTimingOutcome Outcome) RenderDalamudCheckAndInitialize(
+        IDXGISwapChain* swapChain, uint flags, ref FrameTimingTarget target, DisplayHooks route)
     {
         // Status probes do not submit a frame.
         if ((flags & DXGI.DXGI_PRESENT_TEST) != 0)
             return (null, FrameTimingOutcome.Test);
 
-        if (route != null ? !this.MatchesDisplayRoute(route, swapChain) : !SwapChainHelper.IsGameDeviceSwapChain(swapChain))
+        if (!this.MatchesDisplayRoute(route, swapChain))
         {
             target = FrameTimingTarget.Other;
             return (null, FrameTimingOutcome.OtherTarget);
@@ -744,7 +739,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
 
         Debug.Assert(this.dalamudAtlas is not null, "dalamudAtlas should have been set already");
 
-        var activeBackend = this.backend;
+        var activeBackend = this.backend as Dx11Win32Backend;
         // A verified display callback can arrive before the first game Step. Only the
         // owner thread may construct the game backend, and this path cannot publish a draw.
         if (activeBackend == null && this.gameSetupStarted && ThreadSafety.IsMainThread &&
@@ -761,9 +756,9 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         // Keep startup work moving even when the atlas depends on work in these queues.
         // A consumed snapshot also appears empty. After the first publication the next
         // game draw owns both queues, except when draining work on a terminal device.
-        if (activeBackend is Dx11Win32Backend { IsGameBackend: true, IsSnapshotLockHeld: false } game &&
-            (this.publicationKernel == 0 || game.IsRenderingTerminated) &&
-            nativePresentDepth == 0 && Volatile.Read(ref this.gamePresentActive) == 0 && !game.HasGameSnapshot &&
+        if (!activeBackend.IsSnapshotLockHeld &&
+            (this.publicationKernel == 0 || activeBackend.IsRenderingTerminated) &&
+            nativePresentDepth == 0 && Volatile.Read(ref this.gamePresentActive) == 0 && !activeBackend.HasGameSnapshot &&
             !this.servicingDisplayQueues)
         {
             this.servicingDisplayQueues = true;
@@ -771,8 +766,8 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
             {
                 var generation = Volatile.Read(ref this.gameTargetGeneration);
                 var kernel = this.getGameTarget().Kernel;
-                this.ProcessGameQueue(this.runBeforeImGuiRender, game, kernel, generation);
-                this.ProcessGameQueue(this.runAfterImGuiRender, game, kernel, generation);
+                this.ProcessGameQueue(this.runBeforeImGuiRender, activeBackend, kernel, generation);
+                this.ProcessGameQueue(this.runAfterImGuiRender, activeBackend, kernel, generation);
             }
             finally
             {
@@ -783,7 +778,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         return this.CheckAtlas(activeBackend);
     }
 
-    private (IImGuiBackend? Backend, FrameTimingOutcome Outcome) CheckAtlas(IImGuiBackend activeBackend)
+    private (Dx11Win32Backend? Backend, FrameTimingOutcome Outcome) CheckAtlas(Dx11Win32Backend activeBackend)
     {
         if (!activeBackend.IsRenderingTerminated && !this.dalamudAtlas!.HasBuiltAtlas)
         {
@@ -799,23 +794,14 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         return (activeBackend, FrameTimingOutcome.Completed);
     }
 
-    /// <summary>Serializes backend initialization and overlay rendering when framework admission succeeds.</summary>
-    /// <param name="swapChain">The presentation target.</param>
-    /// <param name="flags">Flags passed to <see cref="IDXGISwapChain.Present"/>.</param>
-    private unsafe void RenderDalamudDraw(IDXGISwapChain* swapChain, uint flags)
-    {
-        var target = FrameTimingTarget.Unknown;
-        this.RenderTimedDalamudDraw(swapChain, flags, default, ref target);
-    }
-
     private unsafe FrameTimingOutcome RenderTimedDalamudDraw(
-        IDXGISwapChain* swapChain, uint flags, FrameTimingProbe timing, ref FrameTimingTarget target, DisplayHooks? route = null)
+        IDXGISwapChain* swapChain, uint flags, FrameTimingProbe timing, ref FrameTimingTarget target, DisplayHooks route)
     {
         // Delivery is distinct from successful framework admission. A missing display callback
         // invalidates the optional hook without charging an add-on strike.
         var delivery = FrameTimingSpan.MainRejected;
         if (nativePresentDepth == 1 && Volatile.Read(ref this.gamePresentActive) == Environment.CurrentManagedThreadId &&
-            (flags & DXGI.DXGI_PRESENT_TEST) == 0 && route != null && this.MatchesDisplayRoute(route, swapChain))
+            (flags & DXGI.DXGI_PRESENT_TEST) == 0 && this.MatchesDisplayRoute(route, swapChain))
         {
             // A contended draw can still supply the native result for this game call.
             target = FrameTimingTarget.Display;
@@ -866,35 +852,9 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
             admission.End(readiness.Outcome, target);
             admission = default;
 
-            if (readiness.Backend is not { } activeBackend)
-                return readiness.Outcome;
-
-            if (activeBackend is Dx11Win32Backend { IsGameBackend: true } game)
-                return this.DrawDisplayPublication(game, timing);
-
-            this.CumulativePresentCalls++;
-            timing.RecordPoint(FrameTimingSpan.MainReadyAttempt, FrameTimingTarget.Display);
-
-            using (var before = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.MainPreQueue), target))
-            {
-                this.PreImGuiRender();
-                before.End();
-            }
-
-            if (!activeBackend.IsRenderingTerminated)
-            {
-                this.UpdateGameViewportFlags();
-            }
-
-            var outcome = activeBackend.Render(timing);
-
-            using (var after = new FrameTimingSpanScope(timing.Begin(FrameTimingSpan.MainPostQueue), target))
-            {
-                this.PostImGuiRender();
-                after.End();
-            }
-
-            return outcome;
+            return readiness.Backend is { } activeBackend
+                       ? this.DrawDisplayPublication(activeBackend, timing)
+                       : readiness.Outcome;
         }
         finally
         {
@@ -924,18 +884,6 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         var r = this.backend?.ProcessWndProcW(args.Hwnd, args.Message, args.WParam, args.LParam);
         if (r is not null)
             args.SuppressWithValue(r.Value);
-    }
-
-    private void PreImGuiRender()
-    {
-        while (this.runBeforeImGuiRender.TryDequeue(out var action))
-            action.InvokeSafely();
-    }
-
-    private void PostImGuiRender()
-    {
-        while (this.runAfterImGuiRender.TryDequeue(out var action))
-            action.InvokeSafely();
     }
 
     private void PostImGuiCopy()

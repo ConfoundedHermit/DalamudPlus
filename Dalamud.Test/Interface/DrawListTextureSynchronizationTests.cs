@@ -14,6 +14,7 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
 using Dalamud.IoC.Internal;
 using Dalamud.Utility;
+using Dalamud.Utility.Timing;
 
 using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
@@ -153,7 +154,7 @@ public class DrawListTextureSynchronizationTests
 
         Assert.Equal(1, draw.ClearCalls);
         Assert.Equal(new Vector4(0.1f, 0.2f, 0.3f, 0.4f), draw.LastClearColor);
-        RunOnThread(() => Assert.Throws<NullReferenceException>(() => presentation.Present()));
+        RunOnThread(() => Assert.Equal(FrameTimingOutcome.MissingSnapshot, presentation.Present()));
         Assert.Equal(1, queuedCalls);
         Assert.Empty(presentation.BeforeRender);
     }
@@ -209,7 +210,7 @@ public class DrawListTextureSynchronizationTests
             }
         });
 
-        RunOnThread(() => Assert.Throws<NullReferenceException>(() => presentation.Present()));
+        RunOnThread(() => Assert.Equal(FrameTimingOutcome.MissingSnapshot, presentation.Present()));
         Assert.True(main.Join(WorkerTimeout), "The main thread draw did not finish after presentation released admission.");
         queueFailure?.Throw();
         drawFailure?.Throw();

@@ -404,7 +404,6 @@ public partial class SecondaryViewportPresentationTests
         private readonly SceneService<InterfaceManager> manager;
         private readonly ViewportTextureFixture textures;
         private readonly Lock render = new();
-        private readonly Action drain;
         private readonly Action postCopy;
 
         public AutomaticViewportFixture(CancellationToken token = default, bool automatic = true)
@@ -432,7 +431,6 @@ public partial class SecondaryViewportPresentationTests
             SetField(manager, "frameRetireActions", new List<InterfaceManager.Retirement>());
             SetField(manager, "pendingRetireQueue", new ConcurrentQueue<InterfaceManager.Retirement>());
             this.manager = new(manager);
-            this.drain = typeof(InterfaceManager).GetMethod("PostImGuiRender", PrivateInstance)!.CreateDelegate<Action>(manager);
             this.postCopy = typeof(InterfaceManager).GetMethod("PostImGuiCopy", PrivateInstance)!.CreateDelegate<Action>(manager);
 
             this.textures = new(ReadComPointer(this.scene.Backend.Renderer, "device"), manager);
@@ -456,7 +454,7 @@ public partial class SecondaryViewportPresentationTests
             Assert.True(SpinWait.SpinUntil(() => this.before.Count == count, Limit));
             using var framework = ThreadSafety.EnterFramework();
             using var render = this.render.EnterScope();
-            typeof(InterfaceManager).GetMethod("PreImGuiRender", PrivateInstance)!.CreateDelegate<Action>(this.Manager)();
+            PresentationTestFixture.Drain(this.before);
         }
 
         public void Tick() => this.scheduler.Run();
@@ -470,7 +468,7 @@ public partial class SecondaryViewportPresentationTests
             this.scene.Backend.Render();
             if (!failAlphaRemoval)
             {
-                this.drain();
+                PresentationTestFixture.Drain(this.after);
                 return;
             }
 
@@ -481,7 +479,7 @@ public partial class SecondaryViewportPresentationTests
             try
             {
                 write(drawer, 0);
-                this.drain();
+                PresentationTestFixture.Drain(this.after);
                 bindings.AssertRestored();
             }
             finally

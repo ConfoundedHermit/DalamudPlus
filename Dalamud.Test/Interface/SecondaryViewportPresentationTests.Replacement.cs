@@ -131,6 +131,7 @@ public partial class SecondaryViewportPresentationTests
             backend.BuildUi += DrawImage;
             Assert.Equal(FrameTimingOutcome.Completed, backend.Step(default));
             Assert.Equal(color, fixture.RenderPixel(Vector4.Zero));
+            Assert.True(backend.TryReadViewportBackBuffer(ImGui.GetMainViewport().ID, buffer => AssertDeviceChildOwner(buffer, backend)));
         }
         finally
         {

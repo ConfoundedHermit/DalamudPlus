@@ -1,9 +1,7 @@
 using System;
 using System.Collections.Concurrent;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
-using Dalamud.Configuration.Internal;
 using Dalamud.Utility.Timing;
 
 using Serilog;
@@ -25,26 +23,16 @@ public partial class SecondaryViewportPresentationTests
     {
         RunOnOwner(() =>
         {
-            using var fixture = new BackendFixture();
-            using var hooks = new InterfaceShutdownTests.ShutdownFixture();
-            using var presentation = new PresentationTestFixture(manager: hooks.Manager);
-            var backend = fixture.Backend;
-            var device = ReadComPointer(backend.Renderer, "device");
-            Marshal.AddRef(device);
-            PointerWriter(backend.GetType(), "device")(backend, device);
-            var configuration = (DalamudConfiguration)RuntimeHelpers.GetUninitializedObject(typeof(DalamudConfiguration));
-            configuration.IsDisableViewport = true;
-            SetField(hooks.Manager, "dalamudConfiguration", configuration);
-            SetField(hooks.Manager, "backend", backend);
-            SetField(hooks.Manager, "runAfterImGuiRender", new ConcurrentQueue<Action>());
-
+            using var target = new GameTargetFixture();
+            using var presentation = new PresentationTestFixture();
+            using var route = new GameRouteFixture(target);
+            var backend = target.Backend;
+            var device = target.Device;
             var calls = 0;
-            void Install(int status, Action? original = null) => hooks.InstallHook(
-                "dxgiSwapChainPresentHook", "dxgiSwapChainPresentFallback",
-                original ?? (() => calls++), () => Assert.Fail("Unexpected fallback."), status);
-            var present = hooks.BindDetour<Func<nint, uint, uint, int>>("DxgiSwapChainPresentDetour");
-            Install(0);
-            Assert.Equal(0, present(presentation.SwapChain, 0, 0));
+            var present = route.InstallDisplayPresent(0, presentation.SwapChain, () => calls++);
+            route.BeforeNative += () => Assert.Equal(0, present(presentation.SwapChain, 0, 0));
+            route.Present();
+            Assert.Equal(1, route.Manager.CumulativePresentCalls);
             using (backend.BeginResize())
                 Assert.Equal(0, present(presentation.SwapChain, 0, 0));
 
@@ -52,10 +40,10 @@ public partial class SecondaryViewportPresentationTests
             backend.ReportDeviceFailure(DXGI.DXGI_ERROR_DEVICE_REMOVED);
             Assert.Equal(0, present(presentation.SwapChain, 0, DXGI.DXGI_PRESENT_TEST));
             Assert.Equal(0, present(presentation.ForeignSwapChain, 0, 0));
-            Install(DXGI.DXGI_STATUS_OCCLUDED);
+            route.SetDisplayPresentResult(DXGI.DXGI_STATUS_OCCLUDED, () => calls++);
             Assert.Equal(DXGI.DXGI_STATUS_OCCLUDED, present(presentation.SwapChain, 0, 0));
             var error = new InvalidOperationException();
-            Install(0, () => throw error);
+            route.SetDisplayPresentResult(0, () => throw error);
             Assert.Same(error, Assert.Throws<InvalidOperationException>(() => present(presentation.SwapChain, 0, 0)));
             Assert.Equal(0, presentation.GetDeviceCalls);
 
@@ -70,7 +58,7 @@ public partial class SecondaryViewportPresentationTests
             if (deviceAvailable)
                 Marshal.WriteIntPtr(Marshal.ReadIntPtr(presentation.SwapChain), 7 * nint.Size, Marshal.GetFunctionPointerForDelegate(getDevice));
 
-            Install(0);
+            route.SetDisplayPresentResult(0, () => calls++);
             var log = new PresentObservationLog();
             using var capture = new LoggerConfiguration().WriteTo.Sink(log).CreateLogger();
             var previous = Log.Logger;

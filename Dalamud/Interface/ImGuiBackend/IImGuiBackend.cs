@@ -63,25 +63,6 @@ internal interface IImGuiBackend : IDisposable
     /// <returns>Whether the step published a snapshot or was suspended by resize or device loss.</returns>
     FrameTimingOutcome Step(FrameTimingProbe probe);
 
-    /// <summary>Renders the latest main snapshot.</summary>
-    /// <remarks>
-    /// May run repeatedly on presentation threads without invoking <see cref="BuildUi"/>. Skips rendering during resize
-    /// and until a complete capture built after that resize is available.
-    /// </remarks>
-    void Render();
-
-    /// <inheritdoc cref="Render()"/>
-    /// <param name="probe">The presentation callback timing probe.</param>
-    /// <returns>
-    /// The replay outcome. The default implementation reports <see cref="FrameTimingOutcome.Completed"/>
-    /// when <see cref="Render()"/> returns normally.
-    /// </returns>
-    FrameTimingOutcome Render(FrameTimingProbe probe)
-    {
-        this.Render();
-        return FrameTimingOutcome.Completed;
-    }
-
     /// <summary>Reads a viewport's back buffer while excluding renderer mutations and swap-chain reallocation.</summary>
     /// <remarks>
     /// Call within the serialized presentation transaction, which protects live ImGui viewport metadata.

@@ -7,8 +7,6 @@ namespace Dalamud.Interface.Internal;
 /// <summary>Helper for dealing with swap chains.</summary>
 internal static unsafe class SwapChainHelper
 {
-    private static IDXGISwapChain* foundGameDisplaySwapChain;
-
     /// <summary>Describes how to hook <see cref="IDXGISwapChain"/> methods.</summary>
     public enum HookMode
     {
@@ -19,23 +17,7 @@ internal static unsafe class SwapChainHelper
         VTable,
     }
 
-    /// <summary>Gets the selected display interface, borrowed from the active display hook owner.</summary>
-    public static IDXGISwapChain* GameDisplaySwapChain => foundGameDisplaySwapChain;
-
-    /// <summary>Matches the selected interface exactly. Secondary chains can share the game's HWND.</summary>
-    /// <param name="chain">The caller's chain.</param>
-    /// <returns>True for the current display interface only.</returns>
-    public static bool IsGameDeviceSwapChain(IDXGISwapChain* chain) =>
-        chain != null && chain == foundGameDisplaySwapChain;
-
-    /// <summary>Stops borrowing the optional display route.</summary>
-    public static void ResetGameDisplaySwapChain() => foundGameDisplaySwapChain = null;
-
-    /// <summary>Publishes only a fully installed, independently retained display route.</summary>
-    /// <param name="chain">The display interface borrowed from the active hook installation.</param>
-    internal static void SetGameDisplaySwapChain(nint chain) => foundGameDisplaySwapChain = (IDXGISwapChain*)chain;
-
-    /// <summary>Reads the kernel chain without relying on the display hook cache.</summary>
+    /// <summary>Reads the kernel chain independently of display hook selection.</summary>
     /// <returns>The current kernel chain, even when its display chain or texture is missing.</returns>
     internal static nint GetResizingChain()
     {

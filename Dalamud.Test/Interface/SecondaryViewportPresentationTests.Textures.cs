@@ -62,7 +62,6 @@ public partial class SecondaryViewportPresentationTests
             SetField(manager, "backend", backend);
             SetField(manager, "renderDalamudLock", renderLock);
             SetField(manager, "runBeforeImGuiRender", requests);
-            var drain = typeof(InterfaceManager).GetMethod("PreImGuiRender", PrivateInstance)!.CreateDelegate<Action>(manager);
             using var textures = new ViewportTextureFixture(ReadComPointer(backend.Renderer, "device"), manager);
             var source = textures.CreateSource();
             using var bindings = new TextureBindings(fixture, textures.Textures.SimpleDrawer);
@@ -94,7 +93,7 @@ public partial class SecondaryViewportPresentationTests
                             break;
                         Assert.Single(requests);
                         using (renderLock.EnterScope())
-                            drain();
+                            PresentationTestFixture.Drain(requests);
                     }
                 }
                 else

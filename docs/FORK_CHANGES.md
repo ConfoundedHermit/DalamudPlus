@@ -19,7 +19,9 @@ Custom draw callbacks run directly during the main draw by default on every rout
 
 For a Debug comparison on the same route, set `DALAMUD_FORCE_GAME_THREAD_CALLBACK_CAPTURE=1` before launch. [Dx11Renderer](../Dalamud/Interface/ImGuiBackend/Renderers/Dx11Renderer.Callbacks.cs) then runs eligible callbacks during Step and composites the captured pixels during the main draw. Live blur commands split the stream in order. Capture falls back to direct drawing if the frame needs more than four layers, layer preparation fails or geometry upload fails. Release ignores the variable. Renderer tests can select capture in either build.
 
-Eligible secondary viewports draw and present once per Step on their game/window-owning thread, before the native presentation handoff.
+Eligible secondary viewports draw and present once per Step on their game/window-owning thread, before the native presentation handoff. Repeated setup, draw or Present failures delay retries for the affected window by up to 16 frames. A successful Present resets the delay.
+
+Renderer resource setup retries the first three failures on the next eligible Step. Further failures double the retry interval up to 16 Steps. Successful setup resets the interval. Resize and device loss checks run before the delay applies.
 
 `RunBeforeImGuiRender` and `RunAfterImGuiRender` now bracket main snapshot replay on the presentation thread, after secondary presentation. `CumulativePresentCalls` counts admitted attempts after readiness checks and before queued work.
 
@@ -66,7 +68,7 @@ The texture/font changes apply this timing throughout rendering:
 - [ImGuiHelpers](../Dalamud/Interface/Utility/ImGuiHelpers.cs) queues blur-payload return when recording commands, replacing return on first replay. `BlurCallbackDataPool` rents/returns pooled slots atomically.
 - [DrawListTextureWrap](../Dalamud/Interface/Textures/TextureWraps/Internal/DrawListTextureWrap.cs), [ViewportTextureWrap](../Dalamud/Interface/Textures/TextureWraps/Internal/ViewportTextureWrap.cs), and debug-preview eviction retain exact replaced COM references in cleanup closures. Replacement allocation completes before old ownership transfers.
 - Offscreen draw-list drawing holds the framework guard across state capture, clearing, rendering, alpha conversion, and restoration, including empty-data paths.
-- Viewport capture reads the effective main display chain or resolves a secondary viewport's managed renderer handle under graphics/snapshot exclusion, replacing the assumed raw renderer-user-data layout. Resize suspension retries capture, including one-shot requests.
+- Viewport capture reads the current game texture or resolves a secondary viewport's managed renderer handle under graphics and snapshot exclusion. Resize suspension retries capture, including one-shot requests.
 - Texture tracking and capture task completion execute outside backend graphics locks.
 - [TextureManager](../Dalamud/Interface/Textures/Internal/TextureManager.cs) runs `RunDuringPresent` inline only when the caller owns the interface render lock; other callers queue work.
 - `ITextureProvider.CreateFromTexFile(TexFile)` directly converts/creates on the calling thread without loader throttling, replacing blocking on the asynchronous loader's result.
@@ -86,7 +88,7 @@ Callback capture and overlay replay now restore the exact viewport and scissor r
 
 [SwapChainInspection](../Dalamud/Interface/Internal/Unwrapper/SwapChainInspection.cs) retains the live game chain and requires a single module to own all three `IUnknown` methods. [NvPresentDetector](../Dalamud/Interface/Internal/Unwrapper/NvPresentDetector.cs) matches that module's filename against `NvPresent64.dll`. Inspection stops there before querying the wrapper or inspecting its display methods. This identifies participation and cannot establish the driver's Smooth Motion setting.
 
-Verified ReShade proxies expose the underlying interface through `QueryInterface`. Traversal rejects cycles and stops after 64 steps. Only a verified ReShade proxy above a verified system terminal can use [display hooks](../Dalamud/Interface/Internal/InterfaceManager.DisplayHooks.cs). The display cache borrows the exact interface retained by the hook owner. A shared window alone cannot select a secondary chain. Game and add-on routes install no display hooks.
+Verified ReShade proxies expose the underlying interface through `QueryInterface`. Traversal rejects cycles and stops after 64 steps. Only a verified ReShade proxy above a verified system terminal can use [display hooks](../Dalamud/Interface/Internal/InterfaceManager.DisplayHooks.cs). The active installation retains the game and display interfaces and checks their exact identities on admission. A shared window alone cannot select a secondary chain. Game and add-on routes install no display hooks.
 
 | Result | Evidence |
 | --- | --- |
@@ -105,8 +107,8 @@ New [InterfaceCallbackLifetime](../Dalamud/Interface/Internal/InterfaceCallbackL
 Interface teardown becomes asynchronous:
 
 1. Stop admission, detach handlers, and disable interception on the framework thread, retaining hooks/trampolines for running callbacks.
-2. Revoke event admission and clear the cached display identity. Drain native continuations and the selected route's callbacks off-thread, outside graphics and framework guards, before releasing their resources.
-3. Return graphics/window teardown to the framework thread; dispose font resources, backend/contexts and secondary windows, release display-chain ownership, and drain retirement queues.
+2. Revoke event admission and detach the active display hooks. Drain native continuations and the selected route's callbacks off-thread, outside graphics and framework guards, before releasing the retained interfaces.
+3. Return graphics and window teardown to the framework thread. Dispose font resources, the backend, its contexts and secondary windows, then drain retirement queues.
 
 Scene-setup failure uses the same hook cleanup before releasing the chain, without synchronously waiting inside the failing setup callback.
 

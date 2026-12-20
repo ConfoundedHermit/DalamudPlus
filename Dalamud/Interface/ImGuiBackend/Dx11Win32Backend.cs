@@ -467,6 +467,12 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
         this.enableMultithreadProtection = requested;
     }
 
+    /// <summary>Checks for a shared multithread guard even if middleware wraps the device or context.</summary>
+    /// <param name="gate">The guard acquired from the texture's immediate context.</param>
+    /// <returns>Whether the operation holds this backend's guard.</returns>
+    internal bool UsesMultithreadGuard(ID3D11Multithread* gate) =>
+        gate != null && gate == this.deviceMultithread.Get();
+
     /// <summary>Applies the current policy while holding this device's multithread guard.</summary>
     internal void ApplyMultithreadProtection()
     {

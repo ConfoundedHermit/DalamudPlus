@@ -31,6 +31,9 @@ public partial class SecondaryViewportPresentationTests
     private delegate void UploadImage(nint context, nint resource, uint index, nint box, nint data, uint pitch, uint depth);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CreateMipView(nint device, nint texture, in D3D11_SHADER_RESOURCE_VIEW_DESC desc, out nint view);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void CopyReadbackImage(nint context, nint destination, uint index, uint x, uint y, uint z, nint source, uint sourceIndex, nint box);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -92,6 +95,31 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(0x80634221u, BitConverter.ToUInt32(image.RawData));
             Assert.Equal(0x0098BADCu, BitConverter.ToUInt32(image.RawData, 4));
         }
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    public void ModifiedReadbackUsesTheMostDetailedTextureMipEvenWhenTheViewOmitsIt(uint firstMip)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            var manager = CreateReadbackManager(out var renderLock, out _);
+            using var textures = new ViewportTextureFixture(target.Device, manager);
+            using var source = CreateMipSource(target.Device, target.Context, firstMip);
+            using var scope = renderLock.EnterScope();
+            var provider = textures.Textures;
+            var original = provider.GetRawImageAsync(source, leaveWrapOpen: true).GetAwaiter().GetResult();
+            Assert.Equal(0x80634221u, BitConverter.ToUInt32(original.RawData));
+            foreach (var width in new[] { 2, 1 })
+            {
+                var args = new TextureModificationArgs { MakeOpaque = true, NewWidth = width };
+                var result = provider.GetRawImageAsync(source, args, leaveWrapOpen: true).GetAwaiter().GetResult();
+                Assert.Equal(width, result.Specification.Width);
+                Assert.Equal(0xFF634221u, BitConverter.ToUInt32(result.RawData));
+            }
+        });
     }
 
     [Fact]
@@ -463,13 +491,15 @@ public partial class SecondaryViewportPresentationTests
         return manager;
     }
 
-    private static ReadbackSource CreateArraySource(nint device, nint context)
+    private static ReadbackSource CreateArraySource(nint device, nint context) => CreateMipSource(device, context, null);
+
+    private static ReadbackSource CreateMipSource(nint device, nint context, uint? firstMip)
     {
         var desc = new D3D11_TEXTURE2D_DESC
         {
             Width = 2,
             Height = 1,
-            ArraySize = 2,
+            ArraySize = firstMip.HasValue ? 1u : 2u,
             MipLevels = 2,
             Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
             SampleDesc = new(1, 0),
@@ -480,9 +510,24 @@ public partial class SecondaryViewportPresentationTests
         {
             var upload = ComMethod<UploadImage>(context, 48);
             uint[] pixels = [0x80634221u, 0x0098BADCu, 0xFF010203u, 0xFF040506u, 0xFF070809u, 0xFF070809u];
+            if (firstMip.HasValue)
+                pixels[1] = pixels[0]; // Downscaling mip 0 must preserve its solid color.
             using var pin = pixels.AsMemory().Pin();
             upload(context, texture, 0, 0, Marshal.UnsafeAddrOfPinnedArrayElement(pixels, 0), 8, 8);
             upload(context, texture, 1, 0, Marshal.UnsafeAddrOfPinnedArrayElement(pixels, 2), 4, 4);
+            if (firstMip is { } mip)
+            {
+                var srv = new D3D11_SHADER_RESOURCE_VIEW_DESC
+                {
+                    Format = desc.Format,
+                    ViewDimension = D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D,
+                };
+                srv.Texture2D.MostDetailedMip = mip;
+                srv.Texture2D.MipLevels = desc.MipLevels - mip;
+                Marshal.ThrowExceptionForHR(ComMethod<CreateMipView>(device, 7)(device, texture, srv, out var mipView));
+                return new(mipView);
+            }
+
             upload(context, texture, 2, 0, Marshal.UnsafeAddrOfPinnedArrayElement(pixels, 3), 8, 8);
             upload(context, texture, 3, 0, Marshal.UnsafeAddrOfPinnedArrayElement(pixels, 5), 4, 4);
             Marshal.ThrowExceptionForHR(ComMethod<PipelineState.CreateViewCallback>(device, 7)(device, texture, 0, out var view));

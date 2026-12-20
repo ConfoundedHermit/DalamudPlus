@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Internal;
@@ -81,6 +82,79 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(expected, backend.MultithreadProtected);
             Assert.Equal(expected, backend.GetType().GetField("restoreMultithreadProtection", PrivateInstance)!.GetValue(backend));
             Assert.Equal(clear ? 0x8000ff00u : 0xc00055aau, offscreen.ReadPixel(20, 20));
+        });
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+#if DEBUG
+    [InlineData(true, true)]
+#endif
+    public void ConversionAndReadbackEachReassertRequestedProtectionAfterExternalRestore(bool request, bool bypass)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            var backend = target.Backend;
+            var manager = CreateReadbackManager(out var renderLock, out var queue);
+            SetField(manager, "backend", backend);
+            using var textures = new ViewportTextureFixture(target.Device, manager);
+#if DEBUG
+            SetField(backend, "bypassMultithreadProtection", bypass);
+#endif
+            backend.SetMultithreadProtectionRequest(request);
+            var gate = ReadComPointer(backend, "deviceMultithread");
+            var set = ComMethod<SetProtection>(gate, 5);
+            var read = textures.Textures.GetRawImageAsync(textures.CreateSource(), new() { MakeOpaque = true }, leaveWrapOpen: true);
+
+            // Conversion and staging are separate queue entries. Simulate middleware restoring
+            // protection before each, without a main draw that could mask a missing reassertion.
+            for (var pass = 0; pass < 2; pass++)
+            {
+                Assert.True(SpinWait.SpinUntil(() => !queue.IsEmpty || read.IsCompleted, Limit));
+                Assert.True(queue.TryDequeue(out var execute));
+                set(gate, 0);
+                Assert.False(backend.MultithreadProtected);
+                using (renderLock.EnterScope())
+                    execute();
+                Assert.Equal(request && !bypass, backend.MultithreadProtected);
+            }
+
+            var result = read.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Equal(0xff634221u, BitConverter.ToUInt32(result.RawData));
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeReadbackOnlyReassertsProtectionForTheProxyBackendsGuard(bool foreign)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture(protection: true);
+            using var other = foreign ? new GameTargetFixture(createBackend: false) : null;
+            using var proxy = new BackendConstructionTests.NativeComObject(40);
+            var backend = target.Backend;
+            var manager = CreateReadbackManager(out var renderLock, out _);
+            SetField(manager, "backend", backend);
+            using var textures = new ViewportTextureFixture(other?.Device ?? target.Device, manager);
+            var source = textures.CreateSource();
+            var gate = ReadComPointer(backend, "deviceMultithread");
+            var writeDevice = PointerWriter(backend.GetType(), "device");
+            try
+            {
+                writeDevice(backend, proxy.Address);
+                ComMethod<SetProtection>(gate, 5)(gate, 0);
+                using (renderLock.EnterScope())
+                    Assert.Equal(0x80634221u, textures.ReadPixel(source));
+                Assert.Equal(!foreign, backend.MultithreadProtected);
+            }
+            finally
+            {
+                writeDevice(backend, target.Device);
+            }
         });
     }
 

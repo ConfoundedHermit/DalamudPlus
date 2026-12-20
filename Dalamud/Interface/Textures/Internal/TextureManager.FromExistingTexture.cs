@@ -293,7 +293,7 @@ internal sealed partial class TextureManager
                 var desc = source.Desc;
                 var images = new (RawImageSpecification Specification, byte[] RawData)[desc.ArraySize * desc.MipLevels];
                 using var texture = source.NewTexRef();
-                ReadImages(source, texture, images, cancellationToken);
+                this.ReadImages(source, texture, images, cancellationToken);
                 return ((int)desc.MipLevels, images);
             },
             cancellationToken).ConfigureAwait(false);
@@ -305,7 +305,7 @@ internal sealed partial class TextureManager
             throw new NotSupportedException("Texture conversion and readback require a single-sample texture.");
     }
 
-    private static unsafe void ReadImages(
+    private unsafe void ReadImages(
         in WrapAux source,
         ComPtr<ID3D11Texture2D> texture,
         Span<(RawImageSpecification Specification, byte[] RawData)> images,
@@ -318,6 +318,7 @@ internal sealed partial class TextureManager
         _ = context.As(&multithread);
         using var guard = new D3D11GraphicsContext.DeviceGuard(multithread.Get());
         cancellationToken.ThrowIfCancellationRequested();
+        this.ApplyTextureDeviceProtection(device.Get(), multithread.Get());
 
         var desc = texture.GetDesc();
         var single = images.Length == 1;
@@ -376,7 +377,7 @@ internal sealed partial class TextureManager
         readback.End(count: images.Length);
     }
 
-    private static unsafe void DrawSourceTextureToTarget(
+    private unsafe void DrawSourceTextureToTarget(
         in WrapAux source,
         TextureModificationArgs args,
         SimpleDrawerImpl simpleDrawer,
@@ -384,6 +385,7 @@ internal sealed partial class TextureManager
     {
         var graphics = simpleDrawer.GetGraphicsContext(source.DevPtr, source.CtxPtr);
         using var deviceGuard = graphics.Lock();
+        this.ApplyTextureDeviceProtection(graphics.Device);
         using var rtv = default(ComPtr<ID3D11RenderTargetView>);
         var rtvDesc = new D3D11_RENDER_TARGET_VIEW_DESC(target, D3D11_RTV_DIMENSION.D3D11_RTV_DIMENSION_TEXTURE2D);
         graphics.Device->CreateRenderTargetView((ID3D11Resource*)target.Get(), &rtvDesc, rtv.GetAddressOf()).ThrowOnError();
@@ -408,6 +410,14 @@ internal sealed partial class TextureManager
             graphics.Device->CreateTexture2D(&desc, null, image.GetAddressOf()).ThrowOnError();
             graphics.Device->CreateShaderResourceView(
                 (ID3D11Resource*)image.Get(), null, imageView.GetAddressOf()).ThrowOnError();
+        }
+        else if (view.Texture2D.MostDetailedMip != 0)
+        {
+            // The sampler uses LOD 0 relative to the view. Match direct readback even
+            // when the supplied view starts at a less detailed mip of the texture.
+            view.Texture2D.MostDetailedMip = 0;
+            view.Texture2D.MipLevels = 1;
+            graphics.Device->CreateShaderResourceView(source.ResPtr, &view, imageView.GetAddressOf()).ThrowOnError();
         }
 
         using var backup = graphics.Backup();
@@ -438,7 +448,7 @@ internal sealed partial class TextureManager
             () =>
             {
                 (RawImageSpecification Specification, byte[] RawData) image = default;
-                ReadImages(wrapAux, texture, new(ref image), cancellationToken);
+                this.ReadImages(wrapAux, texture, new(ref image), cancellationToken);
                 return image;
             },
             cancellationToken).ConfigureAwait(false);
@@ -453,7 +463,7 @@ internal sealed partial class TextureManager
         CheckSampleCount(source.Desc);
         using var target = this.CreateConversionTarget(source, args, cancellationToken);
         await this.RunDuringPresent(
-            () => DrawSourceTextureToTarget(source, args, this.SimpleDrawer, target),
+            () => this.DrawSourceTextureToTarget(source, args, this.SimpleDrawer, target),
             cancellationToken).ConfigureAwait(false);
         return new(target);
     }

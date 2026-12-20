@@ -367,8 +367,7 @@ internal sealed partial class TextureManager
     /// <returns>The backend owning this device, if any, for reporting subsequent failures.</returns>
     internal unsafe Dx11Win32Backend? CheckOffscreenDevice(ID3D11Device* device)
     {
-        var backend = this.interfaceManager.Backend is Dx11Win32Backend dx11 && dx11.Device == device ? dx11 : null;
-        backend?.ApplyMultithreadProtection();
+        var backend = this.ApplyTextureDeviceProtection(device);
         var reason = device->GetDeviceRemovedReason();
         if (reason.FAILED)
             backend?.ReportDeviceFailure((int)reason);
@@ -465,6 +464,18 @@ internal sealed partial class TextureManager
     }
 
     private void ReleaseUnmanagedResources() => this.device.Reset();
+
+    // Middleware may restore protection before the pre-render queue runs. Apply our policy
+    // after entering the device guard, leaving unrelated plugin devices untouched.
+    private unsafe Dx11Win32Backend? ApplyTextureDeviceProtection(ID3D11Device* device, ID3D11Multithread* gate = null)
+    {
+        if (this.interfaceManager.Backend is not Dx11Win32Backend backend ||
+            (backend.Device != device && !backend.UsesMultithreadGuard(gate)))
+            return null;
+
+        backend.ApplyMultithreadProtection();
+        return backend;
+    }
 
     private Task<IDalamudTextureWrap> LoadStreamAsync(
         Stream stream,

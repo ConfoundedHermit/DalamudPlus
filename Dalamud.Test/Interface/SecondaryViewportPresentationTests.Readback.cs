@@ -29,6 +29,15 @@ public partial class SecondaryViewportPresentationTests
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void UploadImage(nint context, nint resource, uint index, nint box, nint data, uint pitch, uint depth);
 
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void CopyReadbackImage(nint context, nint destination, uint index, uint x, uint y, uint z, nint source, uint sourceIndex, nint box);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void CopyReadbackResource(nint context, nint destination, nint source);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GetReadbackPredicate(nint context, out nint predicate, out int value);
+
     [Fact]
     public void ArrayReadbackUsesOnlyTheFirstImageForDirectAndModifiedReadsAndMapsAllImagesInOrder()
     {
@@ -85,9 +94,11 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void ReadbackUnmapsExactlyTheSuccessfulSubresourcesOnFailureOrCancellation(bool cancel)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ReadbackUnmapsExactlyTheSuccessfulSubresourcesOnFailureOrCancellation(bool cancel, bool staged)
     {
         var token = TestContext.Current.CancellationToken;
         var manager = CreateReadbackManager(out var renderLock, out _);
@@ -100,9 +111,13 @@ public partial class SecondaryViewportPresentationTests
         using var view = new NativeComObject(8);
         using var texture = new NativeComObject(11);
         using var device = new NativeComObject(41);
-        using var context = new NativeComObject(16);
+        using var context = new NativeComObject(87);
+        using var staging = new NativeComObject(3);
         using var gate = new NativeComObject(7);
         using var cancellation = new CancellationTokenSource();
+        var readable = staged ? staging.Address : texture.Address;
+        var layouts = new List<(uint Mips, uint Slices)>();
+        var copies = new List<string>();
         var samples = 4u;
         var attempts = new List<uint>();
         var unmaps = new List<uint>();
@@ -123,14 +138,38 @@ public partial class SecondaryViewportPresentationTests
             ArraySize = 2,
             SampleDesc = new(samples, 0),
             Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
-            CPUAccessFlags = (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ,
+            CPUAccessFlags = staged ? 0u : (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ,
+        }));
+        device.SetCallback(5, new PipelineState.CreateTextureCallback((nint _, ref D3D11_TEXTURE2D_DESC desc, nint data, out nint result) =>
+        {
+            invalid |= entered != left + 1 || data != 0 || desc.Width != 2 || desc.Height != 1 ||
+                       desc.Usage != D3D11_USAGE.D3D11_USAGE_STAGING || desc.CPUAccessFlags != (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ;
+            layouts.Add((desc.MipLevels, desc.ArraySize));
+            result = staging.Acquire();
+            return 0;
         }));
         device.SetCallback(40, new GetOffscreenResource((nint _, out nint value) => value = context.Acquire()));
         context.SetCallback(0, Query(gate));
         gate.SetMultithreadCallbacks(() => entered++, () => left++, _ => true, () => true);
+        context.SetCallback(86, new GetReadbackPredicate((nint _, out nint predicate, out int value) =>
+        {
+            predicate = 0;
+            value = 0;
+        }));
+        context.SetCallback(46, new CopyReadbackImage((_, dst, index, x, y, z, src, sourceIndex, box) =>
+        {
+            invalid |= entered != left + 1 || dst != staging.Address || src != texture.Address ||
+                       index != 0 || sourceIndex != 0 || x != 0 || y != 0 || z != 0 || box != 0;
+            copies.Add("first");
+        }));
+        context.SetCallback(47, new CopyReadbackResource((_, dst, src) =>
+        {
+            invalid |= entered != left + 1 || dst != staging.Address || src != texture.Address;
+            copies.Add("all");
+        }));
         context.SetCallback(14, new MapTexel((nint _, nint resource, uint index, D3D11_MAP type, uint _, out D3D11_MAPPED_SUBRESOURCE mapped) =>
         {
-            invalid |= entered != left + 1 || resource != texture.Address || type != D3D11_MAP.D3D11_MAP_READ;
+            invalid |= entered != left + 1 || resource != readable || type != D3D11_MAP.D3D11_MAP_READ;
             attempts.Add(index);
             mapped = new() { RowPitch = 8, DepthPitch = 8 };
             if (interrupt && index == 2)
@@ -145,7 +184,7 @@ public partial class SecondaryViewportPresentationTests
         }));
         context.SetCallback(15, new UnmapTexel((_, resource, index) =>
         {
-            invalid |= entered != left + 1 || resource != texture.Address;
+            invalid |= entered != left + 1 || resource != readable;
             unmaps.Add(index);
         }));
 
@@ -165,6 +204,7 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(new uint[] { 0, 1, 2 }, attempts);
             Assert.Equal(cancel ? new uint[] { 0, 1, 2 } : new uint[] { 0, 1 }, unmaps);
             Assert.Equal((1, 1), (entered, left));
+            Assert.Equal(1, staging.ReferenceCount);
             interrupt = false;
             attempts.Clear();
             unmaps.Clear();
@@ -173,10 +213,20 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(new uint[] { 0, 1, 2, 3 }, attempts);
             Assert.Equal(attempts, unmaps);
             Assert.Equal((2, 2), (entered, left));
+
+            // Pixels alone cannot distinguish a one-image staging copy from copying the whole array.
+            attempts.Clear();
+            unmaps.Clear();
+            textures.GetRawImageAsync(source, default, true, token).GetAwaiter().GetResult();
+            Assert.Equal(0u, Assert.Single(attempts));
+            Assert.Equal(attempts, unmaps);
+            Assert.Equal((3, 3), (entered, left));
+            Assert.Equal<(uint, uint)>(staged ? [(2, 2), (2, 2), (1, 1)] : [], layouts);
+            Assert.Equal<string>(staged ? ["all", "all", "first"] : [], copies);
             Assert.False(invalid);
         }
 
-        Assert.All(new[] { view, texture, device, context, gate }, resource => Assert.Equal(1, resource.ReferenceCount));
+        Assert.All(new[] { view, texture, device, context, gate, staging }, resource => Assert.Equal(1, resource.ReferenceCount));
         GC.KeepAlive(data);
 
         static GetDeviceCallback Query(NativeComObject resource) => (nint _, nint _, out nint value) =>

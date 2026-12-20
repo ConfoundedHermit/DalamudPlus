@@ -18,7 +18,9 @@ public partial class SecondaryViewportPresentationTests
     [Theory]
     [InlineData(false, false, false)]
     [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
     [InlineData(false, true, true)]
+    [InlineData(true, false, false)]
     [InlineData(true, false, true)]
     public void CallbackResetResumesTheCurrentPassOnItsOwnTarget(bool capture, bool secondary, bool reset)
     {
@@ -220,10 +222,18 @@ public partial class SecondaryViewportPresentationTests
                 predicate.Bind();
                 var task = route.Manager.RunBeforeImGuiRender(() =>
                 {
-                    var read = textures.Textures.GetRawImageAsync(source, new() { MakeOpaque = true }, leaveWrapOpen: true);
-                    Assert.Equal(pixel | 0xff000000u, BitConverter.ToUInt32(read.WaitAsync(Limit).GetAwaiter().GetResult().RawData));
-                    predicate.AssertBound(true);
-                    source.AssertOutput(true);
+                    foreach (var opaque in new[] { false, true })
+                    {
+                        // Cropping forces conversion to unbind the UAV before sampling, even when preserving alpha.
+                        var read = textures.Textures.GetRawImageAsync(
+                            source, new() { Uv0 = new(0.25f, 0), Uv1 = new(0.75f, 1), NewWidth = 1, MakeOpaque = opaque }, leaveWrapOpen: true);
+                        var rgba = BitConverter.ToUInt32(read.WaitAsync(Limit).GetAwaiter().GetResult().RawData);
+                        Assert.Equal(opaque ? pixel | 0xff000000u : pixel, rgba);
+                        predicate.AssertBound(true);
+                        source.AssertOutput(true);
+                        AssertView(target.Context, 106, 6, counter);
+                    }
+
                     Assert.Equal(pixel, textures.ReadPixel(source));
                     var viewport = textures.Copy(target.Backend, ImGui.GetMainViewport().ID, keepTransparency: false);
                     Assert.Equal(0xff00ff00u, textures.ReadPixel(viewport));

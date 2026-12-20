@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
+using Dalamud.Bindings.ImGui;
 using Dalamud.Game;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Internal.ReShadeHandling;
@@ -78,6 +79,12 @@ public partial class SecondaryViewportPresentationTests
             var destination = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
             var stream = new ExportStream();
             var format = GUID.GUID_ContainerFormatPng;
+            // These captures reach both presentation queues on the last tick. The plugin's
+            // capture below will still be waiting for its own tick when the event is missed.
+            using var interfaceService = new SceneService<InterfaceManager>(route.Manager);
+            var viewport = ImGui.GetMainViewport().ID;
+            var beforeCopy = manager.CreateFromImGuiViewportAsync(new() { ViewportId = viewport, TakeBeforeImGuiRender = true }, null);
+            var afterCopy = manager.CreateFromImGuiViewportAsync(new() { ViewportId = viewport }, null);
             Task[] requests = [];
             var start = framework.Run(
                 () =>
@@ -92,15 +99,15 @@ public partial class SecondaryViewportPresentationTests
                         provider.SaveToStreamAsync(inputs[3], format, stream, cancellationToken: token),
                         provider.SaveToFileAsync(inputs[4], format, destination, cancellationToken: token),
                         provider.CopyToClipboardAsync(inputs[5], cancellationToken: token),
-                        provider.CreateFromImGuiViewportAsync(new() { ViewportId = 1, AutoUpdate = true }, cancellationToken: token),
+                        provider.CreateFromImGuiViewportAsync(new() { ViewportId = viewport, AutoUpdate = true }, cancellationToken: token),
                     ];
                 },
                 testToken);
             scheduler.Run();
             start.GetAwaiter().GetResult();
-            // Stop pumping the scheduler here. The viewport still needs its first tick.
+            // Stop pumping the scheduler here.
             if (!waitingForManager)
-                Assert.True(SpinWait.SpinUntil(() => before.Count == 6 || requests.Any(t => t.IsCompleted), Limit));
+                Assert.True(SpinWait.SpinUntil(() => before.Count == 7 || requests.Any(t => t.IsCompleted), Limit));
             Assert.All(requests, task => Assert.False(task.IsCompleted, task.Exception?.ToString()));
             var calls = 0;
             var early = route.Manager.RunBeforeImGuiRender(() => ++calls, testToken);
@@ -108,8 +115,9 @@ public partial class SecondaryViewportPresentationTests
             route.Present();
             Assert.Equal(ReShadeEventAdmission.Failure.Missing, events.Admission.LastStrike);
             Assert.Equal(0, calls);
-            Assert.Equal(waitingForManager ? 1 : 7, before.Count);
-            Assert.Single(after);
+            Assert.False(beforeCopy.IsCompleted || afterCopy.IsCompleted);
+            Assert.Equal(waitingForManager ? 2 : 8, before.Count);
+            Assert.Equal(2, after.Count);
 
             var cancel = Task.Run(cancelCaller ? caller.Cancel : unload.Cancel, testToken);
             cancel.WaitAsync(Limit, testToken).GetAwaiter().GetResult();
@@ -120,11 +128,13 @@ public partial class SecondaryViewportPresentationTests
             if (cancelCaller)
             {
                 Assert.False(early.IsCompleted || late.IsCompleted);
+                Assert.False(beforeCopy.IsCompleted || afterCopy.IsCompleted);
                 unload.Cancel();
                 StopService();
             }
 
             Assert.True(early.IsCanceled && late.IsCanceled);
+            Assert.True(beforeCopy.IsCanceled && afterCopy.IsCanceled);
             Assert.All(inputs, input =>
             {
                 Assert.Equal(1, input.Disposals);

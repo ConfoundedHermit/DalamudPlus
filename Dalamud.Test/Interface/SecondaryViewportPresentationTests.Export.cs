@@ -188,8 +188,10 @@ public partial class SecondaryViewportPresentationTests
         }
     }
 
-    [Fact]
-    public void ExportHoldsFactoryAcrossDisposalAndRejectsLateCodecEnumeration()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExportHoldsFactoryAcrossDisposalAndRejectsLateCodecEnumeration(bool leaveOpen)
     {
         RunOnOwner(() =>
         {
@@ -213,8 +215,10 @@ public partial class SecondaryViewportPresentationTests
             });
 
             Task save;
+            nint factory = 0;
+            var remaining = -1;
             using (fixture.RenderLock.EnterScope())
-                save = fixture.Textures.SaveToStreamAsync(source, GUID.GUID_ContainerFormatPng, stream, props);
+                save = fixture.Textures.SaveToStreamAsync(source, GUID.GUID_ContainerFormatPng, stream, props, leaveOpen, leaveOpen);
             try
             {
                 using var attached = new SceneService<InterfaceManager>(fixture.Route.Manager);
@@ -222,7 +226,15 @@ public partial class SecondaryViewportPresentationTests
                 if (save.IsCompleted)
                     save.GetAwaiter().GetResult();
                 Assert.True(pause.IsSet);
-                wic.Dispose();
+                // Hold a probe reference so we can count the encoder's lease after service disposal.
+                factory = ReadComPointer(wic, "wicFactory");
+                Marshal.AddRef(factory);
+                // Give the service its own reference to the fixture's borrowed WARP device.
+                Marshal.AddRef(ReadComPointer(fixture.Textures, "device"));
+                ((IInternalAsyncDisposableService)fixture.Textures).DisposeServiceAsync().WaitAsync(Limit).GetAwaiter().GetResult();
+                Marshal.AddRef(factory);
+                Assert.Equal(2, Marshal.Release(factory));
+                Assert.Throws<ObjectDisposedException>(() => fixture.Textures.Wic);
                 Assert.Throws<ObjectDisposedException>(() => pendingEncoder.MoveNext());
                 Assert.Throws<ObjectDisposedException>(() => pendingDecoder.MoveNext());
                 Assert.Throws<ObjectDisposedException>(() => wic.GetSupportedEncoderInfos().First());
@@ -230,13 +242,26 @@ public partial class SecondaryViewportPresentationTests
             }
             finally
             {
+                using var removed = new SceneService<TextureManager>();
                 resume.Set();
-                save.WaitAsync(Limit).GetAwaiter().GetResult();
+                try
+                {
+                    save.WaitAsync(Limit).GetAwaiter().GetResult();
+                }
+                finally
+                {
+                    if (factory != 0)
+                        remaining = Marshal.Release(factory);
+                }
             }
 
-            Assert.Equal(1, stream.Disposals);
+            Assert.Equal(0, remaining);
+            Assert.Equal(leaveOpen ? 0 : 1, stream.Disposals);
+            Assert.Equal(leaveOpen, stream.CanWrite);
             Assert.True(stream.ToArray().Length > 8);
-            source.AssertReleased(false);
+            source.AssertReleased(leaveOpen);
+            if (leaveOpen)
+                stream.Dispose();
         });
     }
 
@@ -318,12 +343,14 @@ public partial class SecondaryViewportPresentationTests
     {
         private readonly GameTargetFixture target = new();
         private readonly ViewportTextureFixture textures;
+        private readonly TextureManager.WicManager wic;
 
         public ExportFixture()
         {
             this.Route = new(this.target);
             this.textures = new(this.target.Device, this.Route.Manager);
-            SetField(this.Textures, "wicManager", new TextureManager.WicManager(this.Textures));
+            this.wic = new(this.Textures);
+            SetField(this.Textures, "wicManager", this.wic);
         }
 
         public DirectoryInfo Directory { get; } = System.IO.Directory.CreateTempSubdirectory();
@@ -338,7 +365,7 @@ public partial class SecondaryViewportPresentationTests
 
         public void Dispose()
         {
-            this.Textures.Wic.Dispose();
+            this.wic.Dispose();
             this.textures.Dispose();
             this.Route.Dispose();
             this.target.Dispose();

@@ -244,18 +244,25 @@ public class TexturePresentationDispatchTests
         });
     }
 
-    [Fact]
-    public void FrameworkOwnershipAloneDoesNotAuthorizeInlineTextureWork()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FrameworkOwnershipAloneDoesNotAuthorizeInlineTextureWork(bool mainThread)
     {
         using var fixture = new DispatchFixture();
         RunOnWorker(() =>
         {
+            // Step builds plugin UI on the main thread with framework admission only.
+            if (mainThread)
+                ThreadSafety.MarkMainThread();
+
             Task actionTask;
             Task<int> functionTask;
-            using (ThreadSafety.NativeFrameworkRenderSyncRoot.EnterScope())
+            using (ThreadSafety.EnterFramework())
             {
-                actionTask = fixture.Run(() => { });
-                functionTask = fixture.Run(() => 23);
+                Assert.False(fixture.RenderLock.IsHeldByCurrentThread);
+                actionTask = fixture.Run(() => Assert.True(fixture.RenderLock.IsHeldByCurrentThread));
+                functionTask = fixture.Run(() => fixture.RenderLock.IsHeldByCurrentThread ? 23 : 0);
                 Assert.False(actionTask.IsCompleted);
                 Assert.False(functionTask.IsCompleted);
                 Assert.Equal(2, fixture.BeforeRender.Count);

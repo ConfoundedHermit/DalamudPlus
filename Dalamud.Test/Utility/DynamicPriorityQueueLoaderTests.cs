@@ -1,10 +1,14 @@
 using System;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 
+using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Textures.Internal;
+using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Utility;
 
 using Xunit;
@@ -48,15 +52,25 @@ public class DynamicPriorityQueueLoaderTests
         var calls = 0;
         var throwing = new Input(throws: true);
         var owned = Enumerable.Range(0, 130).Select(_ => new Input()).ToArray();
-        var pending = new Task<int>[owned.Length];
+        var pending = new Task[owned.Length + 2];
         Task? shutdown = null;
         try
         {
             // Hold one transfer before publication and enqueue more than two batches behind it.
             pending[0] = loader.LoadAsync(priority, Load, default, throwing, owned[0]);
             await writer.Paused.Task.WaitAsync(Timeout, testToken);
-            for (var i = 1; i < pending.Length; i++)
+            for (var i = 1; i < owned.Length; i++)
                 pending[i] = loader.LoadAsync(priority, Load, default, owned[i]);
+
+            // These conversions have no caller token. Only loader shutdown can settle them.
+            var textures = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
+            GC.SuppressFinalize(textures);
+            typeof(TextureManager).GetField("dynamicPriorityTextureLoader", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(textures, loader);
+            var transferred = new TextureInput();
+            var borrowed = new TextureInput();
+            pending[^2] = textures.CreateFromExistingTextureAsync(transferred);
+            pending[^1] = textures.CreateFromExistingTextureAsync(borrowed, leaveWrapOpen: true);
 
             shutdown = Task.Run(loader.Dispose, testToken);
             await stopping.Task.WaitAsync(Timeout, testToken);
@@ -74,6 +88,10 @@ public class DynamicPriorityQueueLoaderTests
             Assert.Equal(pending.Length, writer.Published);
             Assert.Equal(1, throwing.Releases);
             Assert.All(owned, input => Assert.Equal(1, input.Releases));
+            Assert.Equal(1, transferred.Releases);
+            Assert.Equal(0, borrowed.Releases);
+            Assert.Equal(1, transferred.Retained?.Releases);
+            Assert.Equal(1, borrowed.Retained?.Releases);
             Assert.False(shutdown.IsCompleted);
             Assert.False(active.IsCompleted);
             Assert.Equal(0, activeInput.Releases);
@@ -251,7 +269,20 @@ public class DynamicPriorityQueueLoaderTests
         public long LatestRequestedTick => 0;
     }
 
-    private sealed class Input(bool throws = false) : IDisposable
+    private sealed class TextureInput : Input, IDalamudTextureWrap
+    {
+        public ImTextureID Handle => throw new InvalidOperationException("An unclaimed conversion accessed the texture.");
+
+        public int Width => 1;
+
+        public int Height => 1;
+
+        public TextureInput? Retained { get; private set; }
+
+        public IDalamudTextureWrap CreateWrapSharingLowLevelResource() => this.Retained = new TextureInput();
+    }
+
+    private class Input(bool throws = false) : IDisposable
     {
         private int releases;
 

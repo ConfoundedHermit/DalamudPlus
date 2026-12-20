@@ -130,6 +130,11 @@ public partial class SecondaryViewportPresentationTests
             using var textures = new ViewportTextureFixture(ReadComPointer(backend.Renderer, "device"), manager);
             var source = textures.CreateSource();
             var drawer = textures.Textures.SimpleDrawer;
+            var context = ReadComPointer(backend.Renderer, "context");
+            ComMethod<RemoveTargets>(context, 33)(context, 0, 0, 0);
+            var stripAlpha = drawer.GetType().GetMethod(nameof(TextureManager.SimpleDrawerImpl.StripAlpha))!;
+            Assert.False((bool)stripAlpha.Invoke(drawer, [context])!);
+
             using var bindings = new TextureBindings(fixture, drawer);
             using var scope = renderLock.EnterScope();
 

@@ -204,14 +204,18 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
-    [Fact]
-    public void GameCallbackLossFailsQueuedReadbackAndForwardsNativePresent()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GameCallbackLossFailsQueuedReadbackAndForwardsNativePresent(bool capture)
     {
         RunOnOwner(() =>
         {
             using var target = new GameTargetFixture();
+            SetField(target.Backend, "forceGameThreadCallbackCapture", capture);
             using var route = new GameRouteFixture(target);
             using var manager = new SceneService<InterfaceManager>(route.Manager);
+            using var textures = new ViewportTextureFixture(target.Device, route.Manager);
             using var pipeline = target.BindPipelineState();
             using var copy = new ViewportTextureWrap(new() { ViewportId = ImGui.GetMainViewport().ID }, null, null, default);
             var update = typeof(ViewportTextureWrap).GetMethod("Update", PrivateInstance)!.CreateDelegate<Action>(copy);
@@ -221,10 +225,13 @@ public partial class SecondaryViewportPresentationTests
             route.BeforeNative += () => pipeline.AssertRestored();
 
             CaptureLossOnCallbackReturn(target.Backend, ImGui.GetMainViewport(), route.Present);
+            var loss = FrameTimingRecorder.Instance.FrozenCapture!.DetailView!.CallbackDeviceLoss;
+            Assert.Equal(capture ? DetailPass.CaptureWhole : DetailPass.Direct, loss?.Pass);
             Assert.Equal(1, route.NativeCalls);
             Assert.True(after.IsCompletedSuccessfully);
             Assert.True(copy.FirstUpdateTask.IsFaulted);
-            Assert.IsType<InvalidOperationException>(copy.FirstUpdateTask.Exception!.InnerException);
+            var error = Assert.IsType<InvalidOperationException>(copy.FirstUpdateTask.Exception!.InnerException);
+            Assert.Contains("device was lost", error.Message);
             Assert.Equal(0, retired);
             route.Present();
             Assert.Equal(2, route.NativeCalls);

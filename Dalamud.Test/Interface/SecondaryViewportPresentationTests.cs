@@ -554,6 +554,23 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Fact]
+    public void BlurScissorRoundsTheFringeOutwardAndClampsToTheTarget()
+    {
+        var full = new RECT(0, 0, 121, 81);
+        var panel = new Vector4(10.25f, 12.25f, 30.75f, 32.75f);
+        var scissor = Dx11Renderer.GetBlurScissor(panel, 5, full);
+        Assert.Equal(new RECT(9, 11, 32, 34), scissor);
+        Assert.Equal(529, (scissor.right - scissor.left) * (scissor.bottom - scissor.top));
+        Assert.Equal(new RECT(0, 0, 1, 1), Dx11Renderer.GetBlurScissor(new(-3, -2, 0.5f, 0.5f), 0, full));
+        Assert.Equal(new RECT(120, 80, 121, 81), Dx11Renderer.GetBlurScissor(new(120.5f, 80.5f, 132, 97), 0, full));
+        Assert.Equal(new RECT(121, 0, 121, 81), Dx11Renderer.GetBlurScissor(new(130, -10, 160, 90), 0, full));
+        Assert.Equal(full, Dx11Renderer.GetBlurScissor(new(float.NaN, 0, 40, 50), 0, full));
+        Assert.Equal(full, Dx11Renderer.GetBlurScissor(new(0, 0, float.PositiveInfinity, 50), 0, full));
+        Assert.Equal(full, Dx11Renderer.GetBlurScissor(new(-float.MaxValue, 0, 40, 50), 0, full));
+        Assert.Equal(full, Dx11Renderer.GetBlurScissor(panel, float.NaN, full));
+    }
+
+    [Fact]
     public void SmoothMotionBlursTheCurrentSceneBetweenCallbackLayers()
     {
         RunOnOwner(() =>
@@ -802,7 +819,7 @@ public partial class SecondaryViewportPresentationTests
         private readonly nint swapChain;
         private readonly bool comInitialized;
 
-        public BackendFixture(TestWindow? borrowedWindow = null, Action<ImFontAtlasPtr>? configureFonts = null)
+        public BackendFixture(TestWindow? borrowedWindow = null, Action<ImFontAtlasPtr>? configureFonts = null, Vector2? secondarySize = null)
         {
             stage = "loading native bindings";
             PrepareNativeLibraries();
@@ -883,7 +900,7 @@ public partial class SecondaryViewportPresentationTests
             {
                 stage = "building UI";
                 ImGui.SetNextWindowPos(new Vector2(350, 100), ImGuiCond.Always);
-                ImGui.SetNextWindowSize(new Vector2(120, 80), ImGuiCond.Always);
+                ImGui.SetNextWindowSize(secondarySize ?? new Vector2(120, 80), ImGuiCond.Always);
                 ImGui.Begin("Secondary presentation regression", ImGuiWindowFlags.NoSavedSettings);
                 ImGui.TextUnformatted("Secondary");
                 ImGui.End();
@@ -1115,6 +1132,15 @@ public partial class SecondaryViewportPresentationTests
 
         public void SetScissorRects(params RECT[] rects) =>
             ComMethod<SetScissors>(this.context, 45)(this.context, (uint)rects.Length, rects);
+
+        public RECT GetSingleScissor()
+        {
+            Span<RECT> rects = stackalloc RECT[D3D11.D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+            var count = (uint)rects.Length;
+            ComMethod<GetScissors>(this.context, 96)(this.context, ref count, ref rects[0]);
+            Assert.Equal(1u, count);
+            return rects[0];
+        }
 
         public void BindOutputs(bool bindTarget, bool bindUav)
         {

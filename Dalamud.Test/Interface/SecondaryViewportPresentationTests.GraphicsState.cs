@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -8,6 +9,7 @@ using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Interface.Textures.TextureWraps;
 
 using TerraFX.Interop.DirectX;
+using TerraFX.Interop.Windows;
 
 using Xunit;
 
@@ -84,6 +86,132 @@ public partial class SecondaryViewportPresentationTests
                     Marshal.Release(texture);
                 GC.KeepAlive(change);
                 GC.KeepAlive(inspect);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BlurScissorMatchesUnclippedPixelsAndRestoresTheFullTarget(bool secondary)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture(secondarySize: new Vector2(121, 81));
+            var backend = fixture.Backend;
+            backend.Step();
+            backend.Step();
+            using var pipeline = fixture.BindPipelineState(1, 2);
+            var device = ReadComPointer(backend.Renderer, "device");
+            var context = ReadComPointer(backend.Renderer, "context");
+            var viewport = secondary ? ImGui.GetPlatformIO().Viewports[1] : ImGui.GetMainViewport();
+            var width = (int)viewport.Size.X;
+            var height = (int)viewport.Size.Y;
+            if (secondary)
+            {
+                Assert.NotEqual(ImGui.GetMainViewport().Pos, viewport.Pos);
+                Assert.Equal(new Vector2(121, 81), viewport.Size);
+            }
+
+            var masks = GC.AllocateArray<BlurCallbackData>(2, pinned: true);
+            masks[0] = new() { Rounding = 5, BlurStrength = 1.5f, NoiseOpacity = 0.2f };
+            masks[1] = new() { LuminosityColor = Vector4.One, TintColor = new Vector4(0, 1, 0, 0.5f) };
+            var frames = new List<int[]>();
+            Exception? failure = null;
+            DrawCallback clear = (_, _) => fixture.ClearBoundTarget(Vector4.Zero);
+            DrawCallback inspect = (_, _) => failure ??= Record.Exception(() =>
+            {
+                Assert.Equal(new RECT(0, 0, width, height), pipeline.GetSingleScissor());
+                var texture = AcquireBoundTexture(context);
+                try
+                {
+                    frames.Add(ReadRgbaPixels(device, context, texture, 0, 0, width, height));
+                }
+                finally
+                {
+                    Marshal.Release(texture);
+                }
+
+                // A fully offscreen blur must still restore the full scissor before the next callback.
+                pipeline.SetScissorRects(new RECT(1, 1, 2, 2));
+            });
+            backend.BuildUi += () =>
+            {
+                var list = ImGui.GetForegroundDrawList(viewport);
+                AddCallback(NativeAddress(list), Marshal.GetFunctionPointerForDelegate(clear), 0);
+                Blur(new(10.25f, 12.25f), new(30.75f, 32.75f), 0);
+                Blur(new(-4, -3), new(21.25f, 24.75f), 1);
+                Blur(new(24.75f, 26.25f), viewport.Size + new Vector2(5), 0);
+                Blur(new(width + 2, 0), new(width + 20, height), 1);
+
+                void Blur(Vector2 min, Vector2 max, int index)
+                {
+                    list.PushClipRect(viewport.Pos + min, viewport.Pos + max, false);
+                    AddCallback(NativeAddress(list), (nint)CustomImDrawCallbackEnum.Blur, Marshal.UnsafeAddrOfPinnedArrayElement(masks, index));
+                    list.PopClipRect();
+                    AddCallback(NativeAddress(list), Marshal.GetFunctionPointerForDelegate(inspect), 0);
+                }
+            };
+
+            // Disable scissoring for the reference so the original shader alone determines coverage.
+            var original = ReadComPointer(backend.Renderer, "rasterizerState");
+            ComMethod<GetRasterizerDesc>(original, 7)(original, out var desc);
+            Assert.True(desc.ScissorEnable);
+            desc.ScissorEnable = false;
+            int[][] expected;
+            Marshal.ThrowExceptionForHR(ComMethod<CreateRasterizer>(device, 22)(device, in desc, out var reference));
+            try
+            {
+                expected = RenderWith("rasterizerState", reference);
+            }
+            finally
+            {
+                Marshal.Release(reference);
+            }
+
+            Assert.Equal(0, expected[0][(12 * width) + 10]);
+            Assert.InRange((uint)expected[0][(22 * width) + 10] >> 24, 1u, 254u);
+            Assert.Equal(255u, (uint)expected[0][(22 * width) + 20] >> 24);
+            Assert.NotEqual(expected[0][0], expected[1][0]);
+            Assert.NotEqual(expected[1][^1], expected[2][^1]);
+            Assert.Equal(expected[2], expected[3]);
+            var actual = Render();
+            for (var i = 0; i < expected.Length; i++)
+                Assert.Equal(expected[i], actual[i]);
+
+            // The unmasked upsampler writes opaque pixels, exposing the actual pass-six scissor.
+            var unmasked = RenderWith("kawaseUpsampleCompositePixelShader", ReadComPointer(backend.Renderer, "kawaseUpsamplePixelShader"));
+            Assert.Equal(529, unmasked[0].Length - unmasked[0].AsSpan().Count(0));
+            Assert.Equal(unmasked[2], unmasked[3]);
+
+            GC.KeepAlive(masks);
+            GC.KeepAlive(clear);
+            GC.KeepAlive(inspect);
+
+            int[][] RenderWith(string field, nint replacement)
+            {
+                var saved = ReadComPointer(backend.Renderer, field);
+                var set = PointerWriter(typeof(Dx11Renderer), field);
+                try
+                {
+                    set(backend.Renderer, replacement);
+                    return Render();
+                }
+                finally
+                {
+                    set(backend.Renderer, saved);
+                }
+            }
+
+            int[][] Render()
+            {
+                frames.Clear();
+                backend.Step();
+                backend.Render();
+                Assert.Null(failure);
+                pipeline.AssertRestored();
+                Assert.Equal(4, frames.Count);
+                return frames.ToArray();
             }
         });
     }
@@ -276,6 +404,12 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(0x8000ff00u, offscreen.ReadPixel(20, 20));
         });
     }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GetRasterizerDesc(nint state, out D3D11_RASTERIZER_DESC description);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CreateRasterizer(nint device, in D3D11_RASTERIZER_DESC description, out nint state);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void RemoveTargets(nint context, uint count, nint views, nint depth);

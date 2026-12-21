@@ -312,12 +312,15 @@ public partial class SecondaryViewportPresentationTests
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void UnmapTexel(nint context, nint resource, uint index);
 
-    private static uint ReadRgbaPixel(nint device, nint context, nint texture, int x, int y)
+    private static uint ReadRgbaPixel(nint device, nint context, nint texture, int x, int y) =>
+        (uint)ReadRgbaPixels(device, context, texture, x, y, 1, 1)[0];
+
+    private static int[] ReadRgbaPixels(nint device, nint context, nint texture, int x, int y, int width, int height)
     {
         var desc = new D3D11_TEXTURE2D_DESC
         {
-            Width = 1,
-            Height = 1,
+            Width = (uint)width,
+            Height = (uint)height,
             MipLevels = 1,
             ArraySize = 1,
             Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -328,12 +331,16 @@ public partial class SecondaryViewportPresentationTests
         Marshal.ThrowExceptionForHR(ComMethod<PipelineState.CreateTextureCallback>(device, 5)(device, ref desc, 0, out var staging));
         try
         {
-            var box = new D3D11_BOX { left = (uint)x, top = (uint)y, right = (uint)x + 1, bottom = (uint)y + 1, back = 1 };
+            var box = new D3D11_BOX { left = (uint)x, top = (uint)y, right = (uint)(x + width), bottom = (uint)(y + height), back = 1 };
             ComMethod<CopyTexel>(context, 46)(context, staging, 0, 0, 0, 0, texture, 0, box);
             Marshal.ThrowExceptionForHR(ComMethod<MapTexel>(context, 14)(context, staging, 0, D3D11_MAP.D3D11_MAP_READ, 0, out var mapped));
             try
             {
-                return (uint)Marshal.ReadInt32(Unsafe.As<D3D11_MAPPED_SUBRESOURCE, nint>(ref mapped));
+                var pixels = new int[width * height];
+                var data = Unsafe.As<D3D11_MAPPED_SUBRESOURCE, nint>(ref mapped);
+                for (var row = 0; row < height; row++)
+                    Marshal.Copy(data + (row * (int)mapped.RowPitch), pixels, row * width, width);
+                return pixels;
             }
             finally
             {

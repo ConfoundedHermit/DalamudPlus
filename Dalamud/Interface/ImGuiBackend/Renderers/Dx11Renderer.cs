@@ -432,6 +432,25 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         }
     }
 
+    /// <summary>Bounds the final blur draw in target pixels, including the shader's half-pixel coverage fringe.</summary>
+    /// <param name="mask">The display-relative blur rectangle.</param>
+    /// <param name="rounding">The corner radius in pixels.</param>
+    /// <param name="full">The full-resolution scissor starting at the origin.</param>
+    /// <returns>The clipped scissor with exclusive right and bottom edges.</returns>
+    internal static RECT GetBlurScissor(Vector4 mask, float rounding, RECT full)
+    {
+        // Leave non-finite values and large coordinates that can lose precision in the shader to the full pass.
+        const float limit = D3D11.D3D11_VIEWPORT_BOUNDS_MAX;
+        if (!Vector4.LessThanOrEqualAll(Vector4.Abs(mask), new Vector4(limit)) || !(rounding >= 0 && rounding <= limit))
+            return full;
+
+        var expanded = mask + new Vector4(-0.5f, -0.5f, 0.5f, 0.5f);
+        var bounds = Vector4.Clamp(expanded, Vector4.Zero, new Vector4(full.right, full.bottom, full.right, full.bottom));
+        return new RECT(
+            (int)MathF.Floor(bounds.X), (int)MathF.Floor(bounds.Y),
+            (int)MathF.Ceiling(bounds.Z), (int)MathF.Ceiling(bounds.W));
+    }
+
     private FrameTimingGpuScope BeginGpu(DetailPhase phase, DetailPass pass, in DetailScope operation) =>
         operation.Id != 0 && this.gpuTiming is { } pool ? pool.Begin(phase, pass, operation) : default;
 
@@ -937,8 +956,9 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
                             this.context.Get()->Unmap((ID3D11Resource*)this.blurConstantBuffer.Get(), 0);
 
+                            var scComposite = GetBlurScissor(blurV4, rounding, scFull);
                             this.context.Get()->RSSetViewports(1, &vpFull);
-                            this.context.Get()->RSSetScissorRects(1, &scFull);
+                            this.context.Get()->RSSetScissorRects(1, &scComposite);
                             var blendColor = default(Vector4);
                             this.context.Get()->OMSetBlendState(
                                 this.blurBlendState, (float*)&blendColor, 0xffffffff);
@@ -948,6 +968,10 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->PSSetShaderResources(1, 1, &noiseSrv);
                             this.context.Get()->OMSetRenderTargets(1, &renderTargetView, null);
                             this.context.Get()->Draw(3, 0);
+
+                            // SetupRenderState leaves the scissor visible to the next callback.
+                            if (scComposite != scFull)
+                                this.context.Get()->RSSetScissorRects(1, &scFull);
 
                             // Clean up all bindings before SetupRenderState restores ImGui state
                             this.context.Get()->PSSetShaderResources(0, 1, &nullSrv);

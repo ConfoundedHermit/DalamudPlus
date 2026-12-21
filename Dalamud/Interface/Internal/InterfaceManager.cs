@@ -335,6 +335,7 @@ internal partial class InterfaceManager : IInternalAsyncDisposableService
         // Stop interception on the framework thread, but yield it while worker callbacks return.
         // Their native Present continuations may still need the framework/window thread to make progress.
         await this.framework.RunOnFrameworkThread(this.ClearHooks).ConfigureAwait(false);
+        await this.OptionalRenderQueue.Drained.ConfigureAwait(false);
 
         // Secondary windows call the input backend directly, outside the hook callback lifetime.
         // Serialize their teardown with window messages and destroy them on their creating thread.

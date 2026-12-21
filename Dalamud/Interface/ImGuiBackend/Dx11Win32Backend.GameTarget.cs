@@ -150,7 +150,11 @@ internal sealed unsafe partial class Dx11Win32Backend
                 status.FAILED && owner.Get() != this.Device && AreIUnknownEqual(owner.Get(), this.Device) == false &&
                 TryCreateGameView(owner, texture, out _) && this.HasIndependentDevice(owner) &&
                 live == this.getGameTarget() && generation == Volatile.Read(ref this.resizeGeneration))
+            {
                 this.targetIncompatible = true;
+                this.RenderingTerminated?.Invoke();
+            }
+
             return false;
         }
 

@@ -22,6 +22,7 @@ using Dalamud.Utility.Timing;
 
 using Lumina.Data.Files;
 
+using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
 
 using Xunit;
@@ -575,6 +576,132 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(1, retained.Disposals);
             Assert.Equal(1, source.Disposals);
             Assert.Empty(retained.Shares);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OptionalJobsFailWithoutAnotherFrameOnRemovalOrIncompatibleReplacement(bool replacement)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            var queue = route.Manager.OptionalRenderQueue;
+            var releases = 0;
+            var before = EnqueueOptional(route.Manager, OptionalRenderQueue.Phase.Before, () => false, Release);
+            var after = EnqueueOptional(route.Manager, OptionalRenderQueue.Phase.After, () => false, Release);
+            if (replacement)
+            {
+                using var foreign = new GameTargetFixture(createBackend: false);
+                target.ActiveTexture = foreign.Texture;
+                using var resize = target.Backend.BeginResize();
+                target.Backend.OnPreResize();
+                Assert.False(target.TryUpdate());
+                Assert.True(target.Backend.IsTargetIncompatible);
+            }
+            else
+            {
+                target.Backend.ReportDeviceFailure(DXGI.DXGI_ERROR_DEVICE_REMOVED);
+                Assert.True(target.Backend.IsDeviceLost);
+            }
+
+            Assert.False(queue.TryEnqueue<int>(OptionalRenderQueue.Phase.Before, new(1, 1), () => throw new InvalidOperationException(), out _));
+            queue.Drained.WaitAsync(Limit).GetAwaiter().GetResult();
+            var error = TextureManager.GetRenderDeviceError(target.Backend)!;
+            Assert.Equal(error.Message, Assert.Throws<InvalidOperationException>(() => before.GetAwaiter().GetResult()).Message);
+            Assert.Equal(error.Message, Assert.Throws<InvalidOperationException>(() => after.GetAwaiter().GetResult()).Message);
+            Assert.Equal(2, releases);
+            Assert.False(route.Manager.RenderQueueShutdown.IsCancellationRequested);
+
+            void Release() => Interlocked.Increment(ref releases);
+        });
+    }
+
+    [Fact]
+    public void OptionalShutdownAfterMissedDeliveryUnblocksLoaderWithoutAnotherPresent()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var events = new GameReShadeFixture(target, route);
+            route.BeforeNative += events.Dispatch;
+            route.Present();
+            route.BeforeNative -= events.Dispatch;
+            using var textures = new ViewportTextureFixture(target.Device, route.Manager);
+            using var loader = new DynamicPriorityQueueLoader(1);
+            SetField(textures.Textures, "dynamicPriorityTextureLoader", loader);
+            using var waiting = new ManualResetEventSlim();
+            var releases = 0;
+            var request = loader.LoadAsync(null, _ =>
+            {
+                var job = EnqueueOptional(route.Manager, OptionalRenderQueue.Phase.Before, () => true, () => releases++);
+                waiting.Set();
+                return job;
+            }, default);
+            Assert.True(waiting.Wait(Limit));
+            route.Present();
+            Assert.Equal(ReShadeEventAdmission.Failure.Missing, events.Admission.LastStrike);
+            Assert.False(request.IsCompleted);
+            Marshal.AddRef(target.Device);
+            ((IInternalAsyncDisposableService)textures.Textures).DisposeServiceAsync().WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.True(request.IsCanceled);
+            Assert.Equal(1, releases);
+        });
+    }
+
+    [Fact]
+    public void OptionalShutdownKeepsTheDrawerAliveUntilTheClaimedJobReleasesItsInputs()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var textures = new ViewportTextureFixture(target.Device, route.Manager);
+            var manager = textures.Textures;
+            var drawer = manager.SimpleDrawer;
+            using var caller = new CancellationTokenSource();
+            using var entered = new ManualResetEventSlim();
+            using var closing = new ManualResetEventSlim();
+            var releases = 0;
+            var queue = route.Manager.OptionalRenderQueue;
+            var pending = EnqueueOptional(route.Manager, OptionalRenderQueue.Phase.After, () => true);
+            Task<int>? job = null;
+            Assert.True(queue.TryEnqueue<int>(
+                OptionalRenderQueue.Phase.Before, new(1, 1), () => new OptionalJob(Execute, Release), out job, caller.Token));
+            Marshal.AddRef(target.Device);
+            var shutdown = Task.Run(() =>
+            {
+                Assert.True(entered.Wait(Limit));
+                caller.Cancel();
+                var stop = ((IInternalAsyncDisposableService)manager).DisposeServiceAsync();
+                closing.Set();
+                return stop;
+            });
+            route.Present();
+            shutdown.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.True(job.IsCompletedSuccessfully, job.Exception?.ToString());
+            Assert.Equal(1, releases);
+            Assert.Throws<ObjectDisposedException>(() => manager.SimpleDrawer);
+
+            bool Execute()
+            {
+                entered.Set();
+                Assert.True(closing.Wait(Limit));
+                Assert.True(pending.IsCanceled);
+                Assert.False(job!.IsCompleted || queue.Drained.IsCompleted);
+                Assert.Equal(0, releases);
+                Assert.Same(drawer, manager.SimpleDrawer);
+                return true;
+            }
+
+            void Release()
+            {
+                if (ReferenceEquals(drawer, manager.SimpleDrawer))
+                    releases++;
+            }
         });
     }
 

@@ -160,6 +160,9 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     /// </summary>
     ~Dx11Renderer() => this.ReleaseUnmanagedResources();
 
+    /// <summary>Raised on the observing thread at the first confirmed device removal.</summary>
+    internal event Action? DeviceRemoved;
+
     /// <summary>Gets the first confirmed device removal reason, or zero while unconfirmed.</summary>
     internal int RemovalReason => this.removalReason;
 
@@ -343,7 +346,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     {
         if (GpuQueries.IsRemovalReason(reason))
         {
-            Interlocked.CompareExchange(ref this.removalReason, reason, 0);
+            if (Interlocked.CompareExchange(ref this.removalReason, reason, 0) == 0)
+                this.DeviceRemoved?.Invoke();
             this.NotifyDeviceLost();
         }
 

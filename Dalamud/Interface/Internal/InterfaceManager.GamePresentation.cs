@@ -408,11 +408,21 @@ internal unsafe partial class InterfaceManager
 
     private void ProcessGameQueue(ConcurrentQueue<Action> queue, Dx11Win32Backend active, nint kernel, int generation)
     {
+        var phase = queue == this.runBeforeImGuiRender ? OptionalRenderQueue.Phase.Before : OptionalRenderQueue.Phase.After;
+        var batch = Volatile.Read(ref this.optionalRenderQueue) is { } optional ? optional.BeginPhase(phase) : default;
+
         // A read or conversion can reenter resize. Leave the rest of the queue for the next valid frame.
         while (!queue.IsEmpty && this.IsGameFrameCurrent(generation) &&
                (active.IsRenderingTerminated || this.MatchesCurrentTarget(active, kernel)) &&
                queue.TryDequeue(out var action))
             action.InvokeSafely();
+
+        while (batch.HasBudget && this.IsGameFrameCurrent(generation) &&
+               !active.IsRenderingTerminated && this.MatchesCurrentTarget(active, kernel))
+        {
+            if (!batch.TryRunNext())
+                break;
+        }
     }
 
     private bool HasCurrentSnapshot(Dx11Win32Backend active, nint kernel) =>

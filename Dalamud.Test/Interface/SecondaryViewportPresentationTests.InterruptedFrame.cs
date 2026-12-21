@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.ImGuiBackend;
+using Dalamud.Interface.Internal;
 using Dalamud.Interface.Utility;
 using Dalamud.Utility.Timing;
 
@@ -183,6 +184,7 @@ public partial class SecondaryViewportPresentationTests
             };
             var before = route.Manager.RunBeforeImGuiRender(() => queued++);
             var after = route.Manager.RunAfterImGuiRender(() => queued++);
+            var optional = EnqueueOptional(route.Manager, OptionalRenderQueue.Phase.Before, () => true);
             route.Manager.DeferUntilFrameRetired(() => retired++);
             route.Present();
 
@@ -192,6 +194,7 @@ public partial class SecondaryViewportPresentationTests
             Assert.False(backend.HasGameSnapshot);
             Assert.Equal(FrameTimingOutcome.Suspended, backend.Render(default));
             Assert.True(before.IsCanceled && after.IsCanceled);
+            Assert.Throws<InvalidOperationException>(() => optional.WaitAsync(Limit).GetAwaiter().GetResult());
             Assert.True(route.Manager.RunAfterImGuiRender(() => queued++).IsCanceled);
             Assert.Equal(0, retired);
             Assert.Equal(1, suppressed);

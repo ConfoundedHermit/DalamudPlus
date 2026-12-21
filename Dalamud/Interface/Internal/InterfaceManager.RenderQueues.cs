@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
 
+using Dalamud.Interface.Textures.Internal;
 using Dalamud.Utility.Timing;
 
 namespace Dalamud.Interface.Internal;
@@ -9,13 +10,27 @@ namespace Dalamud.Interface.Internal;
 /// <summary>Submission and cancellation of presentation work.</summary>
 internal partial class InterfaceManager
 {
+    private OptionalRenderQueue? optionalRenderQueue;
+
+    /// <summary>Gets the bounded queue for independent texture work on the published backend.</summary>
+    internal OptionalRenderQueue OptionalRenderQueue =>
+        LazyInitializer.EnsureInitialized(ref this.optionalRenderQueue, static () => new());
+
     /// <summary>Gets the lifetime shared by render work and viewport requests still awaiting their first tick.</summary>
     internal CancellationToken RenderQueueShutdown => this.QueueLifetime.Token;
 
     private CancellationTokenSource QueueLifetime => LazyInitializer.EnsureInitialized(ref this.renderQueueShutdown);
 
     /// <summary>Rejects new work and releases pending waiters without waiting for a frame or any active callback.</summary>
-    internal void CloseRenderQueues() => this.QueueLifetime.Cancel();
+    internal void CloseRenderQueues()
+    {
+        this.OptionalRenderQueue.Close();
+        this.QueueLifetime.Cancel();
+    }
+
+    // Input suspension waits for the game thread, which may never deliver another frame.
+    // Public callbacks retain their existing terminal dispatch behavior.
+    private void OnRenderingTerminated() => this.OptionalRenderQueue.Close(TextureManager.GetRenderDeviceError(this.backend));
 
     private Task<T> EnqueueRenderWork<T>(
         ConcurrentQueue<Action> queue, Func<T> func, CancellationToken cancellationToken, DetailPhase enqueuePhase, DetailPhase executePhase)

@@ -547,6 +547,120 @@ public partial class SecondaryViewportPresentationTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void EachOptionalPhaseFreezesBeforePublicActionsEvenWhileWaitingForFonts(bool ready)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            var atlas = DispatchProxy.Create<IFontAtlas, GameAtlas>();
+            ((GameAtlas)atlas).Ready = ready;
+            SetField(route.Manager, "dalamudAtlas", atlas);
+            var sequence = new List<string>();
+            DrawCallback draw = (_, _) => sequence.Add("draw");
+            target.Backend.BuildUi += () => AddCallback(
+                NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport())), Marshal.GetFunctionPointerForDelegate(draw), 1);
+            const OptionalRenderQueue.Phase before = OptionalRenderQueue.Phase.Before;
+            const OptionalRenderQueue.Phase after = OptionalRenderQueue.Phase.After;
+            var initial = Record(before, "before");
+            var early = route.Manager.RunBeforeImGuiRender(() =>
+            {
+                sequence.Add("public 1");
+                _ = route.Manager.RunBeforeImGuiRender(() => sequence.Add("public 3"));
+                _ = Record(after, "after");
+                return Record(before, "next before");
+            });
+            _ = route.Manager.RunBeforeImGuiRender(() => sequence.Add("public 2"));
+            var late = route.Manager.RunAfterImGuiRender(() =>
+            {
+                sequence.Add("public after");
+                return Record(after, "next after");
+            });
+            route.Present();
+            Assert.True(initial.IsCompletedSuccessfully, initial.Exception?.ToString());
+            Assert.True(early.IsCompletedSuccessfully, early.Exception?.ToString());
+            Assert.True(late.IsCompletedSuccessfully, late.Exception?.ToString());
+            var nextBefore = early.GetAwaiter().GetResult();
+            var nextAfter = late.GetAwaiter().GetResult();
+            Assert.False(nextBefore.IsCompleted || nextAfter.IsCompleted);
+            Assert.Equal<string>(
+                ready ? ["public 1", "public 2", "public 3", "before", "draw", "public after", "after"]
+                      : ["public 1", "public 2", "public 3", "before", "public after", "after"], sequence);
+
+            sequence.Clear();
+            route.Present();
+            Assert.True(nextBefore.IsCompletedSuccessfully && nextAfter.IsCompletedSuccessfully);
+            Assert.Equal<string>(ready ? ["next before", "draw", "next after"] : ["next before", "next after"], sequence);
+            GC.KeepAlive(draw);
+
+            Task<int> Record(OptionalRenderQueue.Phase phase, string name) => EnqueueOptional(route.Manager, phase, () =>
+            {
+                Assert.True(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
+                Assert.True(route.Manager.IsCurrentThreadInPresent);
+                Assert.False(target.Backend.IsSnapshotLockHeld);
+                sequence.Add(name);
+                return true;
+            });
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResizeInsideOptionalWorkLeavesTheNextJobForAFreshPublication(bool after)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            var phase = after ? OptionalRenderQueue.Phase.After : OptionalRenderQueue.Phase.Before;
+            var resize = EnqueueOptional(route.Manager, phase, () => route.Resize() == 1);
+            var next = EnqueueOptional(route.Manager, phase, () => true);
+            route.Present();
+            Assert.True(resize.IsCompletedSuccessfully, resize.Exception?.ToString());
+            Assert.False(next.IsCompleted);
+            route.Present();
+            Assert.True(next.IsCompletedSuccessfully, next.Exception?.ToString());
+            Assert.Equal(1, route.ResizeCalls);
+        });
+    }
+
+    [Fact]
+    public void MissedAndRepeatedEventsCannotDrainOptionalWork()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var events = new GameReShadeFixture(target, route);
+            route.BeforeNative += events.Dispatch;
+            route.Present();
+            Assert.True(events.Admission.IsActive);
+
+            var attempts = 0;
+            var task = EnqueueOptional(route.Manager, OptionalRenderQueue.Phase.Before, () => ++attempts == 3);
+            route.BeforeNative -= events.Dispatch;
+            route.Present();
+            Assert.Equal(ReShadeEventAdmission.Failure.Missing, events.Admission.LastStrike);
+            Assert.Equal(0, attempts);
+            route.BeforeNative += events.Dispatch;
+            route.Present();
+            Assert.True(events.Admission.IsActive);
+            Assert.Equal(1, attempts);
+            route.BeforeNative += events.Dispatch;
+            route.Present();
+            Assert.Equal(ReShadeEventAdmission.Failure.AmbiguousRepeat, events.Admission.LastStrike);
+            Assert.Equal(2, attempts);
+            Assert.False(task.IsCompleted);
+            route.BeforeNative -= events.Dispatch;
+            route.Present();
+            Assert.True(task.IsCompletedSuccessfully, task.Exception?.ToString());
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void ResizeInsideEitherGameQueueKeepsRemainingWorkForFreshPublication(bool after)
     {
         RunOnOwner(() =>
@@ -791,6 +905,24 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
+    private static Task<int> EnqueueOptional(
+        InterfaceManager manager, OptionalRenderQueue.Phase phase, Func<bool> execute, Action? release = null)
+    {
+        Assert.True(manager.OptionalRenderQueue.TryEnqueue<int>(phase, new(1, 1), () => new OptionalJob(execute, release), out var task));
+        return task;
+    }
+
+    private sealed class OptionalJob(Func<bool> execute, Action? release = null) : OptionalRenderQueue.IJob<int>
+    {
+        public bool TryExecute(out int result)
+        {
+            result = 1;
+            return execute();
+        }
+
+        public void Dispose() => release?.Invoke();
+    }
+
     public class GameAtlas : DispatchProxy
     {
         public bool Ready { get; set; }
@@ -826,6 +958,7 @@ public partial class SecondaryViewportPresentationTests
             SetField(this.Manager, "frameRetireActions", new List<InterfaceManager.Retirement>());
             target.Backend.NewRenderFrame += this.hooks.BindDetour<ImGuiNewRenderFrameDelegate>("UpdateGameViewportFlags");
             target.Backend.PostCopy += this.hooks.BindDetour<Action>("PostImGuiCopy");
+            target.Backend.RenderingTerminated += this.hooks.BindDetour<Action>("OnRenderingTerminated");
             target.Backend.RendererDeviceLost += this.hooks.BindDetour<Action<int>>("OnRendererDeviceLost");
             target.Backend.TargetIncompatible += this.hooks.BindDetour<Action>("OnTargetIncompatible");
             target.Backend.FrameInterrupted += this.hooks.BindDetour<Action>("OnFrameInterrupted");

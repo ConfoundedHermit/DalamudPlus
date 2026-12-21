@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
@@ -10,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using Dalamud.Configuration.Internal;
+using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Utility;
 using Dalamud.Utility.Timing;
@@ -316,6 +318,238 @@ public class TexturePresentationDispatchTests
             Assert.False(fixture.RenderLock.IsHeldByCurrentThread);
             Assert.False(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
         });
+    }
+
+    [Fact]
+    public void OptionalAdmissionChargesPreparationAndExecutionAcrossBothPhases()
+    {
+        var queue = new OptionalRenderQueue(new(MaxJobs: 2, MaxBytes: long.MaxValue, BytesPerPhase: 8, OperationsPerPhase: 2));
+        const OptionalRenderQueue.Phase before = OptionalRenderQueue.Phase.Before;
+        const OptionalRenderQueue.Phase after = OptionalRenderQueue.Phase.After;
+        var prepared = 0;
+        var released = 0;
+        Reject(new(-1, 1));
+        Reject(new(1, 9));
+        Reject(new(1, 1, 3));
+        Assert.True(queue.TryEnqueue<int>(before, new(long.MaxValue - 1, 1), () =>
+        {
+            Reject(new(2, 1));
+            return new TestJob(() =>
+            {
+                Reject(new(1, 1));
+                return 42;
+            }, () => released++);
+        }, out var first));
+        Reject(new(2, 1));
+        Assert.True(queue.TryEnqueue<int>(after, new(1, 1), Prepare, out var second));
+        Reject(new(0, 1));
+        Assert.Equal(0, released);
+        Assert.True(queue.BeginPhase(before).TryRunNext());
+        Assert.Equal(42, first.GetAwaiter().GetResult());
+        Assert.False(second.IsCompleted);
+        Assert.Equal(1, released);
+        Assert.True(queue.TryEnqueue<int>(after, new(long.MaxValue - 1, 1), Prepare, out var third));
+        queue.Close();
+        Assert.True(second.IsCanceled && third.IsCanceled);
+        Assert.Equal(3, released);
+        Assert.Equal(2, prepared);
+        Assert.True(queue.Drained.IsCompletedSuccessfully);
+        Reject(new(1, 1));
+
+        TestJob Prepare()
+        {
+            prepared++;
+            return new(() => throw new DispatchException(), () => released++);
+        }
+
+        void Reject(OptionalRenderQueue.Cost cost)
+        {
+            var previous = prepared;
+            Assert.False(queue.TryEnqueue<int>(after, cost, Prepare, out var rejected));
+            Assert.Null(rejected);
+            Assert.Equal(previous, prepared);
+        }
+    }
+
+    [Theory]
+    [InlineData(1, 10, 10, 10)]
+    [InlineData(4, 10, 10, 1)]
+    [InlineData(4, 10, 3, 10)]
+    [InlineData(4, 5, 10, 10)]
+    public void OptionalBudgetsProtectOlderWorkFromContinuousArrivals(int jobs, int bytes, int operations, int polls)
+    {
+        var queue = new OptionalRenderQueue(new(JobsPerPhase: jobs, BytesPerPhase: bytes, OperationsPerPhase: operations, PollsPerPhase: polls));
+        var attempts = new List<int>();
+        var busy = Submit(1, 2);
+        var older = Submit(2, 4);
+        Drain();
+        Assert.Equal([1], attempts);
+        Assert.False(busy.IsCompleted || older.IsCompleted);
+        Drain();
+        Assert.Equal([1, 2], attempts);
+        Assert.True(older.IsCompletedSuccessfully);
+        queue.Close();
+        Assert.True(busy.IsCanceled);
+        Assert.True(queue.Drained.IsCompletedSuccessfully);
+
+        Task<int> Submit(int id, int size)
+        {
+            Assert.True(queue.TryEnqueue<int>(
+                OptionalRenderQueue.Phase.Before, new(4, size, 2, Poll: true), () => new TestJob(() =>
+                {
+                    attempts.Add(id);
+                    _ = Submit(id + 2, 2);
+                    return id == 1 ? null : id;
+                }), out var task));
+            return task;
+        }
+
+        void Drain()
+        {
+            var batch = queue.BeginPhase(OptionalRenderQueue.Phase.Before);
+            while (batch.TryRunNext())
+                Assert.True(attempts.Count <= 2);
+        }
+    }
+
+    [Fact]
+    public void OptionalCancellationUnlinksPendingJobsAndCoversRegistrationAndRetry()
+    {
+        var queue = new OptionalRenderQueue(new(MaxJobs: 1, JobsPerPhase: 1));
+        const OptionalRenderQueue.Phase phase = OptionalRenderQueue.Phase.Before;
+        var releases = 0;
+        for (var i = 0; i < 256; i++)
+        {
+            using var caller = new CancellationTokenSource();
+            Assert.True(queue.TryEnqueue<int>(phase, new(1, 1), () =>
+            {
+                if (i == 0)
+                    caller.Cancel();
+                return new TestJob(() => throw new DispatchException(), () => releases++);
+            }, out var pending, caller.Token));
+            caller.Cancel();
+            Assert.True(pending.IsCanceled);
+        }
+
+        using var retry = new CancellationTokenSource();
+        Assert.True(queue.TryEnqueue<int>(phase, new(1, 1), () => new TestJob(() =>
+        {
+            retry.Cancel();
+            Assert.Equal(256, releases);
+            return null;
+        }, () => releases++), out var busy, retry.Token));
+        Assert.True(queue.BeginPhase(phase).TryRunNext());
+        Assert.True(busy.IsCanceled);
+        Assert.Equal(257, releases);
+        Assert.False(queue.BeginPhase(phase).TryRunNext());
+    }
+
+    [Fact]
+    public void OptionalCancellationBeforeClaimStillCountsAgainstTheTraversalLimit()
+    {
+        var queue = new OptionalRenderQueue(new(JobsPerPhase: 1));
+        const OptionalRenderQueue.Phase phase = OptionalRenderQueue.Phase.Before;
+        using var caller = new CancellationTokenSource();
+        Assert.True(queue.TryEnqueue<int>(
+            phase, new(1, 1), () => new TestJob(() => throw new DispatchException()), out var canceled, caller.Token));
+        Assert.True(queue.TryEnqueue<int>(phase, new(1, 1), () => new TestJob(() => 1), out var next));
+        // The newer registration runs first, before the queue gets a chance to unlink the canceled job.
+        using var registration = caller.Token.Register(() =>
+        {
+            var batch = queue.BeginPhase(phase);
+            Assert.True(batch.TryRunNext());
+            Assert.False(batch.TryRunNext());
+        });
+        caller.Cancel();
+        Assert.True(canceled.IsCanceled);
+        Assert.False(next.IsCompleted);
+        Assert.True(queue.BeginPhase(phase).TryRunNext());
+        Assert.True(next.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public void OptionalTerminalFailureKeepsPendingCleanupOnTheWorkerWhenCancellationFollows()
+    {
+        var queue = new OptionalRenderQueue();
+        const OptionalRenderQueue.Phase phase = OptionalRenderQueue.Phase.Before;
+        using var caller = new CancellationTokenSource();
+        using var started = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var releases = 0;
+        var failure = new InvalidOperationException();
+        Assert.True(queue.TryEnqueue<int>(phase, new(1, 1), () => new TestJob(() => 1, () =>
+        {
+            started.Set();
+            resume.Wait(WorkerTimeout);
+        }), out var first));
+        Assert.True(queue.TryEnqueue<int>(
+            phase, new(1, 1), () => new TestJob(() => 2, () => releases++), out var second, caller.Token));
+        queue.Close(failure);
+        try
+        {
+            Assert.True(started.Wait(WorkerTimeout));
+            caller.Cancel();
+            Assert.False(second.IsCompleted);
+            Assert.Equal(0, releases);
+        }
+        finally
+        {
+            resume.Set();
+            queue.Drained.WaitAsync(WorkerTimeout).GetAwaiter().GetResult();
+        }
+
+        Assert.Same(failure, first.Exception!.InnerException);
+        Assert.Same(failure, second.Exception!.InnerException);
+        Assert.Equal(1, releases);
+    }
+
+    [Fact]
+    public void OptionalShutdownWaitsForPreparationAndCleanupWithoutPublishingTheJob()
+    {
+        var queue = new OptionalRenderQueue();
+        var releases = 0;
+        Assert.True(queue.TryEnqueue<int>(OptionalRenderQueue.Phase.Before, new(1, 1), () =>
+        {
+            queue.Close();
+            Assert.False(queue.Drained.IsCompleted);
+            return new TestJob(() => throw new DispatchException(), () =>
+            {
+                if (!queue.Drained.IsCompleted)
+                    releases++;
+            });
+        }, out var job));
+        Assert.True(job.IsCanceled);
+        Assert.Equal(1, releases);
+        Assert.True(queue.Drained.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public void OptionalFailuresReleaseCapacityAndPreserveTheOriginalError()
+    {
+        var queue = new OptionalRenderQueue(new(MaxJobs: 1));
+        const OptionalRenderQueue.Phase phase = OptionalRenderQueue.Phase.Before;
+        var error = new DispatchException();
+        Assert.True(queue.TryEnqueue<int>(phase, new(1, 1), () => throw error, out var preparation));
+        Assert.Same(error, preparation.Exception!.InnerException);
+        Assert.True(queue.TryEnqueue<int>(
+            phase, new(1, 1), () => new TestJob(() => throw error, () => throw new InvalidOperationException()), out var execution));
+        Assert.True(queue.BeginPhase(phase).TryRunNext());
+        Assert.Same(error, execution.Exception!.InnerException);
+        Assert.True(queue.TryEnqueue<int>(phase, new(1, 1), () => new TestJob(() => 3), out var success));
+        Assert.True(queue.BeginPhase(phase).TryRunNext());
+        Assert.Equal(3, success.GetAwaiter().GetResult());
+    }
+
+    private sealed class TestJob(Func<int?> execute, Action? release = null) : OptionalRenderQueue.IJob<int>
+    {
+        public bool TryExecute(out int result)
+        {
+            var value = execute();
+            result = value.GetValueOrDefault();
+            return value.HasValue;
+        }
+
+        public void Dispose() => release?.Invoke();
     }
 
     private static void RunOnWorker(Action action)

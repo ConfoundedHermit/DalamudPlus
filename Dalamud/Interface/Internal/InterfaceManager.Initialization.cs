@@ -50,6 +50,7 @@ internal partial class InterfaceManager
                 candidate.NewInputFrame += this.OnNewInputFrame;
                 candidate.NewRenderFrame += this.UpdateGameViewportFlags;
                 candidate.PostCopy += this.PostImGuiCopy;
+                candidate.RenderingTerminated += this.OnRenderingTerminated;
                 candidate.RendererDeviceLost += this.OnRendererDeviceLost;
                 candidate.TargetIncompatible += this.OnTargetIncompatible;
                 candidate.FrameInterrupted += this.OnFrameInterrupted;
@@ -95,6 +96,7 @@ internal partial class InterfaceManager
                 candidate.NewInputFrame -= this.OnNewInputFrame;
                 candidate.NewRenderFrame -= this.UpdateGameViewportFlags;
                 candidate.PostCopy -= this.PostImGuiCopy;
+                candidate.RenderingTerminated -= this.OnRenderingTerminated;
                 candidate.RendererDeviceLost -= this.OnRendererDeviceLost;
                 candidate.TargetIncompatible -= this.OnTargetIncompatible;
                 candidate.FrameInterrupted -= this.OnFrameInterrupted;

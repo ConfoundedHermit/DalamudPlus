@@ -230,6 +230,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             ImGui.GetIO().ConfigFlags |= ImGuiConfigFlags.DockingEnable | ImGuiConfigFlags.ViewportsEnable;
 
             this.imguiRenderer = new(this.SwapChain, this.Device, this.DeviceContext, this.IsGameBackend ? gameTargetDescriptor : null);
+            this.imguiRenderer.DeviceRemoved += () => this.RenderingTerminated?.Invoke();
             this.imguiInput = new(this.WindowHandle);
         }
         catch
@@ -264,6 +265,9 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
 
     /// <inheritdoc/>
     public event Action? PostCopy;
+
+    /// <summary>Raised immediately on terminal failure, possibly under a device or snapshot guard.</summary>
+    internal event Action? RenderingTerminated;
 
     /// <summary>Raised once on the game thread before retiring frames on a lost device.</summary>
     internal event Action<int>? RendererDeviceLost;
@@ -770,6 +774,8 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             // A partially executed native call cannot be retried. Keep the ordinary loss
             // classification if a device check already established the cause.
             this.frameInterrupted = !this.IsRenderingTerminated;
+            if (this.frameInterrupted)
+                this.RenderingTerminated?.Invoke();
             Log.Error(e, finished ? "Repeated failure building the ImGui frame." : "Could not safely finish the interrupted ImGui frame.");
             if (ImGui.GetCurrentContext() != this.imguiContext)
                 this.SetCurrentImGuiContext(this.imguiContext);

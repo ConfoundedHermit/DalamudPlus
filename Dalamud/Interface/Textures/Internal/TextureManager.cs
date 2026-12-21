@@ -139,6 +139,7 @@ internal sealed partial class TextureManager
 
         if (Interlocked.Exchange(ref this.dynamicPriorityTextureLoader, null) is { } loader)
             await Task.Run(loader.Dispose).ConfigureAwait(false);
+        await this.interfaceManager.OptionalRenderQueue.Drained.ConfigureAwait(false);
         await this.renderDrained.Task.ConfigureAwait(false);
         Interlocked.Exchange(ref this.simpleDrawer, null)?.Dispose();
         Interlocked.Exchange(ref this.sharedTextureManager, null)?.Dispose();

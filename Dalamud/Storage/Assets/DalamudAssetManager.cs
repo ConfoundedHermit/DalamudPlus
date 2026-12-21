@@ -87,6 +87,9 @@ internal sealed class DalamudAssetManager : IInternalDisposableService, IDalamud
                     .Select(this.CreateStreamAsync)
                     .Select(static x => x.ToContentDisposedTask(true)))
             .ContinueWith(static r => Log.Verbose($"Optional assets load state: {r}"));
+
+        // TextureManager needs the game scene, so it must never be a startup blocker here.
+        _ = this.ScheduleEmptyTextureAsync();
     }
 
     /// <inheritdoc/>
@@ -98,10 +101,13 @@ internal sealed class DalamudAssetManager : IInternalDisposableService, IDalamud
     /// <inheritdoc/>
     void IInternalDisposableService.DisposeService()
     {
-        if (this.isDisposed)
-            return;
+        lock (this.textureWraps)
+        {
+            if (this.isDisposed)
+                return;
 
-        this.isDisposed = true;
+            this.isDisposed = true;
+        }
 
         this.cancellationTokenSource.Cancel();
         Task.WaitAll(
@@ -355,6 +361,8 @@ internal sealed class DalamudAssetManager : IInternalDisposableService, IDalamud
                     catch (Exception e)
                     {
                         tcs.SetException(e);
+                        // A warm-up or decorative fallback may be the only consumer of this cached failure.
+                        _ = tcs.Task.Exception;
                     }
                 },
                 default);
@@ -395,6 +403,21 @@ internal sealed class DalamudAssetManager : IInternalDisposableService, IDalamud
             {
                 ArrayPool<byte>.Shared.Return(buf);
             }
+        }
+    }
+
+    /// <summary>Starts the shared placeholder load once the texture manager is published.</summary>
+    /// <returns>A task that completes after scheduling or skipping the load.</returns>
+    internal async Task ScheduleEmptyTextureAsync()
+    {
+        Task ready = Service<TextureManager>.GetAsync();
+        await ready.WaitAsync(this.cancellationTokenSource.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+        // Register the task before disposal enumerates the cache, or leave the cache untouched.
+        lock (this.textureWraps)
+        {
+            if (ready.IsCompletedSuccessfully && !this.isDisposed && !ServiceManager.UnloadCancellationToken.IsCancellationRequested)
+                _ = this.GetDalamudTextureWrapAsync(DalamudAsset.Empty4X4);
         }
     }
 }

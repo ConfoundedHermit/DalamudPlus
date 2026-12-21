@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -10,13 +11,17 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Configuration.Internal;
 using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.ImGuiBackend.Helpers.D3D11;
+using Dalamud.Interface.ImGuiNotification.Internal;
 using Dalamud.Interface.ImGuiSeStringRenderer;
 using Dalamud.Interface.ImGuiSeStringRenderer.Internal;
 using Dalamud.Interface.Internal;
+using Dalamud.Interface.Internal.Windows;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
+using Dalamud.Plugin.Internal.Types;
+using Dalamud.Plugin.Internal.Types.Manifest;
 using Dalamud.Storage.Assets;
 using Dalamud.Utility;
 
@@ -124,6 +129,86 @@ public partial class SecondaryViewportPresentationTests
 
             void DrawImage(scoped in SeStringDrawState state, int index, Vector2 offset) =>
                 state.Draw(offscreen.Image.Handle, offset, new Vector2(16), Vector2.Zero, Vector2.One);
+        });
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public void NotificationFallbacksDrawOnlyReadyIconsInPriorityOrder(bool iconAvailable, bool logoAvailable)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            using var cache = new AssetFixture();
+            using var assets = new SceneService<DalamudAssetManager>(cache.Manager);
+            using var notifications = new SceneService<NotificationManager>(
+                (NotificationManager)RuntimeHelpers.GetUninitializedObject(typeof(NotificationManager)));
+
+            // A pending plugin image keeps the real fallback path independent of downloads.
+            var plugin = (LocalPlugin)RuntimeHelpers.GetUninitializedObject(typeof(LocalPlugin));
+            SetField(plugin, "manifest", new LocalPluginManifest());
+            var images = (PluginImageCache)RuntimeHelpers.GetUninitializedObject(typeof(PluginImageCache));
+            var mapType = typeof(PluginImageCache).GetField("pluginIconMap", PrivateInstance)!.FieldType;
+            var map = (IDictionary)Activator.CreateInstance(mapType)!;
+            map[plugin.EffectiveWorkingPluginId.ToString()] = null;
+            SetField(images, "pluginIconMap", map);
+            using var imageCache = new SceneService<PluginImageCache>(images);
+            var notification = new ActiveNotification(new(), plugin);
+            var drawIcon = typeof(ActiveNotification).GetMethod("DrawIcon", PrivateInstance)!
+                .CreateDelegate<Action<Vector2, Vector2>>(notification);
+            var widths = new List<float>();
+            fixture.Backend.BuildUi += () =>
+            {
+                ImGui.SetNextWindowViewport(ImGui.GetMainViewport().ID);
+                ImGui.SetNextWindowSize(new Vector2(100, 80));
+                ImGui.Begin("Notification icons", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoSavedSettings);
+                ImGui.Dummy(Vector2.One);
+                drawIcon(new Vector2(8), new Vector2(32));
+                widths.Add(ImGui.GetItemRectSize().X);
+                ImGui.End();
+            };
+
+            var icon = new TaskCompletionSource<IDalamudTextureWrap>();
+            var logo = new TaskCompletionSource<IDalamudTextureWrap>();
+            cache.Wraps[(int)DalamudAsset.DefaultIcon] = icon.Task;
+            cache.Wraps[(int)DalamudAsset.LogoSmall] = logo.Task;
+            using var timeout = new CancellationTokenSource(Limit);
+            using var unblock = timeout.Token.Register(() =>
+            {
+                icon.TrySetCanceled();
+                logo.TrySetCanceled();
+            });
+            try
+            {
+                fixture.Backend.Step();
+                fixture.Backend.Step();
+                if (logoAvailable)
+                    logo.SetResult(new LoadedTextureWrap(8));
+                else
+                    logo.SetException(new FormatException());
+                fixture.Backend.Step();
+                if (iconAvailable)
+                    icon.SetResult(new LoadedTextureWrap(16));
+                else
+                    icon.SetException(new FormatException());
+                fixture.Backend.Step();
+                fixture.Backend.Step();
+                Assert.False(timeout.IsCancellationRequested);
+            }
+            finally
+            {
+                timeout.Cancel();
+            }
+
+            // With no image the one-pixel dummy stays the last item.
+            var fallback = logoAvailable ? 8f : 1f;
+            var preferred = iconAvailable ? 16f : fallback;
+            Assert.Equal([1f, 1f, fallback, preferred, preferred], widths);
+            Assert.Same(icon.Task, cache.Wraps[(int)DalamudAsset.DefaultIcon]);
+            Assert.Same(logo.Task, cache.Wraps[(int)DalamudAsset.LogoSmall]);
         });
     }
 

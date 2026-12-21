@@ -40,13 +40,9 @@ public partial class SecondaryViewportPresentationTests
             save.WaitAsync(Limit).GetAwaiter().GetResult();
 
             using var logo = File.OpenRead(path);
-            using var finalizer = new DisposeSafety.ScopedFinalizer();
-            var assets = (DalamudAssetManager)RuntimeHelpers.GetUninitializedObject(typeof(DalamudAssetManager));
-            var files = new Task<FileStream>[(int)DalamudAsset.Logo + 1];
-            files[(int)DalamudAsset.Logo] = Task.FromResult(logo);
-            SetField(assets, "fileStreams", files);
-            SetField(assets, "textureWraps", new Task<IDalamudTextureWrap>[files.Length]);
-            SetField(assets, "scopedFinalizer", finalizer);
+            using var cache = new AssetFixture();
+            cache.Files[(int)DalamudAsset.Logo] = Task.FromResult(logo);
+            var assets = cache.Manager;
 
             using var loader = new DynamicPriorityQueueLoader(1);
             SetField(fixture.Textures, "dynamicPriorityTextureLoader", loader);
@@ -82,6 +78,113 @@ public partial class SecondaryViewportPresentationTests
             fixture.Route.Present();
             using var result = conversion.WaitAsync(Limit).GetAwaiter().GetResult();
             Assert.Empty(queue);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PlaceholderWarmupSharesOneLoadWithConcurrentRequests(bool consumerFirst)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new ExportFixture();
+            using var scene = new SceneService<InterfaceManager>(fixture.Route.Manager);
+            using var pending = new SceneService<TextureManager>();
+            using var cache = new AssetFixture();
+            var assets = cache.Manager;
+            const DalamudAsset empty = DalamudAsset.Empty4X4;
+            Assert.DoesNotContain(typeof(TextureManager), Service<DalamudAssetManager>.GetDependencyServices(false));
+            var scheduled = assets.ScheduleEmptyTextureAsync();
+            Assert.False(scheduled.IsCompleted);
+            Assert.Null(cache.Wraps[(int)empty]);
+            var first = consumerFirst ? assets.GetDalamudTextureWrapAsync(empty) : null;
+
+            // Hold render admission so publication and all requests must return before creation can finish.
+            Task<IDalamudTextureWrap> load;
+            lock (typeof(TextureManager).GetField("disposeCts", PrivateInstance)!.GetValue(fixture.Textures)!)
+            {
+                Service<TextureManager>.Provide(fixture.Textures);
+                scheduled.WaitAsync(Limit).GetAwaiter().GetResult();
+                load = Assert.IsAssignableFrom<Task<IDalamudTextureWrap>>(cache.Wraps[(int)empty]);
+                Assert.False(load.IsCompleted);
+                if (consumerFirst)
+                    Assert.Same(first, load);
+                Parallel.For(0, 8, _ => Assert.Same(load, assets.GetDalamudTextureWrapAsync(empty)));
+            }
+
+            var wrap = load.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Equal(4, wrap.Width);
+            Assert.Same(wrap, assets.Empty4X4);
+            cache.Dispose();
+            Assert.True(fixture.Route.PendingRetirements.TryDequeue(out var release));
+            Assert.Empty(fixture.Route.PendingRetirements);
+            release.Callback();
+            Assert.Throws<ObjectDisposedException>(() => wrap.Handle);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PlaceholderWarmupSkipsFailedOrUnavailableTextureManager(bool failed)
+    {
+        RunOnOwner(() =>
+        {
+            using var pending = new SceneService<TextureManager>();
+            using var cache = new AssetFixture();
+            var scheduled = cache.Manager.ScheduleEmptyTextureAsync();
+            if (failed)
+                Service<TextureManager>.ProvideException(new InvalidOperationException("Scene unavailable."));
+            else
+                cache.Dispose();
+
+            scheduled.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Null(cache.Wraps[(int)DalamudAsset.Empty4X4]);
+        });
+    }
+
+    [Fact]
+    public void PlaceholderWarmupKeepsCreationFailureForSynchronousConsumers()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new ExportFixture();
+            using var cache = new AssetFixture();
+            fixture.Route.Manager.CloseRenderQueues();
+            cache.Manager.ScheduleEmptyTextureAsync().WaitAsync(Limit).GetAwaiter().GetResult();
+            var load = cache.Wraps[(int)DalamudAsset.Empty4X4]!;
+            var error = Assert.ThrowsAny<OperationCanceledException>(() => load.WaitAsync(Limit).GetAwaiter().GetResult());
+            Assert.Same(error, Assert.Throws<AggregateException>(() => cache.Manager.Empty4X4).InnerException);
+            Assert.Same(load, cache.Manager.GetDalamudTextureWrapAsync(DalamudAsset.Empty4X4));
+        });
+    }
+
+    [Fact]
+    public void PlaceholderWarmupDrainsAnAdmittedTextureDuringUnload()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new ExportFixture();
+            using var cache = new AssetFixture();
+            var operations = typeof(TextureManager).GetField("activeRenderOperations", PrivateInstance)!;
+            var gate = (Lock)typeof(DisposeSafety.ScopedFinalizer).GetField("objectsLock", PrivateInstance)!.GetValue(cache.Finalizer)!;
+            Task disposal;
+            Task<IDalamudTextureWrap> load;
+            using (gate.EnterScope())
+            {
+                // Pause registration of the real WARP texture while disposal takes its snapshot.
+                cache.Manager.ScheduleEmptyTextureAsync().WaitAsync(Limit).GetAwaiter().GetResult();
+                load = cache.Wraps[(int)DalamudAsset.Empty4X4]!;
+                Assert.True(SpinWait.SpinUntil(() => (int)operations.GetValue(fixture.Textures)! == 1, Limit));
+                disposal = Task.Run(cache.Dispose);
+                Assert.True(cache.Shutdown.WaitHandle.WaitOne(Limit));
+                Assert.False(disposal.IsCompleted);
+            }
+
+            disposal.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.True(load.IsCompletedSuccessfully);
+            Assert.Throws<ObjectDisposedException>(() => load.Result.Handle);
         });
     }
 
@@ -401,6 +504,33 @@ public partial class SecondaryViewportPresentationTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(Limit, TestContext.Current.CancellationToken));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => late.WaitAsync(Limit, TestContext.Current.CancellationToken));
         Assert.Equal(1, queued);
+    }
+
+    private sealed class AssetFixture : IDisposable
+    {
+        private static readonly int SlotCount = (int)Enum.GetValues<DalamudAsset>().Max() + 1;
+
+        public AssetFixture()
+        {
+            var lifetime = this.Finalizer.Add(new CancellationTokenSource());
+            this.Shutdown = lifetime.Token;
+            SetField(this.Manager, "cancellationTokenSource", lifetime);
+            SetField(this.Manager, "scopedFinalizer", this.Finalizer);
+            SetField(this.Manager, "fileStreams", this.Files);
+            SetField(this.Manager, "textureWraps", this.Wraps);
+        }
+
+        public DalamudAssetManager Manager { get; } = (DalamudAssetManager)RuntimeHelpers.GetUninitializedObject(typeof(DalamudAssetManager));
+
+        public DisposeSafety.ScopedFinalizer Finalizer { get; } = new();
+
+        public CancellationToken Shutdown { get; }
+
+        public Task<FileStream>?[] Files { get; } = new Task<FileStream>?[SlotCount];
+
+        public Task<IDalamudTextureWrap>?[] Wraps { get; } = new Task<IDalamudTextureWrap>?[SlotCount];
+
+        public void Dispose() => ((IInternalDisposableService)this.Manager).DisposeService();
     }
 
     private sealed class ExportFixture : IDisposable

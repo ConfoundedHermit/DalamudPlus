@@ -133,7 +133,7 @@ public static class NotificationUtilities
                 plugin.IsThirdParty,
                 out var texture, out _) || texture is null)
         {
-            texture = dam.GetDalamudTextureWrap(DalamudAsset.DefaultIcon);
+            texture = dam.GetDalamudTextureWrap(DalamudAsset.DefaultIcon, defaultWrap: null);
         }
 
         return DrawIconFrom(minCoord, maxCoord, texture);
@@ -145,7 +145,7 @@ public static class NotificationUtilities
     internal static void DrawIconFromDalamudLogo(Vector2 minCoord, Vector2 maxCoord)
     {
         var dam = Service<DalamudAssetManager>.Get();
-        var texture = dam.GetDalamudTextureWrap(DalamudAsset.LogoSmall);
+        var texture = dam.GetDalamudTextureWrap(DalamudAsset.LogoSmall, defaultWrap: null);
         DrawIconFrom(minCoord, maxCoord, texture);
     }
 }

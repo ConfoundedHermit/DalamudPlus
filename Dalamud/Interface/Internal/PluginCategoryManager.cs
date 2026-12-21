@@ -63,7 +63,7 @@ internal class PluginCategoryManager
     private CategoryKind currentCategoryKind = CategoryKind.All;
     private bool isContentDirty;
 
-    private Dictionary<PluginManifest, CategoryKind[]> mapPluginCategories = [];
+    private readonly Dictionary<PluginManifest, CategoryKind[]> mapPluginCategories = new(ReferenceEqualityComparer.Instance);
     private List<CategoryKind> highlightedCategoryKinds = [];
 
     /// <summary>

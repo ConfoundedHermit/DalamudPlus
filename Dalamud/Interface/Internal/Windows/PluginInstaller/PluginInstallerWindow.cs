@@ -57,6 +57,7 @@ internal class PluginInstallerWindow : Window, IDisposable
 
     private readonly Lock listLock = new();
     private readonly PluginAssociationIndex<LocalPlugin, RemotePluginManifest, AvailablePluginUpdate> associations = new();
+    private readonly PluginSearch search = new();
 
     private readonly ProfileManagerWidget profileManagerWidget;
 
@@ -68,6 +69,7 @@ internal class PluginInstallerWindow : Window, IDisposable
     };
 
     private DalamudChangelogManager? dalamudChangelogManager;
+    private ChangelogFilter? changelogFilter;
     private Task? dalamudChangelogRefreshTask;
     private CancellationTokenSource? dalamudChangelogRefreshTaskCts;
 
@@ -264,6 +266,11 @@ internal class PluginInstallerWindow : Window, IDisposable
             pluginManager.OnAvailablePluginsChanged -= this.OnAvailablePluginsChanged;
             pluginManager.OnInstalledPluginsChanged -= this.OnInstalledPluginsChanged;
         }
+
+        using var scope = this.listLock.EnterScope();
+        this.search.Clear();
+        this.changelogFilter = null;
+        this.pluginListAvailableLastResort = [];
     }
 
     /// <summary>
@@ -370,6 +377,7 @@ internal class PluginInstallerWindow : Window, IDisposable
     /// <param name="text">The search term.</param>
     public void SetSearchText(string text)
     {
+        using var scope = this.listLock.EnterScope();
         if (string.IsNullOrEmpty(text))
         {
             this.isSearchTextPrefilled = false;
@@ -377,11 +385,12 @@ internal class PluginInstallerWindow : Window, IDisposable
         }
         else
         {
+            var previousSearchText = this.searchText;
             this.isSearchTextPrefilled = true;
             this.searchText = text;
             this.sortKind = PluginSortKind.SearchScore;
             this.filterText = Locs.SortBy_SearchScore;
-            this.ResortPlugins();
+            this.ApplySearchChange(previousSearchText, true);
         }
     }
 
@@ -518,6 +527,7 @@ internal class PluginInstallerWindow : Window, IDisposable
     /// </summary>
     private void ClearSearch()
     {
+        using var scope = this.listLock.EnterScope();
         var prevSearchText = this.searchText;
         this.searchText = string.Empty;
 
@@ -527,9 +537,7 @@ internal class PluginInstallerWindow : Window, IDisposable
             this.filterText = Locs.SortBy_Alphabetical;
         }
 
-        this.ResortPlugins();
-
-        this.UpdateCategoriesOnSearchChange(prevSearchText);
+        this.ApplySearchChange(prevSearchText, true);
     }
 
     private void SetOpenPage(PluginInstallerOpenKind kind)
@@ -806,15 +814,13 @@ internal class PluginInstallerWindow : Window, IDisposable
                         this.sortKind = PluginSortKind.SearchScore;
                         this.filterText = Locs.SortBy_SearchScore;
                     }
-
-                    this.ResortPlugins();
-                }
-                else if (this.sortKind == PluginSortKind.SearchScore)
-                {
-                    this.ResortPlugins();
                 }
 
-                this.UpdateCategoriesOnSearchChange(prevSearchText);
+                this.ApplySearchChange(prevSearchText, this.adaptiveSort || this.sortKind == PluginSortKind.SearchScore);
+            }
+            else
+            {
+                this.RefreshVisibleSearch();
             }
         }
 
@@ -1330,6 +1336,7 @@ internal class PluginInstallerWindow : Window, IDisposable
     {
         if (this.pluginListInstalled.Count == 0)
         {
+            this.changelogFilter = null;
             ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_SearchNoInstalled);
             return;
         }
@@ -1337,12 +1344,15 @@ internal class PluginInstallerWindow : Window, IDisposable
         if (this.dalamudChangelogRefreshTask?.IsFaulted == true ||
             this.dalamudChangelogRefreshTask?.IsCanceled == true)
         {
+            this.changelogFilter = null;
             ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_ChangelogError);
             return;
         }
 
-        if (this.dalamudChangelogManager?.Changelogs == null)
+        var changelogs = this.dalamudChangelogManager?.Changelogs;
+        if (changelogs == null)
         {
+            this.changelogFilter = null;
             ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_LoadingPlugins);
 
             if (this.dalamudChangelogManager != null &&
@@ -1350,37 +1360,19 @@ internal class PluginInstallerWindow : Window, IDisposable
             {
                 this.dalamudChangelogRefreshTaskCts = new CancellationTokenSource();
                 this.dalamudChangelogRefreshTask =
-                    Task.Run(this.dalamudChangelogManager.ReloadChangelogAsync, this.dalamudChangelogRefreshTaskCts.Token)
-                        .ContinueWith(t =>
-                        {
-                            if (!t.IsCompletedSuccessfully)
-                            {
-                                Log.Error(t.Exception, "Failed to load changelogs.");
-                            }
-                        });
+                    Task.Run(this.dalamudChangelogManager.ReloadChangelogAsync, this.dalamudChangelogRefreshTaskCts.Token);
+                _ = this.dalamudChangelogRefreshTask.ContinueWith(
+                    t => Log.Error(t.Exception, "Failed to load changelogs."),
+                    TaskContinuationOptions.OnlyOnFaulted);
             }
 
             return;
         }
 
-        IEnumerable<IChangelogEntry> changelogs = null;
-        if (displayDalamud && displayPlugins && this.dalamudChangelogManager.Changelogs != null)
-        {
-            changelogs = this.dalamudChangelogManager.Changelogs;
-        }
-        else if (displayDalamud && this.dalamudChangelogManager.Changelogs != null)
-        {
-            changelogs = this.dalamudChangelogManager.Changelogs.OfType<DalamudChangelogEntry>();
-        }
-        else if (displayPlugins)
-        {
-            changelogs = this.dalamudChangelogManager.Changelogs.OfType<PluginChangelogEntry>();
-        }
-
-        var sortedChangelogs = changelogs?.Where(x => this.searchText.IsNullOrWhitespace() || new FuzzyMatcher(this.searchText.ToLowerInvariant(), MatchMode.FuzzyParts).Matches(x.Title.ToLowerInvariant()) > 0)
-                                                            .OrderByDescending(x => x.Date).ToList();
-
-        if (sortedChangelogs == null || sortedChangelogs.Count == 0)
+        this.changelogFilter = ChangelogFilter.GetOrCreate(
+            this.changelogFilter, changelogs, this.searchText, displayDalamud, displayPlugins);
+        var matches = this.changelogFilter.Matches;
+        if (matches.Count == 0)
         {
             ImGui.TextColored(
                 ImGuiColors.DalamudGrey2,
@@ -1391,9 +1383,9 @@ internal class PluginInstallerWindow : Window, IDisposable
             return;
         }
 
-        foreach (var logEntry in sortedChangelogs)
+        for (var i = 0; i < matches.Count; i++)
         {
-            this.DrawChangelog(logEntry);
+            this.DrawChangelog(matches[i]);
         }
     }
 
@@ -1408,7 +1400,7 @@ internal class PluginInstallerWindow : Window, IDisposable
         }
 
         var filteredAvailableManifests = availableManifests
-                                         .Where(rm => !this.IsManifestFiltered(rm))
+                                         .Where(this.search.Matches)
                                          .ToList();
 
         if (filteredAvailableManifests.Count == 0)
@@ -1418,7 +1410,7 @@ internal class PluginInstallerWindow : Window, IDisposable
         var proxies = this.associations.ProjectAvailable(
             category.Select(static m => (m, m.InternalName, m.SourceRepo.IsThirdParty, m.SourceRepo.PluginMasterUrl)),
             this.pluginListInstalled,
-            plugin => this.IsManifestFiltered(plugin.Manifest));
+            plugin => !this.search.Matches(plugin.Manifest));
 
         var configuration = Service<DalamudConfiguration>.Get();
         var showHidden = this.categoryManager.CurrentCategoryKind == PluginCategoryManager.CategoryKind.Hidden;
@@ -1512,7 +1504,7 @@ internal class PluginInstallerWindow : Window, IDisposable
         var favoriteList = configuration.FavoritePluginInternalName;
         var filteredList = pluginList
                           // Filter out plugins that don't match the search if any
-                          .Where(plugin => !this.IsManifestFiltered(plugin.Manifest))
+                          .Where(plugin => this.search.Matches(plugin.Manifest))
                           .Where(plugin => !applyPluginFilters || !this.IsInstalledPluginFiltered(plugin, false))
                           .ToList();
 
@@ -1666,6 +1658,7 @@ internal class PluginInstallerWindow : Window, IDisposable
                 if (!isCurrent)
                 {
                     this.categoryManager.CurrentGroupKind = groupInfo.GroupKind;
+                    this.RefreshVisibleSearch();
                 }
 
                 ImGui.Indent();
@@ -4049,32 +4042,42 @@ internal class PluginInstallerWindow : Window, IDisposable
     private bool IsInstalledPluginUnsupported(LocalPlugin plugin)
         => plugin.IsOutdated || plugin.IsBanned || plugin.IsOrphaned || plugin.IsDecommissioned;
 
-    private bool IsManifestFiltered(IPluginManifest manifest)
+    private void ApplySearchChange(string previousSearchText, bool resort)
     {
-        if (string.IsNullOrWhiteSpace(this.searchText))
-            return false;
+        this.search.SetQuery(this.searchText);
+        this.RefreshSearchScores();
+        if (resort)
+            this.ResortPlugins();
 
-        return this.GetManifestSearchScore(manifest) < 1;
+        this.UpdateCategoriesOnSearchChange(previousSearchText);
     }
 
-    private int GetManifestSearchScore(IPluginManifest manifest)
+    private void RefreshVisibleSearch()
     {
-        var searchString = this.searchText.ToLowerInvariant();
-        var matcher = new FuzzyMatcher(searchString, MatchMode.FuzzyParts);
-        var scores = new List<int> { 0 };
+        // Tags and development manifests can change without a catalog notification.
+        var group = this.categoryManager.CurrentGroupKind;
+        if (group == PluginCategoryManager.GroupKind.Changelog ||
+            this.categoryManager.CurrentCategoryKind == PluginCategoryManager.CategoryKind.PluginProfiles ||
+            this.RefreshSearchScores(group == PluginCategoryManager.GroupKind.Available) == 0)
+            return;
 
-        if (!manifest.Name.IsNullOrEmpty())
-            scores.Add(matcher.Matches(manifest.Name.ToLowerInvariant()) * 110);
-        if (!manifest.InternalName.IsNullOrEmpty())
-            scores.Add(matcher.Matches(manifest.InternalName.ToLowerInvariant()) * 105);
-        if (!manifest.Author.IsNullOrEmpty())
-            scores.Add(matcher.Matches(manifest.Author.ToLowerInvariant()) * 100);
-        if (!manifest.Punchline.IsNullOrEmpty())
-            scores.Add(matcher.Matches(manifest.Punchline.ToLowerInvariant()) * 100);
-        if (manifest.Tags != null)
-            scores.Add(matcher.MatchesAny(manifest.Tags.Select(tag => tag.ToLowerInvariant()).ToArray()) * 100);
+        if (this.sortKind == PluginSortKind.SearchScore)
+            this.ResortPlugins();
 
-        return scores.Max();
+        // Expanded rows are indexed by position, which may now belong to another plugin.
+        this.openPluginCollapsibles.Clear();
+        this.UpdateCategoriesOnSearchChange(null);
+    }
+
+    private int RefreshSearchScores(bool includeAvailable = true)
+    {
+        if (!this.search.IsFiltering && this.sortKind != PluginSortKind.SearchScore)
+            return 0;
+
+        var count = this.search.Refresh(this.pluginListInstalled, static plugin => plugin.Manifest);
+        if (includeAvailable)
+            count += this.search.Refresh(this.pluginListAvailable, static manifest => manifest);
+        return count;
     }
 
     private void OnAvailablePluginsChanged()
@@ -4088,12 +4091,9 @@ internal class PluginInstallerWindow : Window, IDisposable
             // opened), plugins that have been newly installed remain in the available plugin list as installed.
             this.pluginListAvailable = pluginManager.AvailablePlugins.ToList();
             this.pluginListUpdatable = pluginManager.UpdatablePlugins.ToList();
-            this.ResortPlugins();
+            this.hasHiddenPlugins = this.pluginListAvailable.Any(x => configuration.HiddenPluginInternalName.Contains(x.InternalName));
+            this.RefreshPluginLists();
         }
-
-        this.hasHiddenPlugins = this.pluginListAvailable.Any(x => configuration.HiddenPluginInternalName.Contains(x.InternalName));
-
-        this.UpdateCategoriesOnPluginsChange();
     }
 
     private void OnInstalledPluginsChanged()
@@ -4106,10 +4106,8 @@ internal class PluginInstallerWindow : Window, IDisposable
             this.pluginListInstalled = pluginManager.InstalledPlugins.ToList();
             this.pluginListUpdatable = pluginManager.UpdatablePlugins.ToList();
             this.hasDevPlugins = this.pluginListInstalled.Any(plugin => plugin.IsDev);
-            this.ResortPlugins();
+            this.RefreshPluginLists();
         }
-
-        this.UpdateCategoriesOnPluginsChange();
     }
 
     private void ResortPlugins()
@@ -4159,8 +4157,8 @@ internal class PluginInstallerWindow : Window, IDisposable
                 this.pluginListInstalled.Sort((p1, p2) => profman.IsInDefaultProfile(p1.EffectiveWorkingPluginId).CompareTo(profman.IsInDefaultProfile(p2.EffectiveWorkingPluginId)));
                 break;
             case PluginSortKind.SearchScore:
-                this.pluginListAvailable = this.pluginListAvailable.OrderByDescending(this.GetManifestSearchScore).ThenBy(m => m.Name).ToList();
-                this.pluginListInstalled = this.pluginListInstalled.OrderByDescending(p => this.GetManifestSearchScore(p.Manifest)).ThenBy(m => m.Name).ToList();
+                this.pluginListAvailable = this.search.OrderByScore(this.pluginListAvailable, static m => m);
+                this.pluginListInstalled = this.search.OrderByScore(this.pluginListInstalled, static p => p.Manifest);
                 break;
             default:
                 throw new InvalidEnumArgumentException("Unknown plugin sort type.");
@@ -4211,12 +4209,12 @@ internal class PluginInstallerWindow : Window, IDisposable
         }
         else
         {
-            var pluginsMatchingSearch = this.pluginListAvailable.Where(rm => !this.IsManifestFiltered(rm)).ToArray();
+            var pluginsMatchingSearch = this.pluginListAvailable.Where(this.search.Matches).ToArray();
 
             // Check if the search results are different, and close collapsibles whose slot now contains a different plugin
             if (previousSearchText != null)
             {
-                var previousSearchResults = this.pluginListAvailableLastResort.Where(rm => !this.IsManifestFiltered(rm)).ToArray();
+                var previousSearchResults = this.pluginListAvailableLastResort.Where(this.search.Matches).ToArray();
                 if (!previousSearchResults.SequenceEqual(pluginsMatchingSearch))
                 {
                     this.openPluginCollapsibles.RemoveAll(
@@ -4230,8 +4228,10 @@ internal class PluginInstallerWindow : Window, IDisposable
         }
     }
 
-    private void UpdateCategoriesOnPluginsChange()
+    private void RefreshPluginLists()
     {
+        this.RefreshSearchScores();
+        this.ResortPlugins();
         this.categoryManager.BuildCategories(this.pluginListAvailable);
         this.UpdateCategoriesOnSearchChange(null);
     }

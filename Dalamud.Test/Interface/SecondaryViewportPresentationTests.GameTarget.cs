@@ -250,6 +250,7 @@ public partial class SecondaryViewportPresentationTests
                 target.ReleaseTexture();
                 using (backend.BeginResize())
                 {
+                    Assert.True(backend.IsMainViewportFullScreen());
                     backend.OnPreResize();
                     var resize = ComMethod<ResizeChain>(target.SwapChain, 13);
                     Assert.Equal(0, resize(target.SwapChain, 0, 230, 110, DXGI_FORMAT.DXGI_FORMAT_UNKNOWN, 0));
@@ -483,6 +484,14 @@ public partial class SecondaryViewportPresentationTests
         public nint ActiveTexture { get; set; }
 
         public (nint Kernel, nint Chain, nint Texture) GetGameTarget() => (this.Kernel, this.ActiveChain, this.ActiveTexture);
+
+        public void UseViewportChain(BackendConstructionTests.NativeComObject chain, GameFullscreen getFullscreenState)
+        {
+            var describe = ComMethod<ReadChainDescription>(this.SwapChain, 12);
+            chain.SetCallback(11, getFullscreenState);
+            chain.SetCallback(12, new ReadChainDescription((nint _, out DXGI_SWAP_CHAIN_DESC desc) => describe(this.SwapChain, out desc)));
+            this.ActiveChain = chain.Address;
+        }
 
         public void CreateBackend(bool protection)
         {

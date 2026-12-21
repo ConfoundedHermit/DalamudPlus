@@ -63,8 +63,9 @@ internal unsafe partial class InterfaceManager
 
     private void UpdateGameViewportFlags()
     {
-        var disabled = this.dalamudConfiguration.IsDisableViewport || this.backend!.IsMainViewportFullScreen() ||
-                       ImGui.GetPlatformIO().Monitors.Size == 1;
+        var disabled = this.dalamudConfiguration.IsDisableViewport ||
+                       ImGui.GetPlatformIO().Monitors.Size == 1 ||
+                       this.backend!.IsMainViewportFullScreen();
         if (disabled)
             ImGui.GetIO().ConfigFlags &= ~ImGuiConfigFlags.ViewportsEnable;
         else

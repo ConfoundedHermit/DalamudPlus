@@ -23,6 +23,7 @@ using Dalamud.Utility;
 using Dalamud.Utility.Timing;
 
 using TerraFX.Interop.DirectX;
+using TerraFX.Interop.Windows;
 
 using Xunit;
 
@@ -431,6 +432,70 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Fact]
+    public void GameViewportPolicyQueriesOnlyTheCurrentChainWhenNeeded()
+    {
+        RunOnOwner(() =>
+        {
+            using var windowed = new BackendConstructionTests.NativeComObject(18);
+            using var fullscreen = new BackendConstructionTests.NativeComObject(18);
+            using var target = new GameTargetFixture(createBackend: false);
+            var queries = new List<nint>();
+            var status = 0;
+            target.UseViewportChain(windowed, GetFullscreenState);
+            target.CreateBackend(protection: false);
+            using var route = new GameRouteFixture(target);
+            var otherFlags = ImGui.GetIO().ConfigFlags & ~ImGuiConfigFlags.ViewportsEnable;
+
+            // The first policy check precedes Win32's initial monitor update.
+            route.Configuration.IsDisableViewport = false;
+            CheckFrame(0, true, windowed.Address);
+            route.Configuration.IsDisableViewport = true;
+            CheckFrame(2, false);
+
+            route.Configuration.IsDisableViewport = false;
+            CheckFrame(1, false);
+            CheckFrame(2, true, windowed.Address);
+            CheckFrame(1, false);
+            CheckFrame(2, true, windowed.Address);
+
+            status = E.E_FAIL;
+            CheckFrame(2, false, windowed.Address);
+            status = 0;
+            CheckFrame(2, true, windowed.Address);
+
+            target.UseViewportChain(fullscreen, GetFullscreenState);
+            CheckFrame(2, false, fullscreen.Address);
+            Assert.Equal(1, windowed.ReferenceCount);
+
+            int GetFullscreenState(nint chain, out int value, nint output)
+            {
+                queries.Add(chain);
+                value = chain == fullscreen.Address ? 1 : 0;
+                return status;
+            }
+
+            void CheckFrame(int monitorCount, bool enabled, params nint[] expectedQueries)
+            {
+                ref var monitors = ref ImGui.GetPlatformIO().Monitors;
+                monitors.Resize(monitorCount);
+                var size = new Vector2(1920, 1080);
+                for (var i = 0; i < monitorCount; i++)
+                {
+                    var pos = new Vector2(i * size.X, 0);
+                    monitors[i] = new ImGuiPlatformMonitor(pos, size, pos, size, 1f);
+                }
+
+                queries.Clear();
+                var previous = route.Manager.CumulativePresentCalls;
+                route.Present();
+                Assert.Equal(previous + 1, route.Manager.CumulativePresentCalls);
+                Assert.Equal(expectedQueries, queries);
+                Assert.Equal(enabled ? otherFlags | ImGuiConfigFlags.ViewportsEnable : otherFlags, ImGui.GetIO().ConfigFlags);
+            }
+        });
+    }
+
+    [Fact]
     public void GamePresentDrainsGuardedWorkWhileWaitingForFontsAndAfterConfirmedLoss()
     {
         RunOnOwner(() =>
@@ -698,7 +763,7 @@ public partial class SecondaryViewportPresentationTests
         public GameRouteFixture(GameTargetFixture target)
         {
             this.target = target;
-            SetField(this.Manager, "dalamudConfiguration", new DalamudConfiguration { IsDisableViewport = true });
+            SetField(this.Manager, "dalamudConfiguration", this.Configuration);
             SetField(this.Manager, "dalamudAtlas", DispatchProxy.Create<IFontAtlas, PresentationTestFixture.ReadyAtlasProxy>());
             SetField(this.Manager, "backend", target.Backend);
             SetField(this.Manager, "getGameTarget", (Func<(nint, nint, nint)>)target.GetGameTarget);
@@ -732,6 +797,8 @@ public partial class SecondaryViewportPresentationTests
         public event Action? NativeResize;
 
         public InterfaceManager Manager => this.hooks.Manager;
+
+        public DalamudConfiguration Configuration { get; } = new() { IsDisableViewport = true };
 
         public int NativeCalls { get; private set; }
 

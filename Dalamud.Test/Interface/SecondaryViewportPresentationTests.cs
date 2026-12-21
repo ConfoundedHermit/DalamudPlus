@@ -571,6 +571,93 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Fact]
+    public void BlurRegionsKeepSeparateWritesToSharedTargetsAtOddSizes()
+    {
+        var full = new RECT(0, 0, 1921, 1081);
+        var composite = new RECT(129, 87, 553, 302);
+        var regions = Dx11Renderer.GetBlurRegions(full, composite, 1.5f, BlurTarget(full));
+
+        Assert.Equal(new RECT(66, 18, 622, 366), regions.Source);
+        Assert.Equal(new RECT(34, 10, 310, 182), regions.DownHalf);
+        Assert.Equal(new RECT(18, 6, 154, 90), regions.DownQuarter);
+        Assert.Equal(new RECT(10, 4, 76, 44), regions.Eighth);
+        Assert.Equal(new RECT(27, 16, 144, 81), regions.UpQuarter);
+        Assert.Equal(new RECT(61, 40, 280, 155), regions.UpHalf);
+        Assert.Equal(composite, regions.Composite);
+    }
+
+    [Theory]
+    [InlineData(1, 1081, 0, 1040, 1, 1081, 8f)]
+    [InlineData(1921, 7, 0, 0, 32, 7, 0.05f)]
+    [InlineData(601, 561, 249, 251, 272, 274, 8f)]
+    [InlineData(16383, 16384, 16329, 16321, 16383, 16384, 8f)]
+    public void BlurRegionsIncludeBothBilinearNeighborsAtEveryPass(
+        int width, int height, int left, int top, int right, int bottom, float strength)
+    {
+        var full = new RECT(0, 0, width, height);
+        var regions = Dx11Renderer.GetBlurRegions(full, new RECT(left, top, right, bottom), strength, BlurTarget(full));
+        Assert.NotEqual(full, regions.Source);
+        RECT[] writes = [regions.Source, regions.DownHalf, regions.DownQuarter, regions.Eighth, regions.UpQuarter, regions.UpHalf, regions.Composite];
+        int[] scales = [1, 2, 4, 8, 4, 2, 1];
+        double[] taps = [0.5, 1, 2, 8, 4, 2];
+        for (var i = 0; i < taps.Length; i++)
+        {
+            var input = writes[i];
+            var output = writes[i + 1];
+            CheckAxis(width, input.left, input.right, output.left, output.right, i);
+            CheckAxis(height, input.top, input.bottom, output.top, output.bottom, i);
+        }
+
+        void CheckAxis(int size, int start, int end, int first, int limit, int pass)
+        {
+            var inputSize = Math.Max(1, size / scales[pass]);
+            var outputSize = Math.Max(1, size / scales[pass + 1]);
+            Assert.InRange(start, 0, inputSize - 1);
+            Assert.InRange(end, start + 1, inputSize);
+            // The outermost taps at opposite ends of the draw bound all intermediate samples.
+            var radius = taps[pass] * (1 + strength) / size;
+            var low = ((first + 0.5) / outputSize) - radius;
+            var high = ((limit - 0.5) / outputSize) + radius;
+            Assert.InRange(Math.Max(0, (int)Math.Floor((low * inputSize) - 0.5)), start, end - 1);
+            Assert.InRange(Math.Min(inputSize - 1, (int)Math.Floor((high * inputSize) - 0.5) + 1), start, end - 1);
+        }
+    }
+
+    [Fact]
+    public void BlurRegionsFallBackTogetherAndKeepTheCompositeScissor()
+    {
+        var full = new RECT(0, 0, 160, 100);
+        var target = BlurTarget(full);
+        var small = new RECT(9, 11, 32, 34);
+        Assert.NotEqual(full, Dx11Renderer.GetBlurRegions(full, small, 1.5f, target).Source);
+        Check(target, new RECT(65, 40, 90, 58)); // The taps expand this small mask to nearly the whole scene.
+        Check(target, new RECT(160, 0, 160, 100));
+        Check(target, full);
+        Check(target, small, float.NaN);
+        Check(target, small, float.PositiveInfinity);
+        Check(target, small, -1);
+        Check(target, small, float.MaxValue);
+        Check(target with { Width = 159 }, small);
+        Check(target with { Height = 101 }, small);
+        Check(target with { ArraySize = 2 }, small);
+        Check(target with { MipLevels = 2 }, small);
+        Check(target with { SampleDesc = new(4, 0) }, small);
+        Check(target with { Format = DXGI_FORMAT.DXGI_FORMAT_UNKNOWN }, small);
+
+        void Check(D3D11_TEXTURE2D_DESC desc, RECT composite, float strength = 1.5f)
+        {
+            var regions = Dx11Renderer.GetBlurRegions(full, composite, strength, desc);
+            Assert.Equal(full, regions.Source);
+            Assert.Equal(new RECT(0, 0, 80, 50), regions.DownHalf);
+            Assert.Equal(new RECT(0, 0, 40, 25), regions.DownQuarter);
+            Assert.Equal(new RECT(0, 0, 20, 12), regions.Eighth);
+            Assert.Equal(regions.DownQuarter, regions.UpQuarter);
+            Assert.Equal(regions.DownHalf, regions.UpHalf);
+            Assert.Equal(composite, regions.Composite);
+        }
+    }
+
+    [Fact]
     public void SmoothMotionBlursTheCurrentSceneBetweenCallbackLayers()
     {
         RunOnOwner(() =>
@@ -758,6 +845,16 @@ public partial class SecondaryViewportPresentationTests
 
         public void Dispose() => ContainerSource.SetValue(null, this.previousSource);
     }
+
+    private static D3D11_TEXTURE2D_DESC BlurTarget(RECT full) => new()
+    {
+        Width = (uint)full.right,
+        Height = (uint)full.bottom,
+        MipLevels = 1,
+        ArraySize = 1,
+        Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc = new(1, 0),
+    };
 
     private static nint NativeAddress<T>(T value)
         where T : struct => Unsafe.As<T, nint>(ref value);

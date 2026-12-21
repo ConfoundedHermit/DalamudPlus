@@ -781,6 +781,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             D3D11_TEXTURE2D_DESC rtDesc;
                             renderTargetTexture->GetDesc(&rtDesc);
                             var scratch = this.GetBlurScratch(w, h, rtDesc.Format);
+                            var scFull = new RECT(0, 0, w, h);
+                            var regions = GetBlurRegions(scFull, GetBlurScissor(blurV4, rounding, scFull), blurStrength, rtDesc);
 
                             // Clear all bindings from previous commands
                             ID3D11ShaderResourceView* nullSrv = null;
@@ -788,12 +790,26 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                                 this.context.Get()->PSSetShaderResources(s, 1, &nullSrv);
                             this.context.Get()->OMSetRenderTargets(0, null, null);
 
-                            // Snapshot the current RT into the capture texture
-                            using (this.BeginGpu(DetailPhase.Blur, detailPass, blur))
+                            // Capture the live scene at the same coordinates used by the full-size UVs.
+                            var capture = (ID3D11Resource*)scratch.Capture.Texture.Get();
+                            var scene = (ID3D11Resource*)renderTargetTexture;
+                            if (regions.Source == scFull)
                             {
-                                this.context.Get()->CopyResource(
-                                    (ID3D11Resource*)scratch.Capture.Texture.Get(),
-                                    (ID3D11Resource*)renderTargetTexture);
+                                using (this.BeginGpu(DetailPhase.Blur, detailPass, blur))
+                                    this.context.Get()->CopyResource(capture, scene);
+                            }
+                            else
+                            {
+                                var box = new D3D11_BOX
+                                {
+                                    left = (uint)regions.Source.left,
+                                    top = (uint)regions.Source.top,
+                                    right = (uint)regions.Source.right,
+                                    bottom = (uint)regions.Source.bottom,
+                                    back = 1,
+                                };
+                                using (this.BeginGpu(DetailPhase.Blur, detailPass, blur))
+                                    this.context.Get()->CopySubresourceRegion(capture, 0, box.left, box.top, 0, scene, 0, &box);
                             }
 
                             D3D11_MAPPED_SUBRESOURCE cbMap;
@@ -810,10 +826,6 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             var vpHalf = new D3D11_VIEWPORT(0, 0, halfW, halfH);
                             var vpQuarter = new D3D11_VIEWPORT(0, 0, quarterW, quarterH);
                             var vpEighth = new D3D11_VIEWPORT(0, 0, eighthW, eighthH);
-                            var scFull = new RECT(0, 0, w, h);
-                            var scHalf = new RECT(0, 0, halfW, halfH);
-                            var scQuarter = new RECT(0, 0, quarterW, quarterH);
-                            var scEighth = new RECT(0, 0, eighthW, eighthH);
 
                             // Common pipeline state for all passes
                             this.context.Get()->RSSetState(this.rasterizerState);
@@ -840,7 +852,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->Unmap((ID3D11Resource*)this.blurConstantBuffer.Get(), 0);
 
                             this.context.Get()->RSSetViewports(1, &vpHalf);
-                            this.context.Get()->RSSetScissorRects(1, &scHalf);
+                            this.context.Get()->RSSetScissorRects(1, &regions.DownHalf);
                             this.context.Get()->PSSetShader(this.kawaseDownsamplePixelShader, null, 0);
                             var capSrv = scratch.Capture.Srv.Get();
                             this.context.Get()->PSSetShaderResources(0, 1, &capSrv);
@@ -860,7 +872,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->Unmap((ID3D11Resource*)this.blurConstantBuffer.Get(), 0);
 
                             this.context.Get()->RSSetViewports(1, &vpQuarter);
-                            this.context.Get()->RSSetScissorRects(1, &scQuarter);
+                            this.context.Get()->RSSetScissorRects(1, &regions.DownQuarter);
                             var halfSrv = scratch.Half.Srv.Get();
                             this.context.Get()->PSSetShaderResources(0, 1, &halfSrv);
                             var quarterRtv = scratch.Quarter.Rtv.Get();
@@ -879,7 +891,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->Unmap((ID3D11Resource*)this.blurConstantBuffer.Get(), 0);
 
                             this.context.Get()->RSSetViewports(1, &vpEighth);
-                            this.context.Get()->RSSetScissorRects(1, &scEighth);
+                            this.context.Get()->RSSetScissorRects(1, &regions.Eighth);
                             var quarterSrv = scratch.Quarter.Srv.Get();
                             this.context.Get()->PSSetShaderResources(0, 1, &quarterSrv);
                             var eighthRtv = scratch.Eighth.Rtv.Get();
@@ -890,7 +902,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
                             // Pass 4, upsample eighth-resto quarter-res
                             this.context.Get()->RSSetViewports(1, &vpQuarter);
-                            this.context.Get()->RSSetScissorRects(1, &scQuarter);
+                            this.context.Get()->RSSetScissorRects(1, &regions.UpQuarter);
                             this.context.Get()->PSSetShader(this.kawaseUpsamplePixelShader, null, 0);
                             var eighthSrv = scratch.Eighth.Srv.Get();
                             this.context.Get()->PSSetShaderResources(0, 1, &eighthSrv);
@@ -909,7 +921,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->Unmap((ID3D11Resource*)this.blurConstantBuffer.Get(), 0);
 
                             this.context.Get()->RSSetViewports(1, &vpHalf);
-                            this.context.Get()->RSSetScissorRects(1, &scHalf);
+                            this.context.Get()->RSSetScissorRects(1, &regions.UpHalf);
                             this.context.Get()->PSSetShaderResources(0, 1, &quarterSrv);
                             this.context.Get()->OMSetRenderTargets(1, &halfRtv, null);
                             this.context.Get()->Draw(3, 0);
@@ -944,9 +956,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
                             this.context.Get()->Unmap((ID3D11Resource*)this.blurConstantBuffer.Get(), 0);
 
-                            var scComposite = GetBlurScissor(blurV4, rounding, scFull);
                             this.context.Get()->RSSetViewports(1, &vpFull);
-                            this.context.Get()->RSSetScissorRects(1, &scComposite);
+                            this.context.Get()->RSSetScissorRects(1, &regions.Composite);
                             var blendColor = default(Vector4);
                             this.context.Get()->OMSetBlendState(
                                 this.blurBlendState, (float*)&blendColor, 0xffffffff);
@@ -958,7 +969,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->Draw(3, 0);
 
                             // SetupRenderState leaves the scissor visible to the next callback.
-                            if (scComposite != scFull)
+                            if (regions.Composite != scFull)
                                 this.context.Get()->RSSetScissorRects(1, &scFull);
 
                             // Clean up all bindings before SetupRenderState restores ImGui state

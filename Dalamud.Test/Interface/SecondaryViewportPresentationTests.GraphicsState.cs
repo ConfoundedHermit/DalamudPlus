@@ -94,13 +94,17 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void BlurScissorMatchesUnclippedPixelsAndRestoresTheFullTarget(bool secondary)
+    [InlineData(false, 1.5f, 0)]
+    [InlineData(true, 1.5f, 0)]
+    [InlineData(true, 0.05f, 0)]
+    [InlineData(true, 8f, 240)]
+    public void BlurScissorMatchesUnclippedPixelsAndRestoresTheFullTarget(bool secondary, float strength, int inset)
     {
         RunOnOwner(() =>
         {
-            using var fixture = new BackendFixture(secondarySize: new Vector2(121, 81));
+            var offset = new Vector2(inset);
+            var secondarySize = new Vector2(121, 81) + (2 * offset);
+            using var fixture = new BackendFixture(secondarySize: secondarySize);
             var backend = fixture.Backend;
             backend.Step();
             backend.Step();
@@ -113,21 +117,39 @@ public partial class SecondaryViewportPresentationTests
             if (secondary)
             {
                 Assert.NotEqual(ImGui.GetMainViewport().Pos, viewport.Pos);
-                Assert.Equal(new Vector2(121, 81), viewport.Size);
+                Assert.Equal(secondarySize, viewport.Size);
             }
 
             var masks = GC.AllocateArray<BlurCallbackData>(2, pinned: true);
-            masks[0] = new() { Rounding = 5, BlurStrength = 1.5f, NoiseOpacity = 0.2f };
+            masks[0] = new() { Rounding = 5, BlurStrength = strength, NoiseOpacity = 0.2f };
             masks[1] = new() { LuminosityColor = Vector4.One, TintColor = new Vector4(0, 1, 0, 0.5f) };
             var frames = new List<int[]>();
+            var fullCopy = true;
+            var checkScratch = false;
             Exception? failure = null;
+            DrawCallback prime = (_, _) => fixture.ClearBoundTarget(new Vector4(1, 0, 1, 1));
             DrawCallback clear = (_, _) => fixture.ClearBoundTarget(Vector4.Zero);
+            DrawCallback capture = (_, _) => failure ??= Record.Exception(() =>
+            {
+                var texture = AcquireBoundTexture(context);
+                try
+                {
+                    var box = new D3D11_BOX { right = (uint)width, bottom = (uint)height, back = 1 };
+                    ComMethod<CopyTexel>(context, 46)(context, ScratchTexture("Capture"), 0, 0, 0, 0, texture, 0, box);
+                }
+                finally
+                {
+                    Marshal.Release(texture);
+                }
+            });
             DrawCallback inspect = (_, _) => failure ??= Record.Exception(() =>
             {
                 Assert.Equal(new RECT(0, 0, width, height), pipeline.GetSingleScissor());
                 var texture = AcquireBoundTexture(context);
                 try
                 {
+                    if (checkScratch && frames.Count == 0)
+                        CheckScratchWrites(texture);
                     frames.Add(ReadRgbaPixels(device, context, texture, 0, 0, width, height));
                 }
                 finally
@@ -141,14 +163,22 @@ public partial class SecondaryViewportPresentationTests
             backend.BuildUi += () =>
             {
                 var list = ImGui.GetForegroundDrawList(viewport);
+                // Seed the entire scratch set with magenta before drawing the actual scene.
+                AddCallback(NativeAddress(list), Marshal.GetFunctionPointerForDelegate(prime), 0);
+                AddCallback(NativeAddress(list), (nint)CustomImDrawCallbackEnum.Blur, Marshal.UnsafeAddrOfPinnedArrayElement(masks, 0));
                 AddCallback(NativeAddress(list), Marshal.GetFunctionPointerForDelegate(clear), 0);
-                Blur(new(10.25f, 12.25f), new(30.75f, 32.75f), 0);
-                Blur(new(-4, -3), new(21.25f, 24.75f), 1);
-                Blur(new(24.75f, 26.25f), viewport.Size + new Vector2(5), 0);
+                var origin = viewport.Pos + offset;
+                list.AddRectFilled(origin + new Vector2(16, 18), origin + new Vector2(25, 26), 0xff00ff00);
+                Blur(offset + new Vector2(10.25f, 12.25f), offset + new Vector2(30.75f, 32.75f), 0);
+                list.AddRectFilled(origin + new Vector2(8, 10), origin + new Vector2(18, 20), 0xff0000ff);
+                Blur(new(-4, -3), offset + new Vector2(21.25f, 24.75f), 1);
+                Blur(offset + new Vector2(24.75f, 26.25f), viewport.Size + new Vector2(5), 0);
                 Blur(new(width + 2, 0), new(width + 20, height), 1);
 
                 void Blur(Vector2 min, Vector2 max, int index)
                 {
+                    if (fullCopy)
+                        AddCallback(NativeAddress(list), Marshal.GetFunctionPointerForDelegate(capture), 0);
                     list.PushClipRect(viewport.Pos + min, viewport.Pos + max, false);
                     AddCallback(NativeAddress(list), (nint)CustomImDrawCallbackEnum.Blur, Marshal.UnsafeAddrOfPinnedArrayElement(masks, index));
                     list.PopClipRect();
@@ -156,7 +186,7 @@ public partial class SecondaryViewportPresentationTests
                 }
             };
 
-            // Disable scissoring for the reference so the original shader alone determines coverage.
+            // The reference refreshes the entire capture before every blur and disables all six scissors.
             var original = ReadComPointer(backend.Renderer, "rasterizerState");
             ComMethod<GetRasterizerDesc>(original, 7)(original, out var desc);
             Assert.True(desc.ScissorEnable);
@@ -172,13 +202,17 @@ public partial class SecondaryViewportPresentationTests
                 Marshal.Release(reference);
             }
 
-            Assert.Equal(0, expected[0][(12 * width) + 10]);
-            Assert.InRange((uint)expected[0][(22 * width) + 10] >> 24, 1u, 254u);
-            Assert.Equal(255u, (uint)expected[0][(22 * width) + 20] >> 24);
+            var start = (inset * width) + inset;
+            Assert.Equal(0, expected[0][start + (12 * width) + 10]);
+            Assert.InRange((uint)expected[0][start + (22 * width) + 10] >> 24, 1u, 254u);
+            Assert.Equal(255u, (uint)expected[0][start + (22 * width) + 20] >> 24);
             Assert.NotEqual(expected[0][0], expected[1][0]);
             Assert.NotEqual(expected[1][^1], expected[2][^1]);
             Assert.Equal(expected[2], expected[3]);
+            fullCopy = false;
+            checkScratch = true;
             var actual = Render();
+            checkScratch = false;
             for (var i = 0; i < expected.Length; i++)
                 Assert.Equal(expected[i], actual[i]);
 
@@ -188,8 +222,41 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(unmasked[2], unmasked[3]);
 
             GC.KeepAlive(masks);
+            GC.KeepAlive(prime);
             GC.KeepAlive(clear);
+            GC.KeepAlive(capture);
             GC.KeepAlive(inspect);
+
+            nint ScratchTexture(string name)
+            {
+                var scratch = typeof(Dx11Renderer).GetField("blurScratch", PrivateInstance)!.GetValue(backend.Renderer)!;
+                var surface = scratch.GetType().GetField(name)!.GetValue(scratch)!;
+                return NativeAddress((ComPtr<ID3D11Texture2D>)surface.GetType().GetField("Texture")!.GetValue(surface)!);
+            }
+
+            void CheckScratchWrites(nint texture)
+            {
+                ComMethod<GetBlurTargetDesc>(texture, 10)(texture, out var target);
+                var composite = new RECT(inset + 9, inset + 11, inset + 32, inset + 34);
+                var regions = Dx11Renderer.GetBlurRegions(new RECT(0, 0, width, height), composite, strength, target);
+                Check("Capture", 1, regions.Source);
+                Check("Half", 2, regions.DownHalf);
+                Check("Quarter", 4, regions.DownQuarter);
+                Check("Eighth", 8, regions.Eighth);
+
+                // The upsample writes stay inside the earlier downsample rectangles.
+                void Check(string name, int scale, RECT bounds)
+                {
+                    const int magenta = unchecked((int)0xffff00ff);
+                    var stride = width / scale;
+                    var pixels = ReadRgbaPixels(device, context, ScratchTexture(name), 0, 0, stride, height / scale);
+                    var area = (bounds.right - bounds.left) * (bounds.bottom - bounds.top);
+                    Assert.True(area < pixels.Length);
+                    Assert.Equal(area, pixels.Length - pixels.AsSpan().Count(magenta));
+                    Assert.NotEqual(magenta, pixels[(bounds.top * stride) + bounds.left]);
+                    Assert.NotEqual(magenta, pixels[((bounds.bottom - 1) * stride) + bounds.right - 1]);
+                }
+            }
 
             int[][] RenderWith(string field, nint replacement)
             {
@@ -470,6 +537,9 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(0x8000ff00u, offscreen.ReadPixel(20, 20));
         });
     }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GetBlurTargetDesc(nint texture, out D3D11_TEXTURE2D_DESC description);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void GetRasterizerDesc(nint state, out D3D11_RASTERIZER_DESC description);

@@ -56,6 +56,7 @@ internal class PluginInstallerWindow : Window, IDisposable
     private readonly DateTime timeLoaded;
 
     private readonly Lock listLock = new();
+    private readonly PluginAssociationIndex<LocalPlugin, RemotePluginManifest, AvailablePluginUpdate> associations = new();
 
     private readonly ProfileManagerWidget profileManagerWidget;
 
@@ -1396,20 +1397,14 @@ internal class PluginInstallerWindow : Window, IDisposable
         }
     }
 
-#pragma warning disable SA1201
-    private record PluginInstallerAvailablePluginProxy(RemotePluginManifest? RemoteManifest, LocalPlugin? LocalPlugin);
-
-    private IEnumerable<PluginInstallerAvailablePluginProxy> GatherProxies()
+    private List<(RemotePluginManifest? RemoteManifest, LocalPlugin? LocalPlugin)> GatherProxies()
     {
-        var proxies = new List<PluginInstallerAvailablePluginProxy>();
-
         var availableManifests = this.pluginListAvailable;
-        var installedPlugins = this.pluginListInstalled.ToList(); // Copy intended
 
         if (availableManifests.Count == 0)
         {
             ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_SearchNoCompatible);
-            return proxies;
+            return [];
         }
 
         var filteredAvailableManifests = availableManifests
@@ -1417,59 +1412,21 @@ internal class PluginInstallerWindow : Window, IDisposable
                                          .ToList();
 
         if (filteredAvailableManifests.Count == 0)
-        {
-            return proxies;
-        }
+            return [];
 
-        // Go through all AVAILABLE manifests, associate them with a NON-DEV local plugin, if one is available, and remove it from the pile
-        foreach (var availableManifest in this.categoryManager.GetCurrentCategoryContent(filteredAvailableManifests).Cast<RemotePluginManifest>())
-        {
-            var plugin = this.pluginListInstalled
-                             .FirstOrDefault(plugin => plugin.Manifest.InternalName == availableManifest.InternalName &&
-                                        (!availableManifest.SourceRepo.IsThirdParty || plugin.Manifest.InstalledFromUrl == availableManifest.SourceRepo.PluginMasterUrl) &&
-                                        !plugin.IsDev);
-
-            // We "consumed" this plugin from the pile and remove it.
-            if (plugin != null)
-            {
-                installedPlugins.Remove(plugin);
-                proxies.Add(new PluginInstallerAvailablePluginProxy(availableManifest, plugin));
-
-                continue;
-            }
-
-            proxies.Add(new PluginInstallerAvailablePluginProxy(availableManifest, null));
-        }
-
-        // Now, add all applicable local plugins that haven't been "used up", in most cases either dev or orphaned plugins.
-        foreach (var installedPlugin in installedPlugins)
-        {
-            if (this.IsManifestFiltered(installedPlugin.Manifest))
-                continue;
-
-            // TODO: We should also check categories here, for good measure
-
-            proxies.Add(new PluginInstallerAvailablePluginProxy(null, installedPlugin));
-        }
+        var category = this.categoryManager.GetCurrentCategoryContent(filteredAvailableManifests).Cast<RemotePluginManifest>();
+        var proxies = this.associations.ProjectAvailable(
+            category.Select(static m => (m, m.InternalName, m.SourceRepo.IsThirdParty, m.SourceRepo.PluginMasterUrl)),
+            this.pluginListInstalled,
+            plugin => this.IsManifestFiltered(plugin.Manifest));
 
         var configuration = Service<DalamudConfiguration>.Get();
-        bool IsProxyHidden(PluginInstallerAvailablePluginProxy proxy)
-        {
-            var isHidden =
-                configuration.HiddenPluginInternalName.Contains(proxy.RemoteManifest?.InternalName);
-            if (this.categoryManager.CurrentCategoryKind == PluginCategoryManager.CategoryKind.Hidden)
-                return isHidden;
-            return !isHidden;
-        }
-
-        // Filter out plugins that are not hidden
-        proxies = proxies.Where(proxy => !this.IsAvailablePluginProxyFiltered(proxy))
-                 .Where(IsProxyHidden)
-                 .ToList();
+        var showHidden = this.categoryManager.CurrentCategoryKind == PluginCategoryManager.CategoryKind.Hidden;
+        proxies.RemoveAll(proxy => this.IsAvailablePluginProxyFiltered(proxy) ||
+                                   configuration.HiddenPluginInternalName.Contains(proxy.RemoteManifest?.InternalName) != showHidden);
 
         return proxies;
     }
-#pragma warning restore SA1201
 
 #pragma warning disable SA1204
     private static void DrawMutedBodyText(string text, float paddingBefore, float paddingAfter)
@@ -1502,7 +1459,7 @@ internal class PluginInstallerWindow : Window, IDisposable
 
             if (proxy.LocalPlugin != null)
             {
-                var update = this.pluginListUpdatable.FirstOrDefault(up => up.InstalledPlugin == proxy.LocalPlugin);
+                var update = this.associations.FindUpdate(proxy.LocalPlugin);
                 this.DrawInstalledPlugin(proxy.LocalPlugin, i++, proxy.RemoteManifest, update, true);
             }
             else if (proxy.RemoteManifest != null)
@@ -1590,14 +1547,11 @@ internal class PluginInstallerWindow : Window, IDisposable
 
             if (filter != InstalledPluginListFilter.Dev)
             {
-                update = this.pluginListUpdatable.FirstOrDefault(up => up.InstalledPlugin == plugin);
+                update = this.associations.FindUpdate(plugin);
                 if (filter == InstalledPluginListFilter.Updateable && update == null)
                     continue;
 
-                // Find the applicable remote manifest
-                remoteManifest = this.pluginListAvailable
-                                         .FirstOrDefault(rm => rm.InternalName == plugin.Manifest.InternalName &&
-                                                               rm.RepoUrl == plugin.Manifest.RepoUrl);
+                remoteManifest = this.associations.FindRemote(plugin.Manifest.InternalName, plugin.Manifest.RepoUrl);
             }
             else if (!plugin.IsDev)
             {
@@ -2882,7 +2836,7 @@ internal class PluginInstallerWindow : Window, IDisposable
             label += Locs.PluginTitleMod_TestingVersion;
         }
 
-        var hasTestingAvailable = this.pluginListAvailable.Any(x => x.InternalName == plugin.InternalName && x.IsAvailableForTesting);
+        var hasTestingAvailable = this.associations.HasTesting(plugin.InternalName);
         if (hasTestingAvailable && configuration.DoPluginTest && testingOptIn == null)
         {
             label += Locs.PluginTitleMod_TestingAvailable;
@@ -3041,8 +2995,7 @@ internal class PluginInstallerWindow : Window, IDisposable
             ImGui.SameLine();
             ImGui.TextColored(ImGuiColors.DalamudGrey3, downloadText);
 
-            var acceptsFeedback =
-                this.pluginListAvailable.Any(x => x.InternalName == plugin.InternalName && x.AcceptsFeedback);
+            var acceptsFeedback = this.associations.AcceptsFeedback(plugin.InternalName);
 
             var isThirdParty = plugin.IsThirdParty;
             var canFeedback = !isThirdParty &&
@@ -4044,7 +3997,7 @@ internal class PluginInstallerWindow : Window, IDisposable
         return installedFilterActive || !this.showThirdPartyPlugins || !this.showUnsupportedPlugins;
     }
 
-    private bool IsAvailablePluginProxyFiltered(PluginInstallerAvailablePluginProxy proxy)
+    private bool IsAvailablePluginProxyFiltered((RemotePluginManifest? RemoteManifest, LocalPlugin? LocalPlugin) proxy)
     {
         if (proxy.LocalPlugin != null && this.IsInstalledPluginFiltered(proxy.LocalPlugin, true))
             return true;
@@ -4124,16 +4077,6 @@ internal class PluginInstallerWindow : Window, IDisposable
         return scores.Max();
     }
 
-    private (bool IsInstalled, LocalPlugin Plugin) IsManifestInstalled(IPluginManifest? manifest)
-    {
-        if (manifest == null) return (false, default);
-
-        var plugin = this.pluginListInstalled.FirstOrDefault(plugin => plugin.Manifest.InternalName == manifest.InternalName);
-        var isInstalled = plugin != default;
-
-        return (isInstalled, plugin);
-    }
-
     private void OnAvailablePluginsChanged()
     {
         var pluginManager = Service<PluginManager>.Get();
@@ -4171,6 +4114,7 @@ internal class PluginInstallerWindow : Window, IDisposable
 
     private void ResortPlugins()
     {
+        using var scope = this.listLock.EnterScope();
         this.pluginListAvailableLastResort = this.pluginListAvailable;
 
         switch (this.sortKind)
@@ -4185,18 +4129,16 @@ internal class PluginInstallerWindow : Window, IDisposable
                 break;
             case PluginSortKind.LastUpdate:
                 this.pluginListAvailable.Sort((p1, p2) => p2.LastUpdate.CompareTo(p1.LastUpdate));
-                this.pluginListInstalled.Sort((p1, p2) =>
-                {
-                    // We need to get remote manifests here, as the local manifests will have the time when the current version is installed,
-                    // not the actual time of the last update, as the plugin may be pending an update
-                    IPluginManifest? p2Considered = this.pluginListAvailable.FirstOrDefault(x => x.InternalName == p2.InternalName);
-                    p2Considered ??= p2.Manifest;
 
-                    IPluginManifest? p1Considered = this.pluginListAvailable.FirstOrDefault(x => x.InternalName == p1.InternalName);
-                    p1Considered ??= p1.Manifest;
+                // The first remote in the new order gives the latest release across all repositories.
+                var lastUpdates = new Dictionary<string, long>(this.pluginListAvailable.Count, StringComparer.Ordinal);
+                foreach (var manifest in this.pluginListAvailable)
+                    lastUpdates.TryAdd(manifest.InternalName, manifest.LastUpdate);
 
-                    return p2Considered.LastUpdate.CompareTo(p1Considered.LastUpdate);
-                });
+                long LastUpdate(LocalPlugin plugin) =>
+                    plugin.InternalName is { } name && lastUpdates.TryGetValue(name, out var date) ? date : plugin.Manifest.LastUpdate;
+
+                this.pluginListInstalled.Sort((p1, p2) => LastUpdate(p2).CompareTo(LastUpdate(p1)));
                 break;
             case PluginSortKind.NewOrNot:
                 this.pluginListAvailable.Sort((p1, p2) => this.WasPluginSeen(p1.InternalName)
@@ -4205,15 +4147,9 @@ internal class PluginInstallerWindow : Window, IDisposable
                                                               .CompareTo(this.WasPluginSeen(p2.Manifest.InternalName)));
                 break;
             case PluginSortKind.EnabledDisabled:
-                this.pluginListAvailable.Sort((p1, p2) =>
-                {
-                    bool IsEnabled(PluginManifest manifest)
-                    {
-                        return this.pluginListInstalled.Any(x => x.Manifest.InternalName == manifest.InternalName);
-                    }
-
-                    return IsEnabled(p2).CompareTo(IsEnabled(p1));
-                });
+                // This sort counts development plugins and ignores the installation source.
+                var installedNames = this.pluginListInstalled.Select(p => p.InternalName).ToHashSet(StringComparer.Ordinal);
+                this.pluginListAvailable.Sort((p1, p2) => installedNames.Contains(p2.InternalName).CompareTo(installedNames.Contains(p1.InternalName)));
                 this.pluginListInstalled.Sort((p1, p2) => (p2.State == PluginState.Loaded).CompareTo(p1.State == PluginState.Loaded));
                 break;
             case PluginSortKind.ProfileOrNot:
@@ -4231,6 +4167,10 @@ internal class PluginInstallerWindow : Window, IDisposable
         }
 
         this.SortPluginsByPinnedStatus();
+        this.associations.Rebuild(
+            this.pluginListInstalled.Select(static p => (p, p.InternalName, p.Manifest.InstalledFromUrl, p.IsDev)),
+            this.pluginListAvailable.Select(static m => (m, m.InternalName, m.RepoUrl, m.IsAvailableForTesting, m.AcceptsFeedback)),
+            this.pluginListUpdatable.Select(static u => (u.InstalledPlugin, u)));
     }
 
     private void SortPluginsByPinnedStatus()

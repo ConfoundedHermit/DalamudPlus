@@ -72,22 +72,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     private ComPtr<ID3D11SamplerState> blurClampSampler;
     private ComPtr<ID3D11BlendState> blurBlendState;
 
-    private ComPtr<ID3D11Texture2D> blurCaptureTexture;
-    private ComPtr<ID3D11ShaderResourceView> blurCaptureSrv;
-    private ComPtr<ID3D11Texture2D> blurHalfTexture;
-    private ComPtr<ID3D11ShaderResourceView> blurHalfSrv;
-    private ComPtr<ID3D11RenderTargetView> blurHalfRtv;
-    private ComPtr<ID3D11Texture2D> blurQuarterTexture;
-    private ComPtr<ID3D11ShaderResourceView> blurQuarterSrv;
-    private ComPtr<ID3D11RenderTargetView> blurQuarterRtv;
-    private ComPtr<ID3D11Texture2D> blurEighthTexture;
-    private ComPtr<ID3D11ShaderResourceView> blurEighthSrv;
-    private ComPtr<ID3D11RenderTargetView> blurEighthRtv;
     private ComPtr<ID3D11Texture2D> blurNoiseTexture;
     private ComPtr<ID3D11ShaderResourceView> blurNoiseSrv;
-    private int blurTexWidth;
-    private int blurTexHeight;
-    private DXGI_FORMAT blurTexFormat;
 
     private ComPtr<IDCompositionDevice> dcompDevice;
 
@@ -195,6 +181,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     {
         this.gpuTiming?.Dispose();
         this.ReleaseCallbackLayers();
+        this.ReleaseBlurScratch();
+        this.singleBlurScratch = false;
         this.mainViewport.ResetBuffers();
     }
 
@@ -792,7 +780,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             // Query format from the live RT texture and ensure intermediates exist
                             D3D11_TEXTURE2D_DESC rtDesc;
                             renderTargetTexture->GetDesc(&rtDesc);
-                            this.EnsureBlurTextures(w, h, rtDesc.Format);
+                            var scratch = this.GetBlurScratch(w, h, rtDesc.Format);
 
                             // Clear all bindings from previous commands
                             ID3D11ShaderResourceView* nullSrv = null;
@@ -804,7 +792,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             using (this.BeginGpu(DetailPhase.Blur, detailPass, blur))
                             {
                                 this.context.Get()->CopyResource(
-                                    (ID3D11Resource*)this.blurCaptureTexture.Get(),
+                                    (ID3D11Resource*)scratch.Capture.Texture.Get(),
                                     (ID3D11Resource*)renderTargetTexture);
                             }
 
@@ -854,9 +842,9 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->RSSetViewports(1, &vpHalf);
                             this.context.Get()->RSSetScissorRects(1, &scHalf);
                             this.context.Get()->PSSetShader(this.kawaseDownsamplePixelShader, null, 0);
-                            var capSrv = this.blurCaptureSrv.Get();
+                            var capSrv = scratch.Capture.Srv.Get();
                             this.context.Get()->PSSetShaderResources(0, 1, &capSrv);
-                            var halfRtv = this.blurHalfRtv.Get();
+                            var halfRtv = scratch.Half.Rtv.Get();
                             this.context.Get()->OMSetRenderTargets(1, &halfRtv, null);
                             this.context.Get()->Draw(3, 0);
                             this.context.Get()->OMSetRenderTargets(0, null, null);
@@ -873,9 +861,9 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
                             this.context.Get()->RSSetViewports(1, &vpQuarter);
                             this.context.Get()->RSSetScissorRects(1, &scQuarter);
-                            var halfSrv = this.blurHalfSrv.Get();
+                            var halfSrv = scratch.Half.Srv.Get();
                             this.context.Get()->PSSetShaderResources(0, 1, &halfSrv);
-                            var quarterRtv = this.blurQuarterRtv.Get();
+                            var quarterRtv = scratch.Quarter.Rtv.Get();
                             this.context.Get()->OMSetRenderTargets(1, &quarterRtv, null);
                             this.context.Get()->Draw(3, 0);
                             this.context.Get()->OMSetRenderTargets(0, null, null);
@@ -892,9 +880,9 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
                             this.context.Get()->RSSetViewports(1, &vpEighth);
                             this.context.Get()->RSSetScissorRects(1, &scEighth);
-                            var quarterSrv = this.blurQuarterSrv.Get();
+                            var quarterSrv = scratch.Quarter.Srv.Get();
                             this.context.Get()->PSSetShaderResources(0, 1, &quarterSrv);
-                            var eighthRtv = this.blurEighthRtv.Get();
+                            var eighthRtv = scratch.Eighth.Rtv.Get();
                             this.context.Get()->OMSetRenderTargets(1, &eighthRtv, null);
                             this.context.Get()->Draw(3, 0);
                             this.context.Get()->OMSetRenderTargets(0, null, null);
@@ -904,7 +892,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->RSSetViewports(1, &vpQuarter);
                             this.context.Get()->RSSetScissorRects(1, &scQuarter);
                             this.context.Get()->PSSetShader(this.kawaseUpsamplePixelShader, null, 0);
-                            var eighthSrv = this.blurEighthSrv.Get();
+                            var eighthSrv = scratch.Eighth.Srv.Get();
                             this.context.Get()->PSSetShaderResources(0, 1, &eighthSrv);
                             this.context.Get()->OMSetRenderTargets(1, &quarterRtv, null);
                             this.context.Get()->Draw(3, 0);
@@ -1025,113 +1013,6 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             vertexOffset += cmdList.VtxBuffer.Size;
             commandOffset += commands.Length;
         }
-    }
-
-    /// <summary>
-    /// Lazily creates (or recreates) intermediate textures used for blur commands.
-    /// No-ops when the requested dimensions and format already match the cached textures.
-    /// </summary>
-    /// <param name="width">Render-target width in pixels.</param>
-    /// <param name="height">Render-target height in pixels.</param>
-    /// <param name="format">DXGI format matching the active render target.</param>
-    private void EnsureBlurTextures(int width, int height, DXGI_FORMAT format)
-    {
-        if (this.blurTexWidth == width && this.blurTexHeight == height && this.blurTexFormat == format)
-            return;
-
-        // A failed allocation can be followed by another replay of the same snapshot.
-        // Keep the cache invalid until every texture and view is ready.
-        this.blurTexWidth = -1;
-        this.blurCaptureTexture.Reset();
-        this.blurCaptureSrv.Reset();
-        this.blurHalfTexture.Reset();
-        this.blurHalfSrv.Reset();
-        this.blurHalfRtv.Reset();
-        this.blurQuarterTexture.Reset();
-        this.blurQuarterSrv.Reset();
-        this.blurQuarterRtv.Reset();
-        this.blurEighthTexture.Reset();
-        this.blurEighthSrv.Reset();
-        this.blurEighthRtv.Reset();
-
-        var halfWidth = Math.Max(1, width / 2);
-        var halfHeight = Math.Max(1, height / 2);
-        var quarterWidth = Math.Max(1, width / 4);
-        var quarterHeight = Math.Max(1, height / 4);
-        var eighthWidth = Math.Max(1, width / 8);
-        var eighthHeight = Math.Max(1, height / 8);
-
-        var texDesc = new D3D11_TEXTURE2D_DESC
-        {
-            MipLevels = 1,
-            ArraySize = 1,
-            Format = format,
-            SampleDesc = new(1, 0),
-            Usage = D3D11_USAGE.D3D11_USAGE_DEFAULT,
-            CPUAccessFlags = 0,
-            MiscFlags = 0,
-        };
-
-        // Full-res SRV-only capture snapshot
-        texDesc.Width = (uint)width;
-        texDesc.Height = (uint)height;
-        texDesc.BindFlags = (uint)D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE;
-        fixed (ID3D11Texture2D** pp = &this.blurCaptureTexture.GetPinnableReference())
-            this.device.Get()->CreateTexture2D(&texDesc, null, pp).ThrowOnError();
-        var capSrvDesc = new D3D11_SHADER_RESOURCE_VIEW_DESC(
-            this.blurCaptureTexture, D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D);
-        fixed (ID3D11ShaderResourceView** pp = &this.blurCaptureSrv.GetPinnableReference())
-            this.device.Get()->CreateShaderResourceView(
-                (ID3D11Resource*)this.blurCaptureTexture.Get(), &capSrvDesc, pp).ThrowOnError();
-
-        texDesc.BindFlags = (uint)(D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE |
-                                   D3D11_BIND_FLAG.D3D11_BIND_RENDER_TARGET);
-
-        // Half-res: written by DS pass 1 and US pass 5; read by DS pass 2 and US+Comp pass 6
-        texDesc.Width = (uint)halfWidth;
-        texDesc.Height = (uint)halfHeight;
-        fixed (ID3D11Texture2D** pp = &this.blurHalfTexture.GetPinnableReference())
-            this.device.Get()->CreateTexture2D(&texDesc, null, pp).ThrowOnError();
-        var halfSrvDesc = new D3D11_SHADER_RESOURCE_VIEW_DESC(
-            this.blurHalfTexture, D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D);
-        fixed (ID3D11ShaderResourceView** pp = &this.blurHalfSrv.GetPinnableReference())
-            this.device.Get()->CreateShaderResourceView(
-                (ID3D11Resource*)this.blurHalfTexture.Get(), &halfSrvDesc, pp).ThrowOnError();
-        fixed (ID3D11RenderTargetView** pp = &this.blurHalfRtv.GetPinnableReference())
-            this.device.Get()->CreateRenderTargetView(
-                (ID3D11Resource*)this.blurHalfTexture.Get(), null, pp).ThrowOnError();
-
-        // Quarter-res: written by DS pass 2 and US pass 4; read by DS pass 3 and US pass 5
-        texDesc.Width = (uint)quarterWidth;
-        texDesc.Height = (uint)quarterHeight;
-        fixed (ID3D11Texture2D** pp = &this.blurQuarterTexture.GetPinnableReference())
-            this.device.Get()->CreateTexture2D(&texDesc, null, pp).ThrowOnError();
-        var quarterSrvDesc = new D3D11_SHADER_RESOURCE_VIEW_DESC(
-            this.blurQuarterTexture, D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D);
-        fixed (ID3D11ShaderResourceView** pp = &this.blurQuarterSrv.GetPinnableReference())
-            this.device.Get()->CreateShaderResourceView(
-                (ID3D11Resource*)this.blurQuarterTexture.Get(), &quarterSrvDesc, pp).ThrowOnError();
-        fixed (ID3D11RenderTargetView** pp = &this.blurQuarterRtv.GetPinnableReference())
-            this.device.Get()->CreateRenderTargetView(
-                (ID3D11Resource*)this.blurQuarterTexture.Get(), null, pp).ThrowOnError();
-
-        // Eighth-res: written by DS pass 3; read by US pass 4
-        texDesc.Width = (uint)eighthWidth;
-        texDesc.Height = (uint)eighthHeight;
-        fixed (ID3D11Texture2D** pp = &this.blurEighthTexture.GetPinnableReference())
-            this.device.Get()->CreateTexture2D(&texDesc, null, pp).ThrowOnError();
-        var eighthSrvDesc = new D3D11_SHADER_RESOURCE_VIEW_DESC(
-            this.blurEighthTexture, D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D);
-        fixed (ID3D11ShaderResourceView** pp = &this.blurEighthSrv.GetPinnableReference())
-            this.device.Get()->CreateShaderResourceView(
-                (ID3D11Resource*)this.blurEighthTexture.Get(), &eighthSrvDesc, pp).ThrowOnError();
-        fixed (ID3D11RenderTargetView** pp = &this.blurEighthRtv.GetPinnableReference())
-            this.device.Get()->CreateRenderTargetView(
-                (ID3D11Resource*)this.blurEighthTexture.Get(), null, pp).ThrowOnError();
-
-        this.blurTexWidth = width;
-        this.blurTexHeight = height;
-        this.blurTexFormat = format;
     }
 
     /// <summary>
@@ -1632,17 +1513,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         this.blurConstantBuffer.Reset();
         this.blurClampSampler.Reset();
         this.blurBlendState.Reset();
-        this.blurCaptureTexture.Reset();
-        this.blurCaptureSrv.Reset();
-        this.blurHalfTexture.Reset();
-        this.blurHalfSrv.Reset();
-        this.blurHalfRtv.Reset();
-        this.blurQuarterTexture.Reset();
-        this.blurQuarterSrv.Reset();
-        this.blurQuarterRtv.Reset();
-        this.blurEighthTexture.Reset();
-        this.blurEighthSrv.Reset();
-        this.blurEighthRtv.Reset();
+        this.ReleaseBlurScratch();
         this.blurNoiseTexture.Reset();
         this.blurNoiseSrv.Reset();
         this.dcompDevice.Reset();

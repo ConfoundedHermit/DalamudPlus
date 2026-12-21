@@ -804,6 +804,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
             // ImGui records platform completion on entry. Never repeat an update that already started.
             if (context.FrameCountPlatformEnded < context.FrameCount)
                 ImGui.UpdatePlatformWindows();
+            this.imguiRenderer.ReleaseClosedViewportScratch();
             return context.FrameCountPlatformEnded == context.FrameCount && !this.IsRenderingTerminated;
         }
         catch (Exception e)
@@ -848,6 +849,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
         using var device = new DeviceLock(this);
         using var snapshotWriter = new SnapshotLock(this, write: true);
         this.hasSnapshot = false;
+        this.imguiRenderer.ReleaseBlurScratch();
         this.RetireFrame(step);
     }
 
@@ -968,6 +970,7 @@ internal sealed unsafe partial class Dx11Win32Backend : IWin32Backend
                 progress = FrameProgress.InsideNativeCall;
                 ImGui.UpdatePlatformWindows();
                 progress = FrameProgress.Idle;
+                this.imguiRenderer.ReleaseClosedViewportScratch();
                 platform.End();
             }
 

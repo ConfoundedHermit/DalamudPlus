@@ -199,6 +199,8 @@ internal unsafe partial class Dx11Renderer
                 return;
 
             this.stopped = true;
+            if (!ReferenceEquals(this, this.parent.mainViewport) && !this.renderTarget.IsEmpty())
+                this.parent.NoteClosedViewport((this.width, this.height));
             this.ResetBuffers();
             this.dcompVisual.Reset();
             this.dcompTarget.Reset();
@@ -369,6 +371,8 @@ internal unsafe partial class Dx11Renderer
 
         public void ResizeBuffers(int newWidth, int newHeight, bool resizeSwapChain)
         {
+            if (this.gameMain || !this.renderTarget.IsEmpty())
+                this.parent.ReleaseBlurScratch((this.width, this.height));
             this.ResetBuffers();
 
             if (resizeSwapChain && newWidth > 0 && newHeight > 0 && !this.swapChain.IsEmpty())

@@ -288,8 +288,10 @@ public partial class SecondaryViewportPresentationTests
 
             // Do not let a broken cache pass a null destination to native CopyResource.
             Assert.True(width > 0);
-            Assert.NotEqual(width, (int)typeof(Dx11Renderer).GetField("blurTexWidth", PrivateInstance)!.GetValue(renderer)!);
+            Assert.Null(typeof(Dx11Renderer).GetField("blurScratch", PrivateInstance)!.GetValue(renderer));
+            Assert.Null(typeof(Dx11Renderer).GetField("spareBlurScratch", PrivateInstance)!.GetValue(renderer));
             Assert.Equal(0xff008040u, fixture.RenderPixel(Vector4.Zero));
+            Assert.NotNull(typeof(Dx11Renderer).GetField("blurScratch", PrivateInstance)!.GetValue(renderer));
             Assert.Equal(2, calls);
             GC.KeepAlive(draw);
             GC.KeepAlive(blur);

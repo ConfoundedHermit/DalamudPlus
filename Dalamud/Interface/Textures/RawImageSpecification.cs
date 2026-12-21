@@ -121,7 +121,12 @@ public record struct RawImageSpecification
     public override string ToString() =>
         $"{nameof(RawImageSpecification)}({this.Width}x{this.Height}, {this.Format}, {this.Pitch}b)";
 
-    private static bool GetFormatInfo(DXGI_FORMAT format, out int bitsPerPixel, out bool isBlockCompression)
+    /// <summary>Looks up the storage layout of a DXGI format.</summary>
+    /// <param name="format">The texture format.</param>
+    /// <param name="bitsPerPixel">The number of bits per pixel.</param>
+    /// <param name="isBlockCompression">Whether pixels are stored in compressed blocks.</param>
+    /// <returns>Whether the format has a known layout.</returns>
+    internal static bool GetFormatInfo(DXGI_FORMAT format, out int bitsPerPixel, out bool isBlockCompression)
     {
         switch (format)
         {

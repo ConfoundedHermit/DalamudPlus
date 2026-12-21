@@ -81,29 +81,27 @@ public partial class FileDialog
         }
     }
 
+    internal void SetFilter(int index)
+    {
+        var filter = this.filters[index];
+        if (filter.CollectionFilters == this.selectedFilter.CollectionFilters)
+            return;
+
+        this.selectedFilter = filter;
+        this.ClearSelection();
+        this.RequestListing();
+    }
+
     private void ApplyFilteringOnFileList()
     {
-        using var scope = this.filesLock.EnterScope();
-
-        this.filteredFiles.Clear();
+        this.searchResults.Clear();
+        if (string.IsNullOrEmpty(this.searchBuffer))
+            return;
 
         foreach (var file in this.files)
         {
-            var show = true;
-            if (!string.IsNullOrEmpty(this.searchBuffer) && !file.FileName.Contains(this.searchBuffer, StringComparison.InvariantCultureIgnoreCase))
-            {
-                show = false;
-            }
-
-            if (this.IsDirectoryMode() && file.Type != FileStructType.Directory)
-            {
-                show = false;
-            }
-
-            if (show)
-            {
-                this.filteredFiles.Add(file);
-            }
+            if (file.FileName.Contains(this.searchBuffer, StringComparison.InvariantCultureIgnoreCase))
+                this.searchResults.Add(file);
         }
     }
 }

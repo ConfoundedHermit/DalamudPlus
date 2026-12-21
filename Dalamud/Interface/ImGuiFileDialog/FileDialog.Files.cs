@@ -1,7 +1,6 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Threading;
 
 using Dalamud.Utility;
 
@@ -12,12 +11,10 @@ namespace Dalamud.Interface.ImGuiFileDialog;
 /// </summary>
 public partial class FileDialog
 {
-    private readonly Lock filesLock = new();
-
     private readonly DriveListLoader driveListLoader = new();
 
-    private readonly List<FileStruct> files = [];
-    private readonly List<FileStruct> filteredFiles = [];
+    private List<FileStruct> files = [];
+    private List<FileStruct> searchResults = [];
 
     private SortingField currentSortingField = SortingField.FileName;
 
@@ -55,7 +52,7 @@ public partial class FileDialog
         DateDescending = 8,
     }
 
-    private enum FileStructType
+    internal enum FileStructType
     {
         File,
         Directory,
@@ -65,7 +62,22 @@ public partial class FileDialog
     /// <param name="sortingField"> The new sort order. None is invalid and will not have any effect. </param>
     public void SortFields(SortingField sortingField)
     {
-        Comparison<FileStruct>? sortFunc = sortingField switch
+        var sortFunc = GetComparison(sortingField);
+        if (sortFunc is null)
+            return;
+
+        this.currentSortingField = sortingField;
+        if (this.State == ScanState.Ready)
+        {
+            this.files.Sort(sortFunc);
+            this.ApplyFilteringOnFileList();
+        }
+
+        this.SortOrderChanged?.InvokeSafely(sortingField);
+    }
+
+    private static Comparison<FileStruct>? GetComparison(SortingField sortingField)
+        => sortingField switch
         {
             SortingField.FileName => SortByFileNameAsc,
             SortingField.FileNameDescending => SortByFileNameDesc,
@@ -76,69 +88,6 @@ public partial class FileDialog
             SortingField.Date => SortByDateAsc,
             SortingField.DateDescending => SortByDateDesc,
             _ => null,
-        };
-
-        if (sortFunc is null)
-        {
-            return;
-        }
-
-        this.files.Sort(sortFunc);
-        this.currentSortingField = sortingField;
-        this.ApplyFilteringOnFileList();
-        this.SortOrderChanged?.InvokeSafely(this.currentSortingField);
-    }
-
-    private static string ComposeNewPath(List<string> decomposition)
-    {
-        switch (decomposition.Count)
-        {
-            // Handle UNC paths (network paths)
-            case >= 2 when string.IsNullOrEmpty(decomposition[0]) && string.IsNullOrEmpty(decomposition[1]):
-                var pathParts = new List<string>(decomposition);
-                pathParts.RemoveRange(0, 2);
-
-                // Can not access server level or UNC root
-                if (pathParts.Count <= 1)
-                {
-                    return string.Empty;
-                }
-
-                return $@"\\{string.Join('\\', pathParts)}";
-            case 1:
-                var drivePath = decomposition[0];
-                if (drivePath[^1] != Path.DirectorySeparatorChar)
-                { // turn C: into C:\
-                    drivePath += Path.DirectorySeparatorChar;
-                }
-
-                return drivePath;
-            default: return Path.Combine(decomposition.ToArray());
-        }
-    }
-
-    private static FileStruct GetFile(FileInfo file, string path)
-        => new()
-        {
-            FileName = file.Name,
-            FilePath = path,
-            FileModifiedDate = FormatModifiedDate(file.LastWriteTime),
-            FileSize = file.Length,
-            FormattedFileSize = BytesToString(file.Length),
-            Type = FileStructType.File,
-            Ext = file.Extension.Trim('.'),
-        };
-
-    private static FileStruct GetDir(DirectoryInfo dir, string path)
-        => new()
-        {
-            FileName = dir.Name,
-            FilePath = path,
-            FileModifiedDate = FormatModifiedDate(dir.LastWriteTime),
-            FileSize = 0,
-            FormattedFileSize = string.Empty,
-            Type = FileStructType.Directory,
-            Ext = string.Empty,
         };
 
     private static int SortByFileNameDesc(FileStruct a, FileStruct b)
@@ -339,83 +288,6 @@ public partial class FileDialog
         return true;
     }
 
-    private void ScanDir(string path)
-    {
-        if (!Directory.Exists(path))
-        {
-            return;
-        }
-
-        if (this.pathDecomposition.Count == 0)
-        {
-            this.SetCurrentDir(path);
-        }
-
-        if (this.pathDecomposition.Count > 0)
-        {
-            this.files.Clear();
-
-            if (this.pathDecomposition.Count > 1)
-            {
-                this.files.Add(new FileStruct
-                {
-                    Type = FileStructType.Directory,
-                    FilePath = path,
-                    FileName = "..",
-                    FileSize = 0,
-                    FileModifiedDate = string.Empty,
-                    FormattedFileSize = string.Empty,
-                    Ext = string.Empty,
-                });
-            }
-
-            var dirInfo = new DirectoryInfo(path);
-
-            var dontShowHidden = this.flags.HasFlag(ImGuiFileDialogFlags.DontShowHiddenFiles);
-
-            foreach (var dir in dirInfo.EnumerateDirectories().OrderBy(d => d.Name))
-            {
-                if (string.IsNullOrEmpty(dir.Name))
-                {
-                    continue;
-                }
-
-                if (dontShowHidden && dir.Name[0] == '.')
-                {
-                    continue;
-                }
-
-                this.files.Add(GetDir(dir, path));
-            }
-
-            foreach (var file in dirInfo.EnumerateFiles().OrderBy(f => f.Name))
-            {
-                if (string.IsNullOrEmpty(file.Name))
-                {
-                    continue;
-                }
-
-                if (dontShowHidden && file.Name[0] == '.')
-                {
-                    continue;
-                }
-
-                if (!string.IsNullOrEmpty(file.Extension))
-                {
-                    var ext = file.Extension;
-                    if (this.filters.Count > 0 && !this.selectedFilter.Empty() && !this.selectedFilter.FilterExists(ext) && this.selectedFilter.Filter != ".*")
-                    {
-                        continue;
-                    }
-                }
-
-                this.files.Add(GetFile(file, path));
-            }
-
-            this.SortFields(this.currentSortingField);
-        }
-    }
-
     private IEnumerable<SideBarItem> GetDrives()
     {
         return this.driveListLoader.Drives.Select(drive => new SideBarItem(drive.Name, drive.Name, FontAwesomeIcon.Server));
@@ -423,22 +295,26 @@ public partial class FileDialog
 
     private void SetupSideBar()
     {
+        // Redirected folders can point to an unavailable share. Validate on the scan worker.
+        static string GetLocation(Environment.SpecialFolder folder)
+            => Environment.GetFolderPath(folder, Environment.SpecialFolderOption.DoNotVerify);
+
         _ = this.driveListLoader.LoadDrivesAsync();
 
-        var personal = Path.GetDirectoryName(Environment.GetFolderPath(Environment.SpecialFolder.Personal));
+        var personal = Path.GetDirectoryName(GetLocation(Environment.SpecialFolder.Personal));
 
-        this.quickAccess.Add(new SideBarItem("Desktop", Environment.GetFolderPath(Environment.SpecialFolder.Desktop), FontAwesomeIcon.Desktop));
-        this.quickAccess.Add(new SideBarItem("Documents", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), FontAwesomeIcon.File));
+        this.quickAccess.Add(new SideBarItem("Desktop", GetLocation(Environment.SpecialFolder.Desktop), FontAwesomeIcon.Desktop));
+        this.quickAccess.Add(new SideBarItem("Documents", GetLocation(Environment.SpecialFolder.MyDocuments), FontAwesomeIcon.File));
 
         if (!string.IsNullOrEmpty(personal))
         {
             this.quickAccess.Add(new SideBarItem("Downloads", Path.Combine(personal, "Downloads"), FontAwesomeIcon.Download));
         }
 
-        this.quickAccess.Add(new SideBarItem("Favorites", Environment.GetFolderPath(Environment.SpecialFolder.Favorites), FontAwesomeIcon.Star));
-        this.quickAccess.Add(new SideBarItem("Music", Environment.GetFolderPath(Environment.SpecialFolder.MyMusic), FontAwesomeIcon.Music));
-        this.quickAccess.Add(new SideBarItem("Pictures", Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), FontAwesomeIcon.Image));
-        this.quickAccess.Add(new SideBarItem("Videos", Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), FontAwesomeIcon.Video));
+        this.quickAccess.Add(new SideBarItem("Favorites", GetLocation(Environment.SpecialFolder.Favorites), FontAwesomeIcon.Star));
+        this.quickAccess.Add(new SideBarItem("Music", GetLocation(Environment.SpecialFolder.MyMusic), FontAwesomeIcon.Music));
+        this.quickAccess.Add(new SideBarItem("Pictures", GetLocation(Environment.SpecialFolder.MyPictures), FontAwesomeIcon.Image));
+        this.quickAccess.Add(new SideBarItem("Videos", GetLocation(Environment.SpecialFolder.MyVideos), FontAwesomeIcon.Video));
     }
 
     private SortingField GetNewSorting(int column)

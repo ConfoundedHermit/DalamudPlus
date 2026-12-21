@@ -30,6 +30,10 @@ public class FileDialogManager
     private Action<bool, List<string>>? multiCallback;
     private string savedPath = ".";
 
+    internal FileDialog.DirectoryReader Reader { get; init; } = FileDialog.DirectoryReader.Shared;
+
+    internal FileDialog? CurrentDialog => this.dialog;
+
     /// <summary>
     /// Event fires when a new file is selected by the user
     /// </summary>
@@ -158,16 +162,21 @@ public class FileDialogManager
     /// </summary>
     public void Draw()
     {
-        if (this.dialog == null) return;
-        if (this.dialog.Draw())
-        {
-            var isOk = this.dialog.GetIsOk();
-            var results = this.dialog.GetResults();
-            this.callback?.Invoke(isOk, results.Count > 0 ? results[0] : string.Empty);
-            this.multiCallback?.Invoke(isOk, results);
-            this.savedPath = this.dialog.GetCurrentPath();
-            this.Reset();
-        }
+        var current = this.dialog;
+        if (current == null || !current.Draw() || current != this.dialog)
+            return;
+
+        var isOk = current.GetIsOk();
+        var results = current.GetResults();
+        if (current.AcceptedPath is { } accepted)
+            this.savedPath = current.State == FileDialog.ScanState.Ready ? current.GetCurrentPath() : accepted;
+
+        // A completion callback may open the next picker on the same manager.
+        var single = this.callback;
+        var multi = this.multiCallback;
+        this.Reset();
+        single?.Invoke(isOk, results.Count > 0 ? results[0] : string.Empty);
+        multi?.Invoke(isOk, results);
     }
 
     /// <summary>
@@ -175,7 +184,13 @@ public class FileDialogManager
     /// </summary>
     public void Reset()
     {
-        this.dialog?.Hide();
+        if (this.dialog != null)
+        {
+            this.dialog.SortOrderChanged -= this.OnSortOrderChange;
+            this.dialog.SelectionChanged -= this.OnSelectionChange;
+            this.dialog.Hide();
+        }
+
         this.dialog = null;
         this.callback = null;
         this.multiCallback = null;
@@ -205,13 +220,10 @@ public class FileDialogManager
             this.callback = callback as Action<bool, string>;
         }
 
-        if (this.dialog is not null)
+        this.dialog = new FileDialog(id, title, filters, path, defaultFileName, defaultExtension, selectionCountMax, isModal, flags)
         {
-            this.dialog.SortOrderChanged -= this.OnSortOrderChange;
-            this.dialog.SelectionChanged -= this.OnSelectionChange;
-        }
-
-        this.dialog = new FileDialog(id, title, filters, path, defaultFileName, defaultExtension, selectionCountMax, isModal, flags);
+            Reader = this.Reader,
+        };
         if (this.GetDefaultSortOrder is not null)
         {
             try

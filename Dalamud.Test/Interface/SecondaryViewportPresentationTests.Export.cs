@@ -25,8 +25,10 @@ namespace Dalamud.Test.Interface;
 
 public partial class SecondaryViewportPresentationTests
 {
-    [Fact]
-    public void ColdBuiltInTexturesCanLoadDuringDrawWhileConversionWaitsForPresent()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ColdBuiltInTexturesCanLoadDuringDrawWhileConversionWaitsForPresent(bool allowHandoff)
     {
         RunOnOwner(() =>
         {
@@ -50,9 +52,22 @@ public partial class SecondaryViewportPresentationTests
             SetField(fixture.Textures, "dynamicPriorityTextureLoader", loader);
             var queue = (ConcurrentQueue<Action>)typeof(InterfaceManager).GetField("runBeforeImGuiRender", PrivateInstance)!
                 .GetValue(fixture.Route.Manager)!;
+            if (!allowHandoff)
+                SetField(fixture.Route.Manager, "optionalRenderQueue", new OptionalRenderQueue(new(MaxJobs: 0)));
             var conversion = fixture.Textures.CreateFromExistingTextureAsync(fixture.Source(), new() { MakeOpaque = true });
-            Assert.True(SpinWait.SpinUntil(() => !queue.IsEmpty || conversion.IsCompleted, Limit));
-            Assert.Single(queue);
+            if (allowHandoff)
+            {
+                WaitForConversionHandoff(fixture.Route.Manager, conversion);
+                Assert.Empty(queue);
+                var unrelated = loader.LoadAsync(null, _ => Task.FromResult(23), default);
+                Assert.Equal(23, unrelated.WaitAsync(Limit).GetAwaiter().GetResult());
+            }
+            else
+            {
+                Assert.True(SpinWait.SpinUntil(() => !queue.IsEmpty || conversion.IsCompleted, Limit));
+                Assert.Single(queue);
+            }
+
             using (ThreadSafety.EnterFramework())
             {
                 // Bound the synchronous wait so a regression fails instead of hanging the owner.

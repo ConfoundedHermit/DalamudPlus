@@ -19,6 +19,117 @@ public class DynamicPriorityQueueLoaderTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HandoffFreesTheWorkerButKeepsLinkedCancellationAndInputUntilCompletion(bool stopLoader)
+    {
+        var testToken = TestContext.Current.CancellationToken;
+        using var loader = new DynamicPriorityQueueLoader(1);
+        using var caller = new CancellationTokenSource();
+        var input = new Input();
+        var prepared = new TaskCompletionSource<(Task Lifetime, CancellationToken Token)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var request = loader.LoadWithHandoffAsync<int>(null, (token, lifetime) =>
+        {
+            prepared.SetResult((lifetime, token));
+            return new(finish.Task, true);
+        }, caller.Token, input);
+        Task? shutdown = null;
+        try
+        {
+            var (lifetime, linked) = await prepared.Task.WaitAsync(Timeout, testToken);
+            Assert.Same(request, lifetime);
+            var unrelated = loader.LoadAsync(null, _ => Task.FromResult(23), default);
+            Assert.Equal(23, await unrelated.WaitAsync(Timeout, testToken));
+            if (stopLoader)
+            {
+                var stopping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var registration = linked.Register(() => stopping.TrySetResult());
+                shutdown = Task.Run(loader.Dispose, testToken);
+                await stopping.Task.WaitAsync(Timeout, testToken);
+                var workers = typeof(DynamicPriorityQueueLoader).GetField("workerTasks", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                await Task.WhenAll((Task[])workers.GetValue(loader)!).WaitAsync(Timeout, testToken);
+                Assert.False(shutdown.IsCompleted);
+            }
+            else
+            {
+                caller.Cancel();
+            }
+
+            Assert.True(linked.IsCancellationRequested);
+            Assert.False(request.IsCompleted);
+            Assert.Equal(0, input.Releases);
+            finish.SetCanceled(linked);
+        }
+        finally
+        {
+            finish.TrySetCanceled();
+            if (shutdown != null)
+                await shutdown.WaitAsync(Timeout, testToken);
+        }
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request.WaitAsync(Timeout, testToken));
+        Assert.Equal(1, input.Releases);
+    }
+
+    [Fact]
+    public async Task DeclinedHandoffKeepsWorkerUntilCompletionAndQueuedCancellationSkipsPreparation()
+    {
+        var testToken = TestContext.Current.CancellationToken;
+        using var loader = new DynamicPriorityQueueLoader(1);
+        using var caller = new CancellationTokenSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var active = new Input();
+        var queued = new Input();
+        var fallback = loader.LoadWithHandoffAsync<int>(null, (_, _) =>
+        {
+            started.SetResult();
+            return new(finish.Task, false);
+        }, default, active);
+        Task<bool> following;
+        try
+        {
+            await started.Task.WaitAsync(Timeout, testToken);
+            var canceled = loader.LoadWithHandoffAsync<int>(null, (_, _) => throw new InvalidOperationException(), caller.Token, queued);
+            following = loader.LoadAsync(null, _ => Task.FromResult(fallback.IsCompleted && active.Releases == 1), default);
+            caller.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled.WaitAsync(Timeout, testToken));
+            Assert.Equal(1, queued.Releases);
+            Assert.Equal(0, active.Releases);
+            Assert.False(following.IsCompleted);
+        }
+        finally
+        {
+            finish.TrySetResult(42);
+        }
+
+        Assert.Equal(42, await fallback.WaitAsync(Timeout, testToken));
+        Assert.True(await following.WaitAsync(Timeout, testToken));
+        Assert.Equal(1, active.Releases);
+        Assert.Equal(1, queued.Releases);
+    }
+
+    [Fact]
+    public async Task HandoffReleasesInputsOnPreparationFailureImmediateCompletionAndRejection()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var loader = new DynamicPriorityQueueLoader(1);
+        var failed = new Input(throws: true);
+        var failure = new InvalidOperationException();
+        var request = loader.LoadWithHandoffAsync<int>(null, (_, _) => throw failure, default, failed);
+        Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => request.WaitAsync(Timeout, token)));
+        var immediate = new Input();
+        var next = loader.LoadWithHandoffAsync<int>(null, (_, _) => new(Task.FromResult(7), true), default, immediate);
+        Assert.Equal(7, await next.WaitAsync(Timeout, token));
+        loader.Dispose();
+        var rejected = new Input();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            loader.LoadWithHandoffAsync<int>(null, (_, _) => throw failure, default, rejected));
+        Assert.All(new[] { failed, immediate, rejected }, input => Assert.Equal(1, input.Releases));
+    }
+
     [Fact]
     public async Task ShutdownCancelsPendingAndLateTransfersBeforeJoiningWorkers()
     {

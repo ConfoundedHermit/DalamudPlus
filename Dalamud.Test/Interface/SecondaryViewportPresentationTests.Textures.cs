@@ -262,6 +262,39 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
+    [Fact]
+    public void OpaqueConversionHandoffChargesOnlyTheDrawsItNeeds()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var textures = new ViewportTextureFixture(target.Device, route.Manager);
+            using var loader = new DynamicPriorityQueueLoader(1);
+            SetField(textures.Textures, "dynamicPriorityTextureLoader", loader);
+            Check(3);
+            textures.WithoutOpaqueShader(() => Check(2));
+
+            void Check(int remainingOperations)
+            {
+                var conversion = textures.Textures.CreateFromExistingTextureAsync(textures.CreateSource(), new() { MakeOpaque = true });
+                WaitForConversionHandoff(route.Manager, conversion);
+
+                // Fill the rest of the four-job batch with single-operation probes.
+                var ran = 0;
+                for (var i = 0; i < 3; i++)
+                    _ = EnqueueOptional(route.Manager, OptionalRenderQueue.Phase.Before, () => ++ran > 0);
+
+                route.Present();
+                using var result = conversion.WaitAsync(Limit).GetAwaiter().GetResult();
+                Assert.Equal(remainingOperations, ran);
+                if (ran < 3)
+                    route.Present();
+                Assert.Equal(3, ran);
+            }
+        });
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -278,15 +311,25 @@ public partial class SecondaryViewportPresentationTests
             SetField(route.Manager, "runBeforeImGuiRender", queue);
             var source = textures.CreateSource();
             var duplicate = textures.Textures.CreateFromExistingTextureAsync(source, leaveWrapOpen: true);
-            Assert.True(SpinWait.SpinUntil(() => !queue.IsEmpty || duplicate.IsCompleted, Limit));
-            Assert.Single(queue);
+            WaitForConversionHandoff(route.Manager, duplicate);
+            Assert.Empty(queue);
             var conversion = Read(true);
             var readback = Read(false);
             Assert.False(conversion.IsCompleted || readback.IsCompleted);
             if (moved)
-                SetField(target.Backend, "targetIncompatible", true);
+            {
+                using var replacement = new GameTargetFixture(createBackend: false);
+                target.ActiveTexture = replacement.Texture;
+                using var resize = target.Backend.BeginResize();
+                target.Backend.OnPreResize();
+                Assert.False(target.TryUpdate());
+                Assert.True(target.Backend.IsTargetIncompatible);
+                target.ActiveTexture = target.Texture;
+            }
             else
+            {
                 target.Backend.ReportDeviceFailure(DXGI.DXGI_ERROR_DEVICE_REMOVED);
+            }
 
             route.Present();
             Assert.Equal(1, route.NativeCalls);

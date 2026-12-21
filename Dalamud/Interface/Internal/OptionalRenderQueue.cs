@@ -51,9 +51,11 @@ internal sealed class OptionalRenderQueue
     /// <param name="prepare">Transfers ownership on acceptance and rolls back any partial preparation on failure.</param>
     /// <param name="task">The sole completion after acceptance, including preparation failures.</param>
     /// <param name="cancellationToken">Cancels unclaimed work.</param>
+    /// <param name="retainUntil">Optional owner completion when inputs outlive the presentation callback.</param>
     /// <returns>False if the caller retains ownership and must use its original path.</returns>
     internal bool TryEnqueue<T>(
-        Phase phase, Cost cost, Func<IJob<T>> prepare, [NotNullWhen(true)] out Task<T>? task, CancellationToken cancellationToken = default)
+        Phase phase, Cost cost, Func<IJob<T>> prepare, [NotNullWhen(true)] out Task<T>? task,
+        CancellationToken cancellationToken = default, Task? retainUntil = null)
     {
         Entry<T> entry;
         task = null;
@@ -67,7 +69,7 @@ internal sealed class OptionalRenderQueue
                 (cost.Poll && this.limits.PollsPerPhase <= 0) || this.limits.JobsPerPhase <= 0)
                 return false;
 
-            entry = new(this, phase, cost, cancellationToken);
+            entry = new(this, phase, cost, cancellationToken, retainUntil);
             this.retainedBytes = checked(this.retainedBytes + cost.RetainedBytes);
             this.reserved++;
         }
@@ -206,16 +208,18 @@ internal sealed class OptionalRenderQueue
         private readonly Phase phase;
         private readonly LinkedListNode<IEntry> node;
         private readonly CancellationToken token;
+        private readonly Task? retainUntil;
         private CancellationTokenRegistration registration;
         private IJob<T>? job;
 
-        public Entry(OptionalRenderQueue owner, Phase phase, Cost cost, CancellationToken token)
+        public Entry(OptionalRenderQueue owner, Phase phase, Cost cost, CancellationToken token, Task? retainUntil)
             : base(TaskCreationOptions.RunContinuationsAsynchronously)
         {
             this.owner = owner;
             this.phase = phase;
             this.Cost = cost;
             this.token = token;
+            this.retainUntil = retainUntil;
             this.node = new(this);
         }
 
@@ -277,8 +281,6 @@ internal sealed class OptionalRenderQueue
 
             lock (this.owner.gate)
             {
-                this.owner.retainedBytes -= this.Cost.RetainedBytes;
-                this.owner.reserved--;
                 if (error is OperationCanceledException cancellation)
                     this.SetCanceled(cancellation.CancellationToken);
                 else if (error != null)
@@ -286,9 +288,27 @@ internal sealed class OptionalRenderQueue
                 else
                     this.SetResult(result);
 
-                if (this.owner.closed != null && this.owner.reserved == 0)
-                    this.owner.drained.SetResult();
+                if (this.retainUntil is { IsCompleted: false } completion)
+                    _ = this.ReleaseAfterAsync(completion);
+                else
+                    this.ReleaseCapacity();
             }
+        }
+
+        private async Task ReleaseAfterAsync(Task completion)
+        {
+            // The loader publishes its own failure. Only the lifetime matters for this reservation.
+            await completion.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            lock (this.owner.gate)
+                this.ReleaseCapacity();
+        }
+
+        private void ReleaseCapacity()
+        {
+            this.owner.retainedBytes -= this.Cost.RetainedBytes;
+            this.owner.reserved--;
+            if (this.owner.closed != null && this.owner.reserved == 0)
+                this.owner.drained.SetResult();
         }
 
         private void Publish()

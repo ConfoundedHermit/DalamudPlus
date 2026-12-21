@@ -321,6 +321,23 @@ public class TexturePresentationDispatchTests
     }
 
     [Fact]
+    public async Task HandoffKeepsCapacityUntilTheLoaderReleasesItsInput()
+    {
+        var queue = new OptionalRenderQueue(new(MaxJobs: 2, MaxBytes: 8));
+        const OptionalRenderQueue.Phase phase = OptionalRenderQueue.Phase.Before;
+        var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(queue.TryEnqueue<int>(
+            phase, new(8, 4), () => new TestJob(() => 1), out var task, retainUntil: released.Task));
+        Assert.True(queue.BeginPhase(phase).TryRunNext());
+        Assert.Equal(1, await task);
+        Assert.False(queue.TryEnqueue<int>(phase, new(1, 1), () => throw new DispatchException(), out _));
+        queue.Close();
+        Assert.False(queue.Drained.IsCompleted);
+        released.SetCanceled();
+        await queue.Drained.WaitAsync(WorkerTimeout, TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
     public void OptionalAdmissionChargesPreparationAndExecutionAcrossBothPhases()
     {
         var queue = new OptionalRenderQueue(new(MaxJobs: 2, MaxBytes: long.MaxValue, BytesPerPhase: 8, OperationsPerPhase: 2));

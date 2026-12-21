@@ -490,7 +490,10 @@ public partial class SecondaryViewportPresentationTests
             start.GetAwaiter().GetResult();
             // Stop pumping the scheduler here.
             if (!waitingForManager)
-                Assert.True(SpinWait.SpinUntil(() => before.Count == 7 || requests.Any(t => t.IsCompleted), Limit));
+            {
+                WaitForConversionHandoff(route.Manager, requests[0]);
+                Assert.True(SpinWait.SpinUntil(() => before.Count == 6 || requests.Any(t => t.IsCompleted), Limit));
+            }
             Assert.All(requests, task => Assert.False(task.IsCompleted, task.Exception?.ToString()));
             var calls = 0;
             var early = route.Manager.RunBeforeImGuiRender(() => ++calls, testToken);
@@ -499,7 +502,7 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(ReShadeEventAdmission.Failure.Missing, events.Admission.LastStrike);
             Assert.Equal(0, calls);
             Assert.False(beforeCopy.IsCompleted || afterCopy.IsCompleted);
-            Assert.Equal(waitingForManager ? 2 : 8, before.Count);
+            Assert.Equal(waitingForManager ? 2 : 7, before.Count);
             Assert.Equal(2, after.Count);
 
             var cancel = Task.Run(cancelCaller ? caller.Cancel : unload.Cancel, testToken);
@@ -576,6 +579,76 @@ public partial class SecondaryViewportPresentationTests
             Assert.Equal(1, retained.Disposals);
             Assert.Equal(1, source.Disposals);
             Assert.Empty(retained.Shares);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ConversionHandoffReservesSourceAndTargetAndFallsBackOnceWhenFull(bool cancel)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var textures = new ViewportTextureFixture(target.Device, route.Manager);
+            using var loader = new DynamicPriorityQueueLoader(1);
+            using var caller = new CancellationTokenSource();
+            var manager = textures.Textures;
+            SetField(manager, "dynamicPriorityTextureLoader", loader);
+            var optional = new OptionalRenderQueue(new(MaxJobs: 2, MaxBytes: 8192));
+            SetField(route.Manager, "optionalRenderQueue", optional);
+            var before = new ConcurrentQueue<Action>();
+            SetField(route.Manager, "runBeforeImGuiRender", before);
+
+            // The source and target are each charged one page. The second request has a slot but no bytes.
+            var first = Source();
+            var second = Source();
+            var transferred = manager.CreateFromExistingTextureAsync(first, new() { MakeOpaque = true }, cancellationToken: caller.Token);
+            WaitForConversionHandoff(route.Manager, transferred);
+            Assert.Empty(before);
+            var fallback = manager.CreateFromExistingTextureAsync(second);
+            Assert.True(SpinWait.SpinUntil(() => !before.IsEmpty || fallback.IsCompleted, Limit));
+            Assert.Single(before);
+            var next = loader.LoadAsync(null, _ => Task.FromResult(17), default);
+            Assert.False(next.IsCompleted);
+            Assert.Equal(0, Assert.Single(first.Shares).Disposals);
+            Assert.Equal(0, Assert.Single(second.Shares).Disposals);
+            if (cancel)
+            {
+                caller.Cancel();
+                Assert.ThrowsAny<OperationCanceledException>(() => transferred.WaitAsync(Limit).GetAwaiter().GetResult());
+                Assert.False(optional.BeginPhase(OptionalRenderQueue.Phase.Before).HasBudget);
+                Assert.False(next.IsCompleted);
+            }
+
+            route.Present();
+            using var copy = fallback.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Equal(17, next.WaitAsync(Limit).GetAwaiter().GetResult());
+            Assert.Empty(before);
+            Assert.False(optional.BeginPhase(OptionalRenderQueue.Phase.Before).HasBudget);
+            var renderLock = (Lock)typeof(InterfaceManager).GetField("renderDalamudLock", PrivateInstance)!.GetValue(route.Manager)!;
+            using (renderLock.EnterScope())
+                Assert.Equal(0x80634221u, textures.ReadPixel(copy));
+            if (!cancel)
+            {
+                using var opaque = transferred.WaitAsync(Limit).GetAwaiter().GetResult();
+                using var guard = renderLock.EnterScope();
+                Assert.Equal(0xFF634221u, textures.ReadPixel(opaque));
+            }
+
+            Assert.All(new[] { first, second }, source =>
+            {
+                Assert.Equal(1, source.Disposals);
+                Assert.Equal(1, Assert.Single(source.Shares).Disposals);
+            });
+
+            ReadbackSource Source()
+            {
+                var view = (nint)textures.CreateSource().Handle.Handle;
+                Marshal.AddRef(view);
+                return new(view);
+            }
         });
     }
 
@@ -800,6 +873,13 @@ public partial class SecondaryViewportPresentationTests
             using var scope = render.EnterScope();
             Assert.True(dispatch(() => Assert.Fail("Late inline work ran."), token).IsCanceled);
         });
+    }
+
+    private static void WaitForConversionHandoff(InterfaceManager manager, Task request)
+    {
+        var queue = manager.OptionalRenderQueue;
+        Assert.True(SpinWait.SpinUntil(() => queue.BeginPhase(OptionalRenderQueue.Phase.Before).HasBudget || request.IsCompleted, Limit));
+        Assert.False(request.IsCompleted, request.Exception?.ToString());
     }
 
     private static SceneService<TextureManager> UseTextureLoader(DynamicPriorityQueueLoader loader)

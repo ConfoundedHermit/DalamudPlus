@@ -234,36 +234,57 @@ internal sealed partial class TextureManager
             return Task.FromException<IDalamudTextureWrap>(new ObjectDisposedException(nameof(TextureManager)));
         }
 
-        return loader.LoadAsync<IDalamudTextureWrap>(
-            null,
-            async ct =>
+        return loader.LoadWithHandoffAsync<IDalamudTextureWrap>(
+            null, (token, completion) => this.PrepareConversion(retained, args, debugName, token, completion),
+            cancellationToken, retained);
+    }
+
+    private DynamicPriorityQueueLoader.LoadResult<IDalamudTextureWrap> PrepareConversion(
+        IDalamudTextureWrap retained, TextureModificationArgs args, string? debugName, CancellationToken token, Task completion)
+    {
+        token.ThrowIfCancellationRequested();
+        args.ThrowOnInvalidValues();
+        var source = new WrapAux(retained, true);
+        try
+        {
+            CheckSampleCount(source.Desc);
+            var transfer = this.TryTransferConversion(source, args, token, completion);
+            var texture = transfer ?? this.NoThrottleCreateFromExistingTextureAsync(source, args, token);
+            return new(this.FinishConversionAsync(source, args, debugName, token, texture), transfer != null);
+        }
+        catch
+        {
+            source.Dispose();
+            throw;
+        }
+    }
+
+    private async Task<IDalamudTextureWrap> FinishConversionAsync(
+        WrapAux source, TextureModificationArgs args, string? debugName, CancellationToken token, Task<ComPtr<ID3D11Texture2D>> texture)
+    {
+        // Both dispatch paths borrow the same source until the graphics callback has returned.
+        using var owned = source;
+        using var tex = await texture.ConfigureAwait(false);
+        using var operation = this.EnterRenderOperation(token);
+        using var device = source.NewDevRef();
+        var desc = tex.GetDesc();
+        unsafe
+        {
+            using var srv = device.CreateShaderResourceView(
+                tex, new(tex.Get(), D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D));
+            var name = debugName ??
+                       $"{nameof(this.CreateFromExistingTextureAsync)}({desc.Width}x{desc.Height}, {args})";
+            var result = new UnknownTextureWrap((IUnknown*)srv.Get(), (int)desc.Width, (int)desc.Height, true);
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                using var source = new WrapAux(retained, true);
-                using var tex = await this.NoThrottleCreateFromExistingTextureAsync(source, args, ct).ConfigureAwait(false);
-                using var operation = this.EnterRenderOperation(ct);
-                using var device = source.NewDevRef();
-                var desc = tex.GetDesc();
-                unsafe
-                {
-                    using var srv = device.CreateShaderResourceView(
-                        tex, new(tex.Get(), D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D));
-                    var name = debugName ??
-                               $"{nameof(this.CreateFromExistingTextureAsync)}({desc.Width}x{desc.Height}, {args})";
-                    var result = new UnknownTextureWrap((IUnknown*)srv.Get(), (int)desc.Width, (int)desc.Height, true);
-                    try
-                    {
-                        return this.BlameSetName(result, name);
-                    }
-                    catch
-                    {
-                        result.Dispose();
-                        throw;
-                    }
-                }
-            },
-            cancellationToken,
-            retained);
+                return this.BlameSetName(result, name);
+            }
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
+        }
     }
 
     /// <summary>Reads the first image while the caller holds the source reference.</summary>
@@ -557,23 +578,25 @@ internal sealed partial class TextureManager
         using var operation = this.EnterRenderOperation(cancellationToken);
         this.SimpleDrawer.GetGraphicsContext(source.DevPtr, source.CtxPtr);
         using var device = source.NewDevRef();
-        return device.CreateTexture2D(
-            new()
-            {
-                Width = args.NewWidth == 0
-                            ? (uint)MathF.Round((args.Uv1Effective.X - args.Uv0.X) * source.Desc.Width)
-                            : (uint)args.NewWidth,
-                Height = args.NewHeight == 0
-                             ? (uint)MathF.Round((args.Uv1Effective.Y - args.Uv0.Y) * source.Desc.Height)
-                             : (uint)args.NewHeight,
-                MipLevels = 1,
-                ArraySize = 1,
-                Format = args.Format == DXGI_FORMAT.DXGI_FORMAT_UNKNOWN ? source.Desc.Format : args.Format,
-                SampleDesc = new(1, 0),
-                Usage = D3D11_USAGE.D3D11_USAGE_DEFAULT,
-                BindFlags = (uint)(D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_FLAG.D3D11_BIND_RENDER_TARGET),
-            });
+        return device.CreateTexture2D(DescribeConversionTarget(source.Desc, args));
     }
+
+    private static D3D11_TEXTURE2D_DESC DescribeConversionTarget(in D3D11_TEXTURE2D_DESC source, TextureModificationArgs args) =>
+        new()
+        {
+            Width = args.NewWidth == 0
+                        ? (uint)MathF.Round((args.Uv1Effective.X - args.Uv0.X) * source.Width)
+                        : (uint)args.NewWidth,
+            Height = args.NewHeight == 0
+                         ? (uint)MathF.Round((args.Uv1Effective.Y - args.Uv0.Y) * source.Height)
+                         : (uint)args.NewHeight,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = args.Format == DXGI_FORMAT.DXGI_FORMAT_UNKNOWN ? source.Format : args.Format,
+            SampleDesc = new(1, 0),
+            Usage = D3D11_USAGE.D3D11_USAGE_DEFAULT,
+            BindFlags = (uint)(D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_FLAG.D3D11_BIND_RENDER_TARGET),
+        };
 
     /// <summary>Auxiliary data from <see cref="IDalamudTextureWrap"/>.</summary>
     private unsafe struct WrapAux : IDisposable

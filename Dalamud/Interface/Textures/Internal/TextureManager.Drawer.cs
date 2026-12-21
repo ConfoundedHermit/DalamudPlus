@@ -40,6 +40,9 @@ internal sealed partial class TextureManager
         /// <summary>Finalizes an instance of the <see cref="SimpleDrawerImpl"/> class.</summary>
         ~SimpleDrawerImpl() => this.Dispose();
 
+        /// <summary>Gets a value indicating whether opaque conversion can finish in one draw.</summary>
+        internal bool HasOpaqueShader => !this.opaquePixelShader.IsEmpty();
+
         /// <inheritdoc/>
         public void Dispose()
         {
@@ -315,7 +318,7 @@ internal sealed partial class TextureManager
             TextureModificationArgs args,
             out bool needsAlphaPass)
         {
-            var drawOpaque = args.MakeOpaque && !this.opaquePixelShader.IsEmpty();
+            var drawOpaque = args.MakeOpaque && this.HasOpaqueShader;
             needsAlphaPass = args.MakeOpaque && !drawOpaque;
             var shader = drawOpaque ? this.opaquePixelShader.Get() : this.pixelShader.Get();
             return this.DrawQuad(ctx, srv, args.Uv0, args.Uv1Effective, shader, null);

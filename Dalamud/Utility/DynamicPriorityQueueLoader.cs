@@ -16,6 +16,8 @@ internal class DynamicPriorityQueueLoader : IDisposable
     private readonly CancellationTokenSource disposeCancellationTokenSource = new();
     private readonly Task adderTask;
     private readonly Task[] workerTasks;
+    private readonly TaskCompletionSource handoffsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int outstandingHandoffs = 1; // Keep registration open until the last worker exits.
 
     private readonly Channel<WorkItem> newItemChannel;
     private readonly Channel<object?> workTokenChannel;
@@ -85,6 +87,8 @@ internal class DynamicPriorityQueueLoader : IDisposable
             work.Cancel(this.disposeCancellationTokenSource.Token);
 
         Task.WaitAll(this.workerTasks);
+        this.FinishHandoff();
+        this.handoffsDrained.Task.GetAwaiter().GetResult();
         this.disposeCancellationTokenSource.Dispose();
     }
 
@@ -104,13 +108,31 @@ internal class DynamicPriorityQueueLoader : IDisposable
         IThrottleBasisProvider? basis,
         Func<CancellationToken, Task<T>> immediateLoadFunction,
         CancellationToken cancellationToken,
-        params IDisposable?[] disposables)
-    {
-        basis ??= new ReadOnlyThrottleBasisProvider();
-        var work = new WorkItem<T>(basis, immediateLoadFunction, cancellationToken, disposables);
+        params IDisposable?[] disposables) =>
+        this.Enqueue(new WorkItem<T>(basis ?? new ReadOnlyThrottleBasisProvider(), immediateLoadFunction, null, cancellationToken, disposables));
 
+    /// <summary>Allows a prepared load to give up its worker only after a bounded downstream queue accepts it.</summary>
+    /// <typeparam name="T">The resource type.</typeparam>
+    /// <param name="basis">The mutable load priority.</param>
+    /// <param name="prepare">Receives the linked token and the task that signals final input release.</param>
+    /// <param name="cancellationToken">The caller's cancellation token.</param>
+    /// <param name="disposables">Inputs owned until the returned operation finishes.</param>
+    /// <returns>The original load completion, including any transferred work.</returns>
+    internal Task<T> LoadWithHandoffAsync<T>(
+        IThrottleBasisProvider? basis, Func<CancellationToken, Task, LoadResult<T>> prepare,
+        CancellationToken cancellationToken, params IDisposable?[] disposables) =>
+        this.Enqueue(new WorkItem<T>(basis ?? new ReadOnlyThrottleBasisProvider(), null, prepare, cancellationToken, disposables));
+
+    private void FinishHandoff()
+    {
+        if (Interlocked.Decrement(ref this.outstandingHandoffs) == 0)
+            this.handoffsDrained.SetResult();
+    }
+
+    private Task<T> Enqueue<T>(WorkItem<T> work)
+    {
         if (this.newItemChannel.Writer.TryWrite(work))
-            return work.Task;
+            return work.Completion;
 
         work.Reject();
         return Task.FromException<T>(new ObjectDisposedException(this.GetType().Name));
@@ -150,7 +172,7 @@ internal class DynamicPriorityQueueLoader : IDisposable
             if (this.ExtractHighestPriorityWorkItem() is not { } work)
                 continue;
 
-            await work.Process(this.disposeCancellationTokenSource.Token);
+            await work.Process(this);
         }
     }
 
@@ -209,6 +231,10 @@ internal class DynamicPriorityQueueLoader : IDisposable
         return null;
     }
 
+    /// <summary>Only an accepted transfer lets the worker select another item before completion.</summary>
+    /// <typeparam name="T">The resource type.</typeparam>
+    internal readonly record struct LoadResult<T>(Task<T> Completion, bool Transferred);
+
     /// <summary>A read-only implementation of <see cref="IThrottleBasisProvider"/>.</summary>
     private class ReadOnlyThrottleBasisProvider : IThrottleBasisProvider
     {
@@ -253,7 +279,7 @@ internal class DynamicPriorityQueueLoader : IDisposable
 
         public abstract void Cancel(CancellationToken token);
 
-        public abstract ValueTask Process(CancellationToken serviceDisposeToken);
+        public abstract Task Process(DynamicPriorityQueueLoader loader);
 
         protected void ReleaseInputs()
         {
@@ -277,25 +303,28 @@ internal class DynamicPriorityQueueLoader : IDisposable
         private readonly TaskCompletionSource<T> taskCompletionSource;
         private readonly CancellationTokenRegistration cancellationRegistration;
         private Func<CancellationToken, Task<T>>? immediateLoadFunction;
+        private Func<CancellationToken, Task, LoadResult<T>>? prepare;
 
         public WorkItem(
             IThrottleBasisProvider basis,
-            Func<CancellationToken, Task<T>> immediateLoadFunction,
+            Func<CancellationToken, Task<T>>? immediateLoadFunction,
+            Func<CancellationToken, Task, LoadResult<T>>? prepare,
             CancellationToken cancellationToken,
             params IDisposable?[] disposables)
             : base(basis, cancellationToken, disposables)
         {
             this.taskCompletionSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
             this.immediateLoadFunction = immediateLoadFunction;
+            this.prepare = prepare;
 
             // Every worker may be awaiting presentation. A queued caller can cancel independently.
             this.cancellationRegistration = cancellationToken.UnsafeRegister(
                 static (state, token) => ((WorkItem<T>)state!).CompleteCancellation(token), this);
         }
 
-        public Task<T> Task => this.taskCompletionSource.Task;
+        public Task<T> Completion => this.taskCompletionSource.Task;
 
-        public override bool IsCanceled => this.Task.IsCanceled;
+        public override bool IsCanceled => this.Completion.IsCanceled;
 
         public void Reject()
         {
@@ -309,31 +338,57 @@ internal class DynamicPriorityQueueLoader : IDisposable
             this.CompleteCancellation(token);
         }
 
-        public override async ValueTask Process(CancellationToken serviceDisposeToken)
+        public override Task Process(DynamicPriorityQueueLoader loader)
         {
-            // From here until the delegate returns, only this worker can release the inputs.
             this.cancellationRegistration.Dispose();
-            if (this.immediateLoadFunction is not { } load)
-                return;
+            if (this.IsCanceled)
+                return Task.CompletedTask;
 
+            CancellationTokenSource? linked = null;
+            LoadResult<T> load;
+            try
+            {
+                var token = loader.disposeCancellationTokenSource.Token;
+                if (this.CancellationToken.CanBeCanceled)
+                {
+                    linked = CancellationTokenSource.CreateLinkedTokenSource(token, this.CancellationToken);
+                    token = linked.Token;
+                }
+
+                token.ThrowIfCancellationRequested();
+                load = this.prepare is { } prepare ? prepare(token, this.Completion) : new(this.immediateLoadFunction!(token), false);
+            }
+            catch (Exception error)
+            {
+                load = new(Task.FromException<T>(error), false);
+            }
+
+            if (!load.Transferred)
+                return this.CompleteAsync(load.Completion, linked, null);
+
+            // Register before completion can run synchronously or shutdown can finish joining workers.
+            Interlocked.Increment(ref loader.outstandingHandoffs);
+            _ = this.CompleteAsync(load.Completion, linked, loader);
+            return Task.CompletedTask;
+        }
+
+        private async Task CompleteAsync(Task<T> completion, CancellationTokenSource? linked, DynamicPriorityQueueLoader? handoff)
+        {
             try
             {
                 T wrap;
                 try
                 {
-                    using var cts = this.CancellationToken.CanBeCanceled
-                                        ? CancellationTokenSource.CreateLinkedTokenSource(serviceDisposeToken, this.CancellationToken)
-                                        : null;
-                    var token = cts?.Token ?? serviceDisposeToken;
-                    token.ThrowIfCancellationRequested();
-                    wrap = await load(token);
+                    wrap = await completion.ConfigureAwait(false);
                 }
                 finally
                 {
+                    linked?.Dispose();
                     this.ReleaseInputs();
                 }
 
-                this.taskCompletionSource.TrySetResult(wrap);
+                if (!this.taskCompletionSource.TrySetResult(wrap) && wrap is IDisposable unclaimed)
+                    unclaimed.Dispose();
             }
             catch (OperationCanceledException e)
             {
@@ -344,12 +399,17 @@ internal class DynamicPriorityQueueLoader : IDisposable
                 this.taskCompletionSource.TrySetException(e);
                 _ = this.taskCompletionSource.Task.Exception;
             }
+            finally
+            {
+                handoff?.FinishHandoff();
+            }
         }
 
         private void CompleteCancellation(CancellationToken token)
         {
             // The channel may hold this shell until another worker is available.
             this.immediateLoadFunction = null;
+            this.prepare = null;
             this.ReleaseInputs();
             this.taskCompletionSource.TrySetCanceled(token);
         }

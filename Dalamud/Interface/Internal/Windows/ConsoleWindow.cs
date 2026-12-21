@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -37,14 +36,18 @@ internal class ConsoleWindow : Window, IDisposable
     private const int HistorySize = 50;
 
     // Fields below should be touched only from the main thread.
-    private readonly RollingList<LogEntry> logText;
-    private readonly RollingList<LogEntry> filteredLogEntries;
+    private readonly ConsoleLogProcessor logs;
+    private readonly HighlightCache highlights = new();
+    private readonly Framework framework;
 
     private readonly List<PluginFilterEntry> pluginFilters = [];
 
     private readonly DalamudConfiguration configuration;
 
-    private int newRolledLines;
+    private LogEventLevel minimumLevel;
+    private long filterRevision;
+    private bool disposed;
+    private bool filterChanged;
     private bool pendingRefilter;
     private bool pendingClearLog;
 
@@ -89,8 +92,6 @@ internal class ConsoleWindow : Window, IDisposable
         this.autoScroll = configuration.LogAutoScroll;
         this.autoOpen = configuration.LogOpenAtStartup;
 
-        Service<Framework>.GetAsync().ContinueWith(r => r.Result.Update += this.FrameworkOnUpdate);
-
         var cm = Service<ConsoleManager>.Get();
         cm.AddCommand("clear", "Clear the console log", () =>
         {
@@ -107,16 +108,17 @@ internal class ConsoleWindow : Window, IDisposable
         this.logLinesLimit = configuration.LogLinesLimit;
 
         var limit = Math.Max(LogLinesMinimum, this.logLinesLimit);
-        this.logText = new(limit);
-        this.filteredLogEntries = new(limit);
+        this.logs = new(limit, NewLogEntries, this.CaptureFilter());
 
         this.configuration.DalamudConfigurationSaved += this.OnDalamudConfigurationSaved;
 
         this.clipperPtr = ImGui.ImGuiListClipper();
+        this.framework = Service<Framework>.Get();
+        this.framework.Update += this.FrameworkOnUpdate;
     }
 
     /// <summary>Gets the queue where log entries that are not processed yet are stored.</summary>
-    public static ConcurrentQueue<(string Line, LogEvent LogEvent)> NewLogEntries { get; } = new();
+    public static ConsoleLog.InputQueue NewLogEntries { get; } = new();
 
     /// <summary>
     /// Gets or sets the current text filter.
@@ -141,9 +143,14 @@ internal class ConsoleWindow : Window, IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
+        if (this.disposed)
+            return;
+
+        this.disposed = true;
         this.configuration.DalamudConfigurationSaved -= this.OnDalamudConfigurationSaved;
-        if (Service<Framework>.GetNullable() is { } framework)
-            framework.Update -= this.FrameworkOnUpdate;
+        this.framework.Update -= this.FrameworkOnUpdate;
+        this.logs.Dispose();
+        this.highlights.Clear();
 
         this.clipperPtr.Destroy();
         this.clipperPtr = default;
@@ -155,6 +162,13 @@ internal class ConsoleWindow : Window, IDisposable
         this.DrawOptionsToolbar();
 
         this.DrawFilterToolbar();
+
+        if (this.logs.TimedOutPattern is { } filter)
+            ImGui.TextColored(ImGuiColors.ErrorForeground, $"Regex filter timed out. Edit or clear to resume matching: {filter}");
+
+        this.highlights.BeginFrame(this.compiledLogHighlight ?? (this.logs.TimedOutPattern == null ? this.compiledLogFilter : null));
+        if (this.highlights.TimedOutPattern is { } highlight)
+            ImGui.TextColored(ImGuiColors.ErrorForeground, $"Regex highlight timed out: {highlight}");
 
         if (this.exceptionLogFilter is not null)
         {
@@ -198,15 +212,15 @@ internal class ConsoleWindow : Window, IDisposable
         var lastLinePosY = 0.0f;
         var logLineHeight = 0.0f;
 
-        this.clipperPtr.Begin(this.filteredLogEntries.Count);
+        this.clipperPtr.Begin(this.logs.Filtered.Count);
         while (this.clipperPtr.Step())
         {
             for (var i = this.clipperPtr.DisplayStart; i < this.clipperPtr.DisplayEnd; i++)
             {
                 var index = Math.Max(
-                    i - this.newRolledLines,
+                    i - this.logs.NewRolledLines,
                     0); // Prevents flicker effect. Also workaround to avoid negative indexes.
-                var line = this.filteredLogEntries[index];
+                var line = this.logs.Filtered[index];
 
                 if (!line.IsMultiline)
                     ImGui.Separator();
@@ -230,7 +244,7 @@ internal class ConsoleWindow : Window, IDisposable
                     ImGuiSelectableFlags.AllowItemOverlap | ImGuiSelectableFlags.SpanAllColumns);
 
                 // This must be after ImGui.Selectable, it uses ImGui.IsItem... functions
-                this.HandleCopyMode(i, line);
+                this.HandleCopyMode(index, line);
 
                 ImGui.SameLine();
 
@@ -247,8 +261,7 @@ internal class ConsoleWindow : Window, IDisposable
                 }
 
                 ImGui.SetCursorPosX(cursorLogLine);
-                line.HighlightMatches ??= (this.compiledLogHighlight ?? this.compiledLogFilter)?.Matches(line.Line);
-                if (line.HighlightMatches is { } matches)
+                if (this.highlights.Get(line) is { Count: > 0 } matches)
                 {
                     this.DrawHighlighted(
                         line.Line,
@@ -275,7 +288,7 @@ internal class ConsoleWindow : Window, IDisposable
 
         if (!this.autoScroll || ImGui.GetScrollY() < ImGui.GetScrollMaxY())
         {
-            ImGui.SetScrollY(ImGui.GetScrollY() - (logLineHeight * this.newRolledLines));
+            ImGui.SetScrollY(ImGui.GetScrollY() - (logLineHeight * this.logs.NewRolledLines));
         }
 
         if (this.autoScroll && ImGui.GetScrollY() >= ImGui.GetScrollMaxY())
@@ -362,32 +375,45 @@ internal class ConsoleWindow : Window, IDisposable
         _ => 0x30FFFFFF,
     };
 
+    private ConsoleLog.Filter CaptureFilter()
+    {
+        this.minimumLevel = EntryPoint.LogLevelSwitch.MinimumLevel;
+        return new(
+            ++this.filterRevision,
+            this.minimumLevel,
+            this.filterShowUncaughtExceptions,
+            this.compiledLogFilter,
+            this.exceptionLogFilter != null,
+            [.. this.pluginFilters.Select(entry => new ConsoleLog.Rule(entry.Source, entry.Level, entry.FilterRegex))]);
+    }
+
     private void FrameworkOnUpdate(IFramework framework)
     {
+        if (this.disposed)
+            return;
+
         if (this.pendingClearLog)
         {
             this.pendingClearLog = false;
-            this.logText.Clear();
-            this.filteredLogEntries.Clear();
-            NewLogEntries.Clear();
+            this.copyStart = -1;
+            this.highlights.Clear();
+            this.logs.Clear();
         }
 
-        if (this.pendingRefilter)
+        // An invalid expression changes admission of future lines but leaves the displayed history intact.
+        if (this.pendingRefilter || this.filterChanged || this.minimumLevel != EntryPoint.LogLevelSwitch.MinimumLevel)
         {
+            this.logs.SetFilter(this.CaptureFilter(), this.pendingRefilter);
+            this.filterChanged = false;
             this.pendingRefilter = false;
-            this.filteredLogEntries.Clear();
-            foreach (var log in this.logText)
-            {
-                if (this.IsFilterApplicable(log))
-                    this.filteredLogEntries.Add(log);
-            }
         }
 
-        var numPrevFilteredLogEntries = this.filteredLogEntries.Count;
-        var addedLines = 0;
-        while (NewLogEntries.TryDequeue(out var logLine))
-            addedLines += this.HandleLogLine(logLine.Line, logLine.LogEvent);
-        this.newRolledLines = addedLines - (this.filteredLogEntries.Count - numPrevFilteredLogEntries);
+        var previous = this.logs.Filtered;
+        this.logs.Update();
+        if (previous != this.logs.Filtered || this.copyStart < this.logs.NewRolledLines)
+            this.copyStart = -1;
+        else
+            this.copyStart -= this.logs.NewRolledLines;
     }
 
     private void HandleCopyMode(int i, LogEntry line)
@@ -409,15 +435,15 @@ internal class ConsoleWindow : Window, IDisposable
         {
             if (!line.SelectedForCopy)
             {
-                foreach (var index in Enumerable.Range(0, this.filteredLogEntries.Count))
+                foreach (var index in Enumerable.Range(0, this.logs.Filtered.Count))
                 {
                     if (this.copyStart < i)
                     {
-                        this.filteredLogEntries[index].SelectedForCopy = index >= this.copyStart && index <= i;
+                        this.logs.Filtered[index].SelectedForCopy = index >= this.copyStart && index <= i;
                     }
                     else
                     {
-                        this.filteredLogEntries[index].SelectedForCopy = index >= i && index <= this.copyStart;
+                        this.logs.Filtered[index].SelectedForCopy = index >= i && index <= this.copyStart;
                     }
                 }
 
@@ -440,7 +466,7 @@ internal class ConsoleWindow : Window, IDisposable
     {
         var sb = new StringBuilder();
         var n = 0;
-        foreach (var entry in this.filteredLogEntries)
+        foreach (var entry in this.logs.Filtered)
         {
             if (selectedOnly && !entry.SelectedForCopy)
                 continue;
@@ -521,6 +547,7 @@ internal class ConsoleWindow : Window, IDisposable
                 ref this.filterShowUncaughtExceptions))
         {
             this.filterShowUncaughtExceptions = !this.filterShowUncaughtExceptions;
+            this.filterChanged = true;
         }
 
         ImGui.SameLine();
@@ -544,7 +571,7 @@ internal class ConsoleWindow : Window, IDisposable
 
             if (!this.copyMode)
             {
-                foreach (var entry in this.filteredLogEntries)
+                foreach (var entry in this.logs.Filtered)
                 {
                     entry.SelectedForCopy = false;
                 }
@@ -599,16 +626,12 @@ internal class ConsoleWindow : Window, IDisposable
             this.exceptionLogHighlight = null;
             try
             {
-                if (this.textHighlight != string.Empty)
-                    this.compiledLogHighlight = new(this.textHighlight, RegexOptions.IgnoreCase);
+                this.compiledLogHighlight = ConsoleLog.Compile(this.textHighlight);
             }
             catch (Exception e)
             {
                 this.exceptionLogHighlight = e;
             }
-
-            foreach (var log in this.logText)
-                log.HighlightMatches = null;
         }
 
         if (!breakInputLines)
@@ -633,17 +656,15 @@ internal class ConsoleWindow : Window, IDisposable
         this.exceptionLogFilter = null;
         try
         {
-            this.compiledLogFilter = new(this.textFilter, RegexOptions.IgnoreCase);
+            this.compiledLogFilter = ConsoleLog.Compile(this.textFilter);
 
             this.QueueRefilter();
         }
         catch (Exception e)
         {
             this.exceptionLogFilter = e;
+            this.filterChanged = true;
         }
-
-        foreach (var log in this.logText)
-            log.HighlightMatches = null;
     }
 
     private void DrawSettingsPopup()
@@ -787,6 +808,8 @@ internal class ConsoleWindow : Window, IDisposable
                 entry.Filter = entryFilter;
                 if (entry.FilterException is null)
                     this.QueueRefilter();
+                else
+                    this.filterChanged = true;
             }
 
             ImGui.PopID();
@@ -925,139 +948,10 @@ internal class ConsoleWindow : Window, IDisposable
         return 0;
     }
 
-    /// <summary>Add a log entry to the display.</summary>
-    /// <param name="line">The line to add.</param>
-    /// <param name="logEvent">The Serilog event associated with this line.</param>
-    /// <returns>Number of lines added to <see cref="filteredLogEntries"/>.</returns>
-    private int HandleLogLine(string line, LogEvent logEvent)
-    {
-        ThreadSafety.DebugAssertMainThread();
-
-        // These lines are too huge, and only useful for troubleshooting after the game exist.
-        if (line.StartsWith("TROUBLESHOOTING:") || line.StartsWith("LASTEXCEPTION:"))
-            return 0;
-
-        // Create a log entry template.
-        var entry = new LogEntry
-        {
-            Level = logEvent.Level,
-            TimeStamp = logEvent.Timestamp,
-            HasException = logEvent.Exception != null,
-        };
-
-        if (logEvent.Properties.ContainsKey("Dalamud.ModuleName"))
-        {
-            entry.Source = "DalamudInternal";
-        }
-        else if (logEvent.Properties.TryGetValue("Dalamud.PluginName", out var sourceProp) &&
-                 sourceProp is ScalarValue { Value: string sourceValue })
-        {
-            entry.Source = sourceValue;
-        }
-
-        var ssp = line.AsSpan();
-        var numLines = 0;
-        while (true)
-        {
-            var next = ssp.IndexOfAny('\r', '\n');
-            if (next == -1)
-            {
-                // Last occurrence; transfer the ownership of the new entry to the queue.
-                entry.Line = ssp.ToString();
-                numLines += this.AddAndFilter(entry);
-                break;
-            }
-
-            // There will be more; create a clone of the entry with the current line.
-            numLines += this.AddAndFilter(entry with { Line = ssp[..next].ToString() });
-
-            // Mark further lines as multiline.
-            entry.IsMultiline = true;
-
-            // Skip the detected line break.
-            ssp = ssp[next..];
-            ssp = ssp.StartsWith("\r\n") ? ssp[2..] : ssp[1..];
-        }
-
-        return numLines;
-    }
-
-    /// <summary>Adds a line to the log list and the filtered log list accordingly.</summary>
-    /// <param name="entry">The new log entry to add.</param>
-    /// <returns>Number of lines added to <see cref="filteredLogEntries"/>.</returns>
-    private int AddAndFilter(LogEntry entry)
-    {
-        ThreadSafety.DebugAssertMainThread();
-
-        this.logText.Add(entry);
-
-        if (!this.IsFilterApplicable(entry))
-            return 0;
-
-        this.filteredLogEntries.Add(entry);
-        return 1;
-    }
-
-    /// <summary>Determines if a log entry passes the user-specified filter.</summary>
-    /// <param name="entry">The entry to test.</param>
-    /// <returns><c>true</c> if it passes the filter.</returns>
-    private bool IsFilterApplicable(LogEntry entry)
-    {
-        ThreadSafety.DebugAssertMainThread();
-
-        if (this.exceptionLogFilter is not null)
-            return false;
-
-        // If this entry is below a newly set minimum level, fail it
-        if (EntryPoint.LogLevelSwitch.MinimumLevel > entry.Level)
-            return false;
-
-        // Show exceptions that weren't properly tagged with a Source (generally meaning they were uncaught)
-        // After log levels because uncaught exceptions should *never* fall below Error.
-        if (this.filterShowUncaughtExceptions && entry.HasException && entry.Source == null)
-            return true;
-
-        // (global filter) && (plugin filter) must be satisfied.
-        var wholeCond = true;
-
-        // If we have a global filter, check that first
-        if (this.compiledLogFilter is { } logFilter)
-        {
-            // Someone will definitely try to just text filter a source without using the actual filters, should allow that.
-            var matchesSource = entry.Source is not null && logFilter.IsMatch(entry.Source);
-            var matchesContent = logFilter.IsMatch(entry.Line);
-
-            wholeCond &= matchesSource || matchesContent;
-        }
-
-        // If this entry has a filter, check the filter
-        if (this.pluginFilters.Count > 0)
-        {
-            var matchesAny = false;
-
-            foreach (var filterEntry in this.pluginFilters)
-            {
-                if (!string.Equals(filterEntry.Source, entry.Source, StringComparison.InvariantCultureIgnoreCase))
-                    continue;
-
-                var allowedLevel = filterEntry.Level <= entry.Level;
-                var matchesContent = filterEntry.FilterRegex?.IsMatch(entry.Line) is not false;
-
-                matchesAny |= allowedLevel && matchesContent;
-                if (matchesAny)
-                    break;
-            }
-
-            wholeCond &= matchesAny;
-        }
-
-        return wholeCond;
-    }
-
     /// <summary>Queues clearing the window of all log entries, before next call to <see cref="Draw"/>.</summary>
     private void QueueClear() => this.pendingClearLog = true;
 
-    /// <summary>Queues filtering the log entries again, before next call to <see cref="Draw"/>.</summary>
+    /// <summary>Requests a replacement view on the next framework update.</summary>
     private void QueueRefilter() => this.pendingRefilter = true;
 
     private bool DrawToggleButtonWithTooltip(
@@ -1083,8 +977,11 @@ internal class ConsoleWindow : Window, IDisposable
     {
         this.logLinesLimit = dalamudConfiguration.LogLinesLimit;
         var limit = Math.Max(LogLinesMinimum, this.logLinesLimit);
-        this.logText.Size = limit;
-        this.filteredLogEntries.Size = limit;
+        if (limit != this.logs.Raw.Size)
+        {
+            this.copyStart = -1;
+            this.logs.Resize(limit);
+        }
     }
 
     private unsafe void DrawHighlighted(
@@ -1093,17 +990,6 @@ internal class ConsoleWindow : Window, IDisposable
         uint col,
         uint highlightCol)
     {
-        Span<int> charOffsets = stackalloc int[(matches.Count * 2) + 2];
-        var charOffsetsIndex = 1;
-        for (var j = 0; j < matches.Count; j++)
-        {
-            var g = matches[j].Groups[0];
-            charOffsets[charOffsetsIndex++] = g.Index;
-            charOffsets[charOffsetsIndex++] = g.Index + g.Length;
-        }
-
-        charOffsets[charOffsetsIndex++] = line.Length;
-
         var screenPos = ImGui.GetCursorScreenPos();
         var drawList = ImGui.GetWindowDrawList().Handle;
         var font = ImGui.GetFont();
@@ -1113,22 +999,22 @@ internal class ConsoleWindow : Window, IDisposable
         var lookup = font.IndexLookupWrapped();
         var kern = (ImGui.GetIO().ConfigFlags & ImGuiConfigFlags.NoKerning) == 0;
         var lastc = '\0';
-        for (var i = 0; i < charOffsetsIndex - 1; i++)
+        // Draw each plain prefix and its match together, then the remaining suffix.
+        var position = 0;
+        for (var i = 0; i <= matches.Count; i++)
         {
-            var begin = charOffsets[i];
-            var end = charOffsets[i + 1];
-            if (begin == end)
-                continue;
-
-            for (var j = begin; j < end; j++)
+            var match = i < matches.Count ? matches[i] : null;
+            var start = match?.Index ?? line.Length;
+            var end = start + (match?.Length ?? 0);
+            for (; position < end; position++)
             {
-                var currc = line[j];
+                var currc = line[position];
                 if (currc >= lookup.Length || lookup[currc] == ushort.MaxValue)
                     currc = (char)font.FallbackChar;
 
                 if (kern)
                     screenPos.X += scale * ImGui.GetFont().GetDistanceAdjustmentForPair(lastc, currc);
-                font.RenderChar(drawList, size, screenPos, i % 2 == 1 ? highlightCol : col, currc);
+                font.RenderChar(drawList, size, screenPos, position >= start ? highlightCol : col, currc);
 
                 screenPos.X += scale * hotData[currc].AdvanceX;
                 lastc = currc;
@@ -1138,34 +1024,84 @@ internal class ConsoleWindow : Window, IDisposable
         ImGui.Dummy(screenPos - ImGui.GetCursorScreenPos());
     }
 
-    private record LogEntry
+    internal sealed class LogEntry(ConsoleLog.Line data, bool matched)
     {
-        public string Line { get; set; } = string.Empty;
+        public ConsoleLog.Line Data { get; } = data;
 
-        public LogEventLevel Level { get; init; }
+        public bool Matched { get; } = matched;
 
-        public DateTimeOffset TimeStamp { get; init; }
+        public string Line => this.Data.Text;
 
-        public bool IsMultiline { get; set; }
+        public LogEventLevel Level => this.Data.Level;
 
-        /// <summary>
-        /// Gets or sets the system responsible for generating this log entry. Generally will be a plugin's
-        /// InternalName.
-        /// </summary>
-        public string? Source { get; set; }
+        public bool IsMultiline => this.Data.IsMultiline;
 
         public bool SelectedForCopy { get; set; }
 
-        public bool HasException { get; init; }
-
-        public MatchCollection? HighlightMatches { get; set; }
-
-        public string TimestampString => this.TimeStamp.ToString("HH:mm:ss.fff");
+        public string TimestampString => this.Data.Timestamp.ToString("HH:mm:ss.fff");
 
         public override string ToString() =>
             this.IsMultiline
                 ? $"\t{this.Line}"
                 : $"{this.TimestampString} | {GetTextForLogEventLevel(this.Level)} | {this.Line}";
+    }
+
+    /// <summary>Cache highlights for the current and previous visible rows only.</summary>
+    internal sealed class HighlightCache
+    {
+        private Dictionary<LogEntry, MatchCollection> previous = [];
+        private Dictionary<LogEntry, MatchCollection> visible = [];
+        private Regex? pattern;
+
+        internal string? TimedOutPattern { get; private set; }
+
+        internal void Clear()
+        {
+            this.pattern = null;
+            this.TimedOutPattern = null;
+            this.previous.Clear();
+            this.visible.Clear();
+        }
+
+        internal void BeginFrame(Regex? regex)
+        {
+            // Each edit creates a new regex. Its identity is the highlight revision.
+            if (this.pattern != regex)
+            {
+                this.Clear();
+                this.pattern = regex;
+            }
+
+            (this.previous, this.visible) = (this.visible, this.previous);
+            this.visible.Clear();
+        }
+
+        internal MatchCollection? Get(LogEntry entry)
+        {
+            if (this.pattern == null || this.TimedOutPattern != null)
+                return null;
+
+            if (this.visible.TryGetValue(entry, out var matches))
+                return matches;
+
+            if (!this.previous.TryGetValue(entry, out matches))
+            {
+                try
+                {
+                    matches = this.pattern.Matches(entry.Line);
+                    // Matches is lazy. Resolve it under the timeout handler before drawing.
+                    _ = matches.Count;
+                }
+                catch (RegexMatchTimeoutException ex)
+                {
+                    this.TimedOutPattern = ex.Pattern;
+                    return null;
+                }
+            }
+
+            this.visible.Add(entry, matches);
+            return matches;
+        }
     }
 
     private class PluginFilterEntry
@@ -1187,7 +1123,7 @@ internal class ConsoleWindow : Window, IDisposable
 
                 try
                 {
-                    this.FilterRegex = new(value, RegexOptions.IgnoreCase);
+                    this.FilterRegex = ConsoleLog.Compile(value);
                 }
                 catch (Exception e)
                 {

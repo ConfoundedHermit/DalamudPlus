@@ -632,6 +632,57 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Fact]
+    public void SharedTextureLookupsSurviveResizeAndReuseTheReleaseActionAfterRevival()
+    {
+        RunOnOwner(() =>
+        {
+            var token = TestContext.Current.CancellationToken;
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var scene = new SceneService<InterfaceManager>(route.Manager);
+            using var loader = new DynamicPriorityQueueLoader(1);
+            using var textures = UseTextureLoader(loader);
+            var shared = new LoadedSharedTexture();
+            Action? release = null;
+            for (var generation = 1; generation <= 2; generation++)
+            {
+                var rented = shared.PublicUseInstance.RentAsync(token).WaitAsync(Limit, token).GetAwaiter().GetResult();
+                var loaded = Assert.IsType<LoadedTextureWrap>(shared.UnderlyingWrap!.GetAwaiter().GetResult());
+                var view = shared.PublicUseInstance.GetWrapOrDefault();
+                Assert.NotNull(view);
+                Assert.Equal(generation, view.Width);
+                Assert.Same(view, shared.PublicUseInstance.GetWrapOrDefault());
+                var batch = route.PendingRetirements.ToArray();
+                Assert.Equal(2, batch.Length);
+                release ??= batch[0].Callback;
+                Assert.All(batch, entry => Assert.Same(release, entry.Callback));
+                route.Present();
+
+                Assert.Same(view, shared.PublicUseInstance.GetWrapOrDefault());
+                Assert.Same(release, Assert.Single(route.PendingRetirements).Callback);
+                Assert.Equal(5, shared.RefCountForDebug);
+                using (target.Backend.BeginResize())
+                {
+                    rented.Dispose();
+                    Assert.Equal(3, shared.ReleaseSelfReference(true));
+                    route.Present();
+                }
+
+                // The skipped Step must leave both batches alive until their snapshots are replaced.
+                Assert.Equal(3, shared.RefCountForDebug);
+                route.Present();
+                Assert.Equal(1, shared.RefCountForDebug);
+                Assert.False(loaded.Released.Task.IsCompleted);
+                route.Present();
+                Assert.Equal(0, shared.RefCountForDebug);
+                Assert.Equal(generation * 3, shared.Retirements);
+                Assert.Null(shared.UnderlyingWrap);
+                loaded.Released.Task.WaitAsync(Limit, token).GetAwaiter().GetResult();
+            }
+        });
+    }
+
+    [Fact]
     public void GamePresentPreservesBothRetirementBatchesThroughResizeAndAdvancesOncePerPublication()
     {
         RunOnOwner(() =>
@@ -771,7 +822,7 @@ public partial class SecondaryViewportPresentationTests
             SetField(this.Manager, "hasFullFramePresent", (Func<bool>)(() => true));
             SetField(this.Manager, "runBeforeImGuiRender", new ConcurrentQueue<Action>());
             SetField(this.Manager, "runAfterImGuiRender", new ConcurrentQueue<Action>());
-            SetField(this.Manager, "pendingRetireQueue", new ConcurrentQueue<InterfaceManager.Retirement>());
+            SetField(this.Manager, "pendingRetireQueue", this.PendingRetirements);
             SetField(this.Manager, "frameRetireActions", new List<InterfaceManager.Retirement>());
             target.Backend.NewRenderFrame += this.hooks.BindDetour<ImGuiNewRenderFrameDelegate>("UpdateGameViewportFlags");
             target.Backend.PostCopy += this.hooks.BindDetour<Action>("PostImGuiCopy");
@@ -797,6 +848,8 @@ public partial class SecondaryViewportPresentationTests
         public event Action? NativeResize;
 
         public InterfaceManager Manager => this.hooks.Manager;
+
+        public ConcurrentQueue<InterfaceManager.Retirement> PendingRetirements { get; } = new();
 
         public DalamudConfiguration Configuration { get; } = new() { IsDisableViewport = true };
 

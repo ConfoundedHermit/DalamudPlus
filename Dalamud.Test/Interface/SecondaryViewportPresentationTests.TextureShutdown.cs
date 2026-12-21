@@ -15,6 +15,7 @@ using Dalamud.Interface.Textures.Internal;
 using Dalamud.Interface.Textures.Internal.SharedImmediateTextures;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Utility;
+using Dalamud.Utility.Timing;
 
 using Lumina.Data.Files;
 
@@ -27,25 +28,79 @@ namespace Dalamud.Test.Interface;
 public partial class SecondaryViewportPresentationTests
 {
     [Fact]
+    public void ShutdownDrainsEachPendingSharedTextureLookupInOrderWithoutAnotherCapture()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new InterfaceShutdownTests.ShutdownFixture();
+            fixture.PrepareServiceDisposal(() => { });
+            using var scene = new SceneService<InterfaceManager>(fixture.Manager);
+            using var loader = new DynamicPriorityQueueLoader(0);
+            using var textures = UseTextureLoader(loader);
+            var pending = (ConcurrentQueue<InterfaceManager.Retirement>)fixture.GetField("pendingRetireQueue")!;
+            var shared = FileSystemSharedImmediateTexture.CreatePlaceholder("pending.png");
+            var once = FileSystemSharedImmediateTexture.CreatePlaceholder("once.png");
+            var records = CaptureOptionalWork(DetailGroup.Retirement, () =>
+            {
+                Assert.Null(shared.PublicUseInstance.GetWrapOrDefault());
+                Assert.Null(once.PublicUseInstance.GetWrapOrDefault());
+                Assert.Null(shared.PublicUseInstance.GetWrapOrDefault());
+                var batch = pending.ToArray();
+                Assert.Equal(3, batch.Length);
+                Assert.Same(batch[0].Callback, batch[2].Callback);
+                Assert.NotSame(batch[0].Callback, batch[1].Callback);
+                fixture.BindDetour<Action>("PostImGuiCopy")();
+
+                Assert.Null(shared.PublicUseInstance.GetWrapOrDefault());
+                Assert.Same(batch[0].Callback, Assert.Single(pending).Callback);
+                Assert.Equal(4, shared.RefCountForDebug);
+                Assert.Equal(2, once.RefCountForDebug);
+                Assert.Equal(3, shared.ReleaseSelfReference(true));
+                Assert.Equal(1, once.ReleaseSelfReference(true));
+                var load = shared.UnderlyingWrap!;
+                var singleLoad = once.UnderlyingWrap!;
+                Assert.False(load.IsCompleted || singleLoad.IsCompleted);
+
+                fixture.BindDetour<Action>("DisposeInterfaceResources")();
+                Assert.Empty(pending);
+                Assert.Equal(0, shared.RefCountForDebug);
+                Assert.Equal(0, once.RefCountForDebug);
+                Assert.True(load.IsCanceled && singleLoad.IsCanceled);
+                Assert.Null(shared.UnderlyingWrap);
+                Assert.Null(once.UnderlyingWrap);
+            });
+
+            var requests = records.Where(r => r.Phase == DetailPhase.RetireRequest).Select(r => r.Id).ToArray();
+            Assert.Equal(4, requests.Distinct().Count());
+            Assert.Equal(requests.Take(3), records.Where(r => r.Phase == DetailPhase.RetirePromotion).Select(r => r.Link));
+            Assert.Equal(requests, records.Where(r => r.Phase == DetailPhase.RetireAction).Select(r => r.Link));
+
+            // After closure only the self-reference survives the lookup.
+            Assert.Null(shared.PublicUseInstance.GetWrapOrDefault());
+            Assert.Empty(pending);
+            Assert.Equal(1, shared.RefCountForDebug);
+            Assert.Equal(0, shared.ReleaseSelfReference(true));
+        });
+    }
+
+    [Fact]
     public void LastSharedTextureRentReleasesALoadedTextureWithoutAnotherTick()
     {
         RunOnOwner(() =>
         {
             var token = TestContext.Current.CancellationToken;
             using var loader = new DynamicPriorityQueueLoader(1);
-            var manager = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
-            GC.SuppressFinalize(manager);
-            SetField(manager, "dynamicPriorityTextureLoader", loader);
-            using var service = new SceneService<TextureManager>(manager);
+            using var service = UseTextureLoader(loader);
             var shared = new LoadedSharedTexture();
             var rented = shared.PublicUseInstance.RentAsync(token).WaitAsync(Limit, token).GetAwaiter().GetResult();
+            var loaded = Assert.IsType<LoadedTextureWrap>(shared.UnderlyingWrap!.GetAwaiter().GetResult());
             var scheduler = new ThreadBoundTaskScheduler(Thread.CurrentThread);
             var release = new TaskFactory(scheduler).StartNew(rented.Dispose, token);
             scheduler.Run();
             release.GetAwaiter().GetResult();
             Assert.Equal(0, shared.RefCountForDebug);
             Assert.Null(shared.UnderlyingWrap);
-            shared.Released.Task.WaitAsync(Limit, token).GetAwaiter().GetResult();
+            loaded.Released.Task.WaitAsync(Limit, token).GetAwaiter().GetResult();
         });
     }
 
@@ -57,10 +112,7 @@ public partial class SecondaryViewportPresentationTests
             var token = TestContext.Current.CancellationToken;
             using var caller = new CancellationTokenSource();
             using var loader = new DynamicPriorityQueueLoader(0);
-            var manager = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
-            GC.SuppressFinalize(manager);
-            SetField(manager, "dynamicPriorityTextureLoader", loader);
-            using var service = new SceneService<TextureManager>(manager);
+            using var service = UseTextureLoader(loader);
             var shared = FileSystemSharedImmediateTexture.CreatePlaceholder("pending.png");
             var scheduler = new ThreadBoundTaskScheduler(Thread.CurrentThread);
             var start = new TaskFactory(scheduler).StartNew(
@@ -414,19 +466,40 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
-    private sealed class LoadedSharedTexture() : SharedImmediateTexture("loaded"), IDalamudTextureWrap
+    private static SceneService<TextureManager> UseTextureLoader(DynamicPriorityQueueLoader loader)
+    {
+        var manager = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
+        GC.SuppressFinalize(manager);
+        SetField(manager, "dynamicPriorityTextureLoader", loader);
+        return new SceneService<TextureManager>(manager);
+    }
+
+    private sealed class LoadedSharedTexture() : SharedImmediateTexture("loaded"), IDisposable
+    {
+        private int generation;
+
+        public int Retirements { get; private set; }
+
+        void IDisposable.Dispose()
+        {
+            this.Retirements++;
+            this.Release();
+        }
+
+        protected override Task<IDalamudTextureWrap> CreateTextureAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<IDalamudTextureWrap>(new LoadedTextureWrap(++this.generation));
+    }
+
+    private sealed class LoadedTextureWrap(int width) : IDalamudTextureWrap
     {
         public TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public ImTextureID Handle => default;
 
-        public int Width => 1;
+        public int Width => width;
 
         public int Height => 1;
 
         public void Dispose() => this.Released.SetResult();
-
-        protected override Task<IDalamudTextureWrap> CreateTextureAsync(CancellationToken cancellationToken) =>
-            Task.FromResult<IDalamudTextureWrap>(this);
     }
 }

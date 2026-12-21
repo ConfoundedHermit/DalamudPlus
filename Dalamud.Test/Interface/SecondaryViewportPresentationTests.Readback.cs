@@ -122,13 +122,17 @@ public partial class SecondaryViewportPresentationTests
         });
     }
 
-    [Fact]
-    public void CroppedConversionPreservesTheVertexUploadFailure()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CroppedConversionPreservesTheVertexUploadFailure(bool opaque)
     {
         using var context = new NativeComObject(90);
         using var view = new NativeComObject(8);
         using var texture = new NativeComObject(11);
+        using var shader = new NativeComObject(3);
         using var drawer = new TextureManager.SimpleDrawerImpl();
+        PointerWriter(drawer.GetType(), "opaquePixelShader")(drawer, shader.Acquire());
         var graphics = (D3D11GraphicsContext)RuntimeHelpers.GetUninitializedObject(typeof(D3D11GraphicsContext));
         PointerWriter(typeof(D3D11GraphicsContext), "context")(graphics, context.Acquire());
         SetField(drawer, "graphics", graphics);
@@ -136,15 +140,21 @@ public partial class SecondaryViewportPresentationTests
         view.SetCallback(7, new GetOffscreenResource((nint _, out nint result) => result = texture.Acquire()));
         texture.SetCallback(0, QueryReadbackResource(texture));
         texture.SetCallback(10, new GetPulseDescription((nint _, out D3D11_TEXTURE2D_DESC desc) => desc = default));
+        var maps = 0;
         context.SetCallback(14, new MapTexel((nint _, nint _, uint _, D3D11_MAP _, uint _, out D3D11_MAPPED_SUBRESOURCE mapped) =>
         {
+            maps++;
             mapped = default;
             return DXGI.DXGI_ERROR_DEVICE_REMOVED;
         }));
 
+        var args = new TextureModificationArgs { Uv0 = new(0.5f, 0), MakeOpaque = opaque };
         var status = drawer.GetType().GetMethod("Draw")!.Invoke(
-            drawer, [context.Address, view.Address, new Vector2(0.5f, 0), Vector2.One, false]);
+            drawer, [context.Address, view.Address, args, null]);
         Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, (int)Assert.IsType<TerraFX.Interop.Windows.HRESULT>(status));
+        Assert.Equal(1, maps);
+        drawer.Dispose();
+        Assert.Equal(1, shader.ReferenceCount);
     }
 
     [Theory]

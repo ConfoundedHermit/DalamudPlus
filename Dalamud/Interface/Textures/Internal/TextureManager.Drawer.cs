@@ -27,6 +27,7 @@ internal sealed partial class TextureManager
         private ComPtr<ID3D11SamplerState> sampler;
         private ComPtr<ID3D11VertexShader> vertexShader;
         private ComPtr<ID3D11PixelShader> pixelShader;
+        private ComPtr<ID3D11PixelShader> opaquePixelShader;
         private ComPtr<ID3D11InputLayout> inputLayout;
         private ComPtr<ID3D11Buffer> vertexConstantBuffer;
         private ComPtr<ID3D11BlendState> blendStateForStrippingAlpha;
@@ -45,6 +46,7 @@ internal sealed partial class TextureManager
             this.sampler.Reset();
             this.vertexShader.Reset();
             this.pixelShader.Reset();
+            this.opaquePixelShader.Reset();
             this.inputLayout.Reset();
             this.vertexConstantBuffer.Reset();
             this.blendStateForStrippingAlpha.Reset();
@@ -127,23 +129,8 @@ internal sealed partial class TextureManager
                     device->CreateBuffer(&bufferDesc, &subr, ppBuffer).ThrowOnError();
             }
 
-            // Create the pixel shader
             if (this.pixelShader.IsEmpty())
-            {
-                using var stream = assembly.GetManifestResourceStream("imgui-frag.hlsl.bytes")!;
-                var array = ArrayPool<byte>.Shared.Rent((int)stream.Length);
-                try
-                {
-                    stream.ReadExactly(array, 0, (int)stream.Length);
-                    fixed (byte* pArray = array)
-                    fixed (ID3D11PixelShader** ppShader = &this.pixelShader.GetPinnableReference())
-                        device->CreatePixelShader(pArray, (nuint)stream.Length, null, ppShader).ThrowOnError();
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(array);
-                }
-            }
+                CreatePixelShader("imgui-frag.hlsl.bytes", ref this.pixelShader);
 
             if (this.blendStateForStrippingAlpha.IsEmpty())
             {
@@ -265,8 +252,32 @@ internal sealed partial class TextureManager
                     device->CreateShaderResourceView((ID3D11Resource*)texture.Get(), null, ppView).ThrowOnError();
             }
 
+            if (this.opaquePixelShader.IsEmpty())
+            {
+                try
+                {
+                    CreatePixelShader("convert-opaque.ps.bytes", ref this.opaquePixelShader);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(ex, "Could not load the opaque conversion shader. Opaque conversions will use two draws.");
+                }
+            }
+
             // Publish the context only after every resource needed by both passes is ready.
             this.graphics ??= new(device);
+
+            void CreatePixelShader(string name, ref ComPtr<ID3D11PixelShader> target)
+            {
+                using var stream = assembly.GetManifestResourceStream(name)
+                                   ?? throw new InvalidOperationException($"Missing texture shader {name}.");
+                using var code = MemoryPool<byte>.Shared.Rent((int)stream.Length);
+                stream.ReadExactly(code.Memory.Span[..(int)stream.Length]);
+                using var shader = default(ComPtr<ID3D11PixelShader>);
+                fixed (byte* bytes = code.Memory.Span)
+                    device->CreatePixelShader(bytes, (nuint)stream.Length, null, shader.GetAddressOf()).ThrowOnError();
+                shader.Swap(ref target);
+            }
         }
 
         /// <summary>Checks that the caller can bind the drawer's resources on the requested context.</summary>
@@ -287,22 +298,36 @@ internal sealed partial class TextureManager
         /// <param name="ctx">The immediate context.</param>
         /// <returns>Whether the draw was submitted.</returns>
         public bool StripAlpha(ID3D11DeviceContext* ctx) =>
-            this.Draw(ctx, this.whiteTexture.Get(), Vector2.Zero, Vector2.One, true).SUCCEEDED;
+            this.DrawQuad(
+                ctx, this.whiteTexture.Get(), Vector2.Zero, Vector2.One,
+                this.pixelShader.Get(), this.blendStateForStrippingAlpha.Get()).SUCCEEDED;
 
         /// <summary>Draws the given shader resource view to the current render target.</summary>
         /// <param name="ctx">An instance of <see cref="ID3D11DeviceContext"/>.</param>
         /// <param name="srv">The shader resource view.</param>
-        /// <param name="uv0">The left top coordinates relative to the size of the source texture.</param>
-        /// <param name="uv1">The right bottom coordinates relative to the size of the source texture.</param>
-        /// <param name="alphaOnly">Whether to preserve the target's RGB channels.</param>
+        /// <param name="args">The requested conversion.</param>
+        /// <param name="needsAlphaPass">Whether a successful draw still needs <see cref="StripAlpha"/>.</param>
         /// <returns>The draw result, including any device failure.</returns>
         /// <remarks>This function does not throw.</remarks>
         public HRESULT Draw(
             ID3D11DeviceContext* ctx,
             ID3D11ShaderResourceView* srv,
+            TextureModificationArgs args,
+            out bool needsAlphaPass)
+        {
+            var drawOpaque = args.MakeOpaque && !this.opaquePixelShader.IsEmpty();
+            needsAlphaPass = args.MakeOpaque && !drawOpaque;
+            var shader = drawOpaque ? this.opaquePixelShader.Get() : this.pixelShader.Get();
+            return this.DrawQuad(ctx, srv, args.Uv0, args.Uv1Effective, shader, null);
+        }
+
+        private HRESULT DrawQuad(
+            ID3D11DeviceContext* ctx,
+            ID3D11ShaderResourceView* srv,
             Vector2 uv0,
             Vector2 uv1,
-            bool alphaOnly = false)
+            ID3D11PixelShader* shader,
+            ID3D11BlendState* blendState)
         {
             if (this.graphics is null || ctx != this.graphics.Context || srv is null)
                 return E.E_INVALIDARG;
@@ -364,16 +389,16 @@ internal sealed partial class TextureManager
             ctx->RSSetState(this.rasterizerState);
             ctx->RSSetViewports(1, &viewport);
 
-            // A conversion copies straight RGBA, including RGB at zero alpha.
+            // Both conversion shaders replace straight RGB, even at zero alpha. Only StripAlpha blends.
             var blendColor = default(Vector4);
-            ctx->OMSetBlendState(alphaOnly ? this.blendStateForStrippingAlpha.Get() : null, (float*)&blendColor, 0xffffffff);
+            ctx->OMSetBlendState(blendState, (float*)&blendColor, 0xffffffff);
             ctx->OMSetDepthStencilState(null, 0);
 
             ctx->VSSetShader(this.vertexShader.Get(), null, 0);
             buffer = this.vertexConstantBuffer.Get();
             ctx->VSSetConstantBuffers(0, 1, &buffer);
 
-            ctx->PSSetShader(this.pixelShader, null, 0);
+            ctx->PSSetShader(shader, null, 0);
             var simp = this.sampler.Get();
             ctx->PSSetSamplers(0, 1, &simp);
             ctx->PSSetShaderResources(0, 1, &srv);

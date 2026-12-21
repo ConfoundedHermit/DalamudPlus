@@ -464,10 +464,10 @@ internal sealed partial class TextureManager
 
         graphics.Context->OMSetRenderTargets(1u, rtv.GetAddressOf(), null);
         var srv = imageView.IsEmpty() ? source.SrvPtr : imageView.Get();
-        var status = simpleDrawer.Draw(graphics.Context, srv, args.Uv0, args.Uv1Effective);
+        var status = simpleDrawer.Draw(graphics.Context, srv, args, out var needsAlphaPass);
         if (status.FAILED)
             throw new InvalidOperationException("Could not draw the source texture for conversion.") { HResult = status };
-        if (args.MakeOpaque && !simpleDrawer.StripAlpha(graphics.Context))
+        if (needsAlphaPass && !simpleDrawer.StripAlpha(graphics.Context))
             throw new InvalidOperationException("Could not make the converted texture opaque.");
     }
 

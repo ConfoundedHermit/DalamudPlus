@@ -232,10 +232,16 @@ public partial class SecondaryViewportPresentationTests
             try
             {
                 setWhite(drawer, 0);
-                Assert.Throws<InvalidOperationException>(() => ConvertPixel());
+                Assert.Equal(0xFF634221u, ConvertPixel());
                 bindings.AssertRestored(2);
                 Assert.Throws<InvalidOperationException>(() => textures.Copy(backend, viewport, keepTransparency: false));
                 bindings.AssertRestored(3);
+                textures.WithoutOpaqueShader(() =>
+                {
+                    var failure = Assert.Throws<InvalidOperationException>(() => ConvertPixel());
+                    Assert.Equal("Could not make the converted texture opaque.", failure.Message);
+                    bindings.AssertRestored(4);
+                });
             }
             finally
             {
@@ -246,7 +252,7 @@ public partial class SecondaryViewportPresentationTests
             var transparent = textures.Copy(backend, viewport, keepTransparency: true);
             var opaque = textures.Copy(backend, viewport, keepTransparency: false);
             Assert.Equal(textures.ReadPixel(transparent) | 0xFF000000u, textures.ReadPixel(opaque));
-            bindings.AssertRestored(6);
+            bindings.AssertRestored(7);
 
             uint ConvertPixel() => BitConverter.ToUInt32(
                 textures.Textures.GetRawImageAsync(source, args, leaveWrapOpen: true).GetAwaiter().GetResult().RawData);
@@ -446,6 +452,22 @@ public partial class SecondaryViewportPresentationTests
         }
 
         public TextureManager Textures { get; }
+
+        public void WithoutOpaqueShader(Action check)
+        {
+            var shader = ReadComPointer(this.drawer, "opaquePixelShader");
+            Assert.NotEqual(0, shader);
+            var setShader = PointerWriter(this.drawer.GetType(), "opaquePixelShader");
+            try
+            {
+                setShader(this.drawer, 0);
+                check();
+            }
+            finally
+            {
+                setShader(this.drawer, shader);
+            }
+        }
 
         public ViewportTextureWrap Copy(IImGuiBackend backend, uint id, bool keepTransparency)
         {

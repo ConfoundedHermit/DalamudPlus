@@ -454,7 +454,7 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Fact]
-    public void ExactTextureDuplicatesSkipDrawingAndKeepIndependentPixelsUnderPredication()
+    public void TextureDuplicatesUseExpectedDrawCountsAndKeepIndependentPixelsUnderPredication()
     {
         RunOnOwner(() =>
         {
@@ -473,7 +473,27 @@ public partial class SecondaryViewportPresentationTests
                 Check(default, 0);
                 Check(new() { Uv1 = Vector2.One, NewWidth = 1, NewHeight = 1 }, 0);
                 // A same-size crop has identical pixels here, but still needs the two conversion triangles.
-                Check(new() { Uv0 = new(0.25f, 0), Uv1 = new(0.75f, 1), NewWidth = 1 }, 2);
+                var crop = new TextureModificationArgs { Uv0 = new(0.25f, 0), Uv1 = new(0.75f, 1), NewWidth = 1 };
+                Check(crop, 2);
+                Check(new() { MakeOpaque = true }, 2);
+                Check(crop with { MakeOpaque = true }, 2);
+                textures.WithoutOpaqueShader(() =>
+                {
+                    // Only the optional shader needs setup again. Simulate a device rejecting it.
+                    using var device = new BackendConstructionTests.NativeComObject(16);
+                    var attempts = 0;
+                    device.SetCallback(15, new CreateOffscreenShader((nint _, nint _, nuint _, nint _, out nint value) =>
+                    {
+                        attempts++;
+                        value = 0;
+                        return unchecked((int)0x80004005);
+                    }));
+                    var drawer = textures.Textures.SimpleDrawer;
+                    drawer.GetType().GetMethod("Setup")!.Invoke(drawer, [device.Address]);
+                    Assert.Equal(1, attempts);
+                    Check(crop, 2);
+                    Check(crop with { MakeOpaque = true }, 4);
+                });
             }
             finally
             {
@@ -511,7 +531,7 @@ public partial class SecondaryViewportPresentationTests
 
                 source.Clear(Vector4.One);
                 Assert.Equal(uint.MaxValue, textures.ReadPixel(source));
-                Assert.Equal(pixel, textures.ReadPixel(result));
+                Assert.Equal(args.MakeOpaque ? pixel | 0xff000000u : pixel, textures.ReadPixel(result));
             }
         });
     }

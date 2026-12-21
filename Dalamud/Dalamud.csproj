@@ -102,6 +102,10 @@
         <EmbeddedResource Include="Interface\ImGuiBackend\Renderers\imgui-vertex.hlsl.bytes">
           <LogicalName>imgui-vertex.hlsl.bytes</LogicalName>
         </EmbeddedResource>
+        <EmbeddedResource Include="Interface\ImGuiBackend\Renderers\convert-opaque.ps.bytes">
+          <WithCulture>false</WithCulture>
+          <LogicalName>convert-opaque.ps.bytes</LogicalName>
+        </EmbeddedResource>
         <EmbeddedResource Include="Interface\ImGuiBackend\Renderers\blur-fullscreen.vs.bytes">
           <WithCulture>false</WithCulture>
           <LogicalName>blur-fullscreen.vs.bytes</LogicalName>

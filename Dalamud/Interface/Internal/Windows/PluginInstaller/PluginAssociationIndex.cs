@@ -1,90 +1,146 @@
 using System.Collections.Generic;
-using System.Linq;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
+
+using static Dalamud.Interface.Internal.Windows.PluginInstaller.PluginAssociationTables;
 
 namespace Dalamud.Interface.Internal.Windows.PluginInstaller;
 
-/// <summary>Matches installer rows in catalog order using the keys supplied for each entry.</summary>
+/// <summary>Owns the live row mapping under the installer's list lock.</summary>
 /// <typeparam name="TLocal">Installed plugin identity.</typeparam>
 /// <typeparam name="TRemote">Available manifest identity.</typeparam>
 /// <typeparam name="TUpdate">Available update identity.</typeparam>
-internal sealed class PluginAssociationIndex<TLocal, TRemote, TUpdate>
+internal sealed class PluginAssociationIndex<TLocal, TRemote, TUpdate>(
+    Func<TLocal, Local> localKey,
+    Func<TRemote, Remote> remoteKey,
+    Func<TUpdate, TLocal> updatePlugin,
+    Func<Action, Task>? run = null) : IDisposable
     where TLocal : class
     where TRemote : class
     where TUpdate : class
 {
-    private readonly Dictionary<(string? InternalName, bool MatchSource, string? SourceUrl), TLocal> locals = [];
-    private readonly Dictionary<(string? InternalName, string? RepoUrl), TRemote> remotes = [];
-    private readonly Dictionary<TLocal, TUpdate> updates = new(ReferenceEqualityComparer.Instance);
-    private readonly HashSet<string?> testing = new(StringComparer.Ordinal);
-    private readonly HashSet<string?> feedback = new(StringComparer.Ordinal);
+    private readonly Dictionary<TLocal, int> installedIds = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<TLocal> consumed = new(ReferenceEqualityComparer.Instance);
+    private IReadOnlyList<TLocal> installed = [];
+    private IReadOnlyList<TRemote> available = [];
+    private IReadOnlyList<TUpdate> updates = [];
+    private Keys? keys;
+    private PluginAssociationTables? tables;
+    private Task<PluginAssociationTables?>? pending;
+    private CancellationTokenSource? cancellation;
+    private bool disposed;
 
-    /// <summary>Replaces all associations after sorting and pinning the lists.</summary>
-    /// <param name="installed">Local identities and installation sources in display order.</param>
-    /// <param name="available">Remote identities, project URLs and capabilities in display order.</param>
-    /// <param name="updates">Updates in the order supplied by the plugin manager.</param>
-    internal void Rebuild(
-        IEnumerable<(TLocal Plugin, string? InternalName, string? InstalledFromUrl, bool IsDev)> installed,
-        IEnumerable<(TRemote Manifest, string? InternalName, string? RepoUrl, bool IsAvailableForTesting, bool AcceptsFeedback)> available,
-        IEnumerable<(TLocal Plugin, TUpdate Update)> updates)
+    internal bool HasCatalog => this.keys != null;
+
+    internal Task? Pending => this.pending;
+
+    internal int LookupPasses => this.tables?.LookupPasses ?? 0;
+
+    public void Dispose()
     {
-        this.consumed.Clear();
-        this.locals.Clear();
-        this.remotes.Clear();
-        this.testing.Clear();
-        this.feedback.Clear();
-        this.updates.Clear();
-
-        foreach (var (plugin, name, source, isDev) in installed)
-        {
-            if (isDev)
-                continue;
-
-            // An official manifest accepts any source. A third-party manifest must match even a null source exactly.
-            this.locals.TryAdd((name, false, null), plugin);
-            this.locals.TryAdd((name, true, source), plugin);
-        }
-
-        foreach (var (manifest, name, repoUrl, hasTesting, acceptsFeedback) in available)
-        {
-            this.remotes.TryAdd((name, repoUrl), manifest);
-
-            // Any repository with this name can supply the testing and feedback flags.
-            if (hasTesting)
-                this.testing.Add(name);
-            if (acceptsFeedback)
-                this.feedback.Add(name);
-        }
-
-        foreach (var (plugin, update) in updates)
-            this.updates.TryAdd(plugin, update);
+        this.disposed = true;
+        this.Close();
+        this.pending = null;
     }
 
-    /// <summary>Pairs category entries with locals, then appends the remaining locals in display order.</summary>
-    /// <param name="category">Remote entries that passed search and category selection.</param>
-    /// <param name="installed">All installed plugins in display order.</param>
-    /// <param name="isFiltered">Whether search excludes a leftover local.</param>
-    /// <returns>The rows before applying visibility filters.</returns>
-    internal List<(TRemote? RemoteManifest, TLocal? LocalPlugin)> ProjectAvailable(
-        IEnumerable<(TRemote Manifest, string? InternalName, bool IsThirdParty, string? PluginMasterUrl)> category,
-        IReadOnlyList<TLocal> installed,
-        Func<TLocal, bool> isFiltered)
+    internal void Close()
     {
-        category.TryGetNonEnumeratedCount(out var categoryCount);
-        var rows = new List<(TRemote?, TLocal?)>(categoryCount + installed.Count);
+        this.cancellation?.Cancel();
+        this.cancellation?.Dispose();
+        this.cancellation = null;
+        if (this.pending is { IsCompleted: true })
+            this.pending = null;
+
+        this.keys = null;
+        this.tables = null;
+        this.installed = [];
+        this.available = [];
+        this.updates = [];
+        this.installedIds.Clear();
         this.consumed.Clear();
-        foreach (var (manifest, name, isThirdParty, source) in category)
+    }
+
+    /// <summary>Captures a new revision after sorting and pinning, including same-size replacements.</summary>
+    internal void Replace(IReadOnlyList<TLocal> installed, IReadOnlyList<TRemote> available, IReadOnlyList<TUpdate> updates)
+    {
+        if (this.disposed)
+            return;
+
+        this.Close();
+        var locals = new Local[installed.Count];
+        var remotes = new Remote[available.Count];
+        var updateIds = new int[updates.Count];
+        if (updates.Count != 0)
+            this.installedIds.EnsureCapacity(installed.Count);
+
+        for (var i = 0; i < locals.Length; i++)
         {
-            var plugin = this.locals.GetValueOrDefault((name, isThirdParty, isThirdParty ? source : null));
-            rows.Add((manifest, plugin));
+            var plugin = installed[i];
+            locals[i] = localKey(plugin);
+            if (updates.Count != 0)
+                this.installedIds.TryAdd(plugin, i);
+        }
+
+        for (var i = 0; i < remotes.Length; i++)
+            remotes[i] = remoteKey(available[i]);
+
+        for (var i = 0; i < updateIds.Length; i++)
+            updateIds[i] = this.installedIds.GetValueOrDefault(updatePlugin(updates[i]), -1);
+
+        this.installed = installed;
+        this.available = available;
+        this.updates = updates;
+        this.keys = new(locals, remotes, updateIds);
+        this.tables = new(this.keys);
+        this.StartBuild();
+    }
+
+    /// <summary>Accepts a completed build on the UI thread, or starts the latest replacement.</summary>
+    internal void Apply()
+    {
+        if (this.pending is not { IsCompleted: true } completed)
+            return;
+
+        this.pending = null;
+
+        // Only the exact revision that submitted the job still owns its cancellation source.
+        // A close or replacement drops that source but keeps the slot until the job finishes.
+        if (this.cancellation == null)
+        {
+            this.StartBuild();
+            return;
+        }
+
+        this.cancellation.Dispose();
+        this.cancellation = null;
+        if (completed.GetAwaiter().GetResult() is { } result)
+            this.tables = result;
+        else
+            this.tables!.Build(CancellationToken.None);
+    }
+
+    /// <summary>Pairs selected remote positions with locals, then appends remaining locals in display order.</summary>
+    internal List<(TRemote? RemoteManifest, TLocal? LocalPlugin)> ProjectAvailable(
+        IReadOnlyList<int> category, Func<TLocal, bool> isFiltered)
+    {
+        var rows = new List<(TRemote?, TLocal?)>(category.Count + this.installed.Count);
+        this.consumed.Clear();
+        for (var i = 0; i < category.Count; i++)
+        {
+            var position = category[i];
+            var id = this.tables!.FindLocal(position);
+            var plugin = id >= 0 ? this.installed[id] : null;
+            rows.Add((this.available[position], plugin));
 
             // Duplicate manifests can all match the same first local.
             if (plugin != null)
                 this.consumed.Add(plugin);
         }
 
-        foreach (var plugin in installed)
+        for (var i = 0; i < this.installed.Count; i++)
         {
+            var plugin = this.installed[i];
             if (!this.consumed.Contains(plugin) && !isFiltered(plugin))
                 rows.Add((null, plugin));
         }
@@ -92,25 +148,48 @@ internal sealed class PluginAssociationIndex<TLocal, TRemote, TUpdate>
         return rows;
     }
 
-    /// <summary>Finds the installed tab's first remote with the same name and project URL.</summary>
-    /// <param name="internalName">The installed plugin name.</param>
-    /// <param name="repoUrl">The project URL on the local manifest.</param>
-    /// <returns>The matching manifest, if any.</returns>
-    internal TRemote? FindRemote(string? internalName, string? repoUrl) =>
-        this.remotes.GetValueOrDefault((internalName, repoUrl));
+    internal TRemote? FindRemote(string? internalName, string? repoUrl)
+    {
+        var position = this.tables!.FindRemote(internalName, repoUrl);
+        return position >= 0 ? this.available[position] : null;
+    }
 
-    /// <summary>Finds the first update for this installation.</summary>
-    /// <param name="plugin">The installed plugin instance.</param>
-    /// <returns>The matching update, if any.</returns>
-    internal TUpdate? FindUpdate(TLocal plugin) => this.updates.GetValueOrDefault(plugin);
+    internal TUpdate? FindUpdate(TLocal plugin)
+    {
+        if (!this.installedIds.TryGetValue(plugin, out var id))
+            return null;
 
-    /// <summary>Checks all repositories for a testing version.</summary>
-    /// <param name="internalName">The installed plugin name.</param>
-    /// <returns>Whether a testing version is available.</returns>
-    internal bool HasTesting(string? internalName) => this.testing.Contains(internalName);
+        var position = this.tables!.FindUpdate(id);
+        return position >= 0 ? this.updates[position] : null;
+    }
 
-    /// <summary>Checks all repositories for feedback support.</summary>
-    /// <param name="internalName">The installed plugin name.</param>
-    /// <returns>Whether any matching manifest accepts feedback.</returns>
-    internal bool AcceptsFeedback(string? internalName) => this.feedback.Contains(internalName);
+    internal bool HasTesting(string? internalName) => this.tables!.HasTesting(internalName);
+
+    internal bool AcceptsFeedback(string? internalName) => this.tables!.AcceptsFeedback(internalName);
+
+    private static async Task<PluginAssociationTables?> BuildAsync(Func<Action, Task> execute, Keys keys, CancellationToken token)
+    {
+        try
+        {
+            var result = new PluginAssociationTables(keys);
+            await execute(() => result.Build(token)).ConfigureAwait(false);
+            return token.IsCancellationRequested ? null : result;
+        }
+        catch (Exception ex)
+        {
+            // Observe late failures even if the installer has been disposed.
+            Debug.WriteLine(ex);
+            return null;
+        }
+    }
+
+    private void StartBuild()
+    {
+        if (this.pending != null || this.keys == null)
+            return;
+
+        this.cancellation = new();
+        using (ExecutionContext.SuppressFlow())
+            this.pending = BuildAsync(run ?? Task.Run, this.keys, this.cancellation.Token);
+    }
 }

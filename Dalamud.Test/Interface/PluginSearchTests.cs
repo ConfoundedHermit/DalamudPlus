@@ -32,9 +32,11 @@ public class PluginSearchTests
         using var manager = new SceneService<PluginManager>();
         using var window = new PluginInstallerWindow(null!, configuration);
         var categories = Read<PluginCategoryManager>("categoryManager");
+        var associations = Read<PluginAssociationIndex<LocalPlugin, RemotePluginManifest, AvailablePluginUpdate>>("associations");
         var available = Read<List<RemotePluginManifest>>("pluginListAvailable");
-        var alpha = new RemotePluginManifest { Name = "Alpha", InternalName = "A", CategoryTags = ["ui"] };
-        var beta = new RemotePluginManifest { Name = "Beta", InternalName = "B", CategoryTags = ["jobs"] };
+        var repo = (PluginRepository)RuntimeHelpers.GetUninitializedObject(typeof(PluginRepository));
+        var alpha = new RemotePluginManifest { Name = "Alpha", InternalName = "A", CategoryTags = ["ui"], SourceRepo = repo };
+        var beta = new RemotePluginManifest { Name = "Beta", InternalName = "B", CategoryTags = ["jobs"], SourceRepo = repo };
         available.AddRange([alpha, beta]);
         categories.BuildCategories(available);
         var installed = Read<List<LocalPlugin>>("pluginListInstalled");
@@ -46,14 +48,31 @@ public class PluginSearchTests
         Assert.False(categories.IsCategoryHighlighted(PluginCategoryManager.CategoryKind.Ui));
         Assert.Same(beta, Read<List<RemotePluginManifest>>("pluginListAvailable")[0]);
         Assert.Equal("Alpha", Read<List<LocalPlugin>>("pluginListInstalled")[0].Name);
+        Assert.False(associations.HasCatalog);
+        typeof(PluginInstallerWindow).GetMethod("RefreshAssociations", PrivateInstance)!.Invoke(window, null);
+        Assert.Same(beta, associations.FindRemote("B", null));
+        var gather = typeof(PluginInstallerWindow).GetMethod("GatherProxies", PrivateInstance)!
+                                                  .CreateDelegate<Func<List<(RemotePluginManifest? Remote, LocalPlugin? Local)>>>(window);
+        Assert.Same(beta, Assert.Single(gather()).Remote);
+        Assert.Same(beta, Assert.Single(gather()).Remote);
+        window.SetSearchText("no matches");
+        Assert.Empty(gather());
+        Assert.Empty(gather());
 
         configuration.PinnedPluginInternalName.Clear();
         window.SetSearchText("BETA");
         Assert.Equal("Beta", Read<List<LocalPlugin>>("pluginListInstalled")[0].Name);
+        Assert.Equal("Beta", Assert.Single(gather()).Local!.Name);
         window.SetSearchText(string.Empty);
         Assert.False(categories.IsCategoryHighlighted(PluginCategoryManager.CategoryKind.Jobs));
         Assert.Same(alpha, Read<List<RemotePluginManifest>>("pluginListAvailable")[0]);
         Assert.Equal("Alpha", Read<List<LocalPlugin>>("pluginListInstalled")[0].Name);
+        Assert.Same(alpha, associations.FindRemote("A", null));
+        window.SetSearchText("beta");
+        window.OnClose();
+        Assert.False(associations.HasCatalog);
+        window.SetSearchText("alpha");
+        Assert.False(associations.HasCatalog);
 
         T Read<T>(string field) => (T)typeof(PluginInstallerWindow).GetField(field, PrivateInstance)!.GetValue(window)!;
     }
@@ -179,9 +198,10 @@ public class PluginSearchTests
             categories.SetCategoryHighlightsForPlugins(matches);
             Assert.Equal(ui, categories.IsCategoryHighlighted(PluginCategoryManager.CategoryKind.Ui));
             Assert.Equal(jobs, categories.IsCategoryHighlighted(PluginCategoryManager.CategoryKind.Jobs));
-            var visible = categories.GetCurrentCategoryContent(matches);
+            var positions = Enumerable.Range(0, available.Count).Where(i => this.search.Matches(available[i])).ToList();
+            var visible = categories.GetCurrentCategoryContent(available, positions);
             if (ui)
-                Assert.Same(tagged, Assert.Single(visible));
+                Assert.Same(tagged, available[Assert.Single(visible)]);
             else
                 Assert.Empty(visible);
         }
@@ -208,19 +228,19 @@ public class PluginSearchTests
         Assert.Equal(200, this.search.Refresh(installed, p => p));
         var remotes = this.search.OrderByScore(available, m => m);
         var locals = this.search.OrderByScore(installed, p => p);
-        var index = new PluginAssociationIndex<LocalPluginManifest, RemotePluginManifest, object>();
-        index.Rebuild(
-            locals.Select(p => (p, p.InternalName, p.InstalledFromUrl, false)),
-            remotes.Select(m => (m, m.InternalName, m.RepoUrl, false, false)),
-            []);
+        using var index = new PluginAssociationIndex<LocalPluginManifest, RemotePluginManifest, object>(
+            p => new(p.InternalName, p.InstalledFromUrl, false),
+            m => new(m.InternalName, m.RepoUrl, false, null, false, false),
+            _ => throw new InvalidOperationException());
+        index.Replace(locals, remotes, []);
 
         for (var draw = 0; draw < 2; draw++)
         {
             Assert.Equal(0, this.search.Refresh(remotes, m => m));
             Assert.Equal(0, this.search.Refresh(locals, p => p));
-            var rows = index.ProjectAvailable(
-                remotes.Where(this.search.Matches).Select(m => (m, m.InternalName, false, (string?)null)),
-                locals, p => !this.search.Matches(p));
+            index.Apply();
+            var matches = Enumerable.Range(0, remotes.Count).Where(i => this.search.Matches(remotes[i])).ToList();
+            var rows = index.ProjectAvailable(matches, p => !this.search.Matches(p));
             Assert.Equal(600, rows.Count);
             Assert.Equal(remotes.Where(m => m.Tags![0] == "red"), rows.Take(500).Select(r => r.RemoteManifest));
             Assert.Equal(locals.Where(p => p.Author == "Red"), rows.Skip(500).Select(r => r.LocalPlugin));

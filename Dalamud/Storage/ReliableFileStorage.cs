@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -25,11 +26,16 @@ namespace Dalamud.Storage;
 /// This is not an early-loaded service, as it is needed before they are initialized.
 /// </remarks>
 [ServiceManager.ProvidedService]
-internal class ReliableFileStorage : IInternalDisposableService
+internal class ReliableFileStorage : IInternalDisposableService, IInternalAsyncDisposableService
 {
+    /// <summary>Maximum simultaneous plugin value reads across all scopes.</summary>
+    internal const int MaxConcurrentReads = 4;
+
     private static readonly ModuleLog Log = ModuleLog.Create<ReliableFileStorage>();
 
     private readonly Lock syncRoot = new();
+    private readonly Dictionary<string, FileGate> activeFiles = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<string, byte[]> readFile;
 
     private SQLiteConnection? db;
 
@@ -37,8 +43,10 @@ internal class ReliableFileStorage : IInternalDisposableService
     /// Initializes a new instance of the <see cref="ReliableFileStorage"/> class.
     /// </summary>
     /// <param name="vfsDbPath">Path to the VFS.</param>
-    public ReliableFileStorage(string vfsDbPath)
+    /// <param name="readFile">Optional filesystem reader.</param>
+    public ReliableFileStorage(string vfsDbPath, Func<string, byte[]>? readFile = null)
     {
+        this.readFile = readFile ?? File.ReadAllBytes;
         var databasePath = Path.Combine(vfsDbPath, "dalamudVfs.db");
 
         Log.Verbose("Initializing VFS database at {Path}", databasePath);
@@ -65,6 +73,12 @@ internal class ReliableFileStorage : IInternalDisposableService
         }
     }
 
+    /// <summary>Gets the shared limit for plugin reads. Waiters have not opened their files yet.</summary>
+    internal SemaphoreSlim ReadSlots { get; } = new(MaxConcurrentReads, MaxConcurrentReads);
+
+    /// <summary>Gets the operations retaining this storage, including scopes already unloading independently.</summary>
+    internal PendingStorageOperations Pending { get; } = new(nameof(ReliableFileStorage));
+
     /// <summary>
     /// Check if a file exists.
     /// This will return true if the file does not exist on the filesystem, but in the transparent backup.
@@ -80,13 +94,9 @@ internal class ReliableFileStorage : IInternalDisposableService
         if (File.Exists(path))
             return true;
 
-        if (this.db == null)
-            return false;
-
-        // If the file doesn't actually exist on the FS, but it does in the DB, we can say YES and read operations will read from the DB instead
         var normalizedPath = NormalizePath(path);
-        var file = this.db.Table<DbFile>().FirstOrDefault(f => f.Path == normalizedPath && f.ContainerId == containerId);
-        return file != null;
+        lock (this.syncRoot)
+            return this.db?.Table<DbFile>().FirstOrDefault(f => f.Path == normalizedPath && f.ContainerId == containerId) != null;
     }
 
     /// <summary>
@@ -124,11 +134,15 @@ internal class ReliableFileStorage : IInternalDisposableService
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
 
+        // MoveFileEx cannot replace a destination held open by File.ReadAllBytes on Windows.
+        // Wait for readers of this file before entering the shared database transaction.
+        var diskPath = Path.GetFullPath(path);
+        using var access = this.EnterFile(diskPath, write: true);
         using (this.syncRoot.EnterScope())
         {
             if (this.db == null)
             {
-                FilesystemUtil.WriteAllBytesSafe(path, bytes);
+                FilesystemUtil.WriteAllBytesSafe(diskPath, bytes);
                 return Task.CompletedTask;
             }
 
@@ -152,7 +166,7 @@ internal class ReliableFileStorage : IInternalDisposableService
                     this.db.Update(file);
                 }
 
-                FilesystemUtil.WriteAllBytesSafe(path, bytes);
+                FilesystemUtil.WriteAllBytesSafe(diskPath, bytes);
             });
         }
 
@@ -261,31 +275,46 @@ internal class ReliableFileStorage : IInternalDisposableService
     /// <param name="path">The path to read from.</param>
     /// <param name="forceBackup">Whether the backup of the file should take priority.</param>
     /// <param name="containerId">The container to read from.</param>
+    /// <param name="baseDirectory">Working directory captured for a deferred relative path.</param>
     /// <returns>All bytes stored in this file.</returns>
     /// <exception cref="FileNotFoundException">Thrown if the file does not exist on the filesystem or in the backup.</exception>
-    public async Task<byte[]> ReadAllBytesAsync(string path, bool forceBackup = false, Guid containerId = default)
+    public async Task<byte[]> ReadAllBytesAsync(string path, bool forceBackup = false, Guid containerId = default, string? baseDirectory = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
 
         if (forceBackup)
         {
-            // If the db failed to load, act as if the file does not exist
-            if (this.db == null)
-                throw new FileNotFoundException("Backup database was not available");
-
             var normalizedPath = NormalizePath(path);
-            var file = this.db.Table<DbFile>().FirstOrDefault(f => f.Path == normalizedPath && f.ContainerId == containerId)
-                ?? throw new FileNotFoundException();
-            return file.Data;
+            lock (this.syncRoot)
+            {
+                if (this.db == null)
+                    throw new FileNotFoundException("Backup database was not available");
+
+                var file = this.db.Table<DbFile>().FirstOrDefault(f => f.Path == normalizedPath && f.ContainerId == containerId)
+                    ?? throw new FileNotFoundException();
+                return file.Data;
+            }
         }
 
-        // If the file doesn't exist, immediately check the backup db
-        if (!File.Exists(path))
+        // Only the disk lookup uses the resolved path. Backups use the original key.
+        string diskPath;
+        try
+        {
+            diskPath = baseDirectory == null ? Path.GetFullPath(path) : Path.GetFullPath(path, baseDirectory);
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or NotSupportedException or UnauthorizedAccessException)
+        {
+            // File.Exists treats an invalid filesystem path as missing.
+            return await this.ReadAllBytesAsync(path, true, containerId);
+        }
+
+        if (!File.Exists(diskPath))
             return await this.ReadAllBytesAsync(path, true, containerId);
 
         try
         {
-            return File.ReadAllBytes(path);
+            using var access = this.EnterFile(diskPath, write: false);
+            return this.readFile(diskPath);
         }
         catch (Exception e)
         {
@@ -295,10 +324,10 @@ internal class ReliableFileStorage : IInternalDisposableService
     }
 
     /// <inheritdoc/>
-    void IInternalDisposableService.DisposeService()
-    {
-        this.DisposeCore();
-    }
+    void IInternalDisposableService.DisposeService() => this.DisposeCoreAsync().GetAwaiter().GetResult();
+
+    /// <inheritdoc/>
+    Task IInternalAsyncDisposableService.DisposeServiceAsync() => this.DisposeCoreAsync();
 
     /// <summary>
     /// Replace possible non-portable parts of a path with portable versions.
@@ -314,6 +343,45 @@ internal class ReliableFileStorage : IInternalDisposableService
         return path;
     }
 
+    private FileLease EnterFile(string path, bool write)
+    {
+        FileGate access;
+        lock (this.activeFiles)
+        {
+            if (!this.activeFiles.TryGetValue(path, out access!))
+                this.activeFiles.Add(path, access = new());
+
+            // Count waiters too, so the last active reader cannot remove a waiting writer's lock.
+            access.Users++;
+        }
+
+        try
+        {
+            if (write)
+                access.Gate.EnterWriteLock();
+            else
+                access.Gate.EnterReadLock();
+            return new(this, path, access, write);
+        }
+        catch
+        {
+            this.ReleaseFile(path, access);
+            throw;
+        }
+    }
+
+    private void ReleaseFile(string path, FileGate access)
+    {
+        lock (this.activeFiles)
+        {
+            if (--access.Users == 0)
+            {
+                this.activeFiles.Remove(path);
+                access.Gate.Dispose();
+            }
+        }
+    }
+
     private void SetupDb(string path)
     {
         this.db = new SQLiteConnection(path,
@@ -321,7 +389,34 @@ internal class ReliableFileStorage : IInternalDisposableService
         this.db.CreateTable<DbFile>();
     }
 
-    private void DisposeCore() => this.db?.Dispose();
+    private async Task DisposeCoreAsync()
+    {
+        await this.Pending.CloseAsync().ConfigureAwait(false);
+        lock (this.syncRoot)
+        {
+            this.ReadSlots.Dispose();
+            this.db?.Dispose();
+            this.db = null;
+        }
+    }
+
+    private sealed class FileGate
+    {
+        public readonly ReaderWriterLockSlim Gate = new();
+        public int Users;
+    }
+
+    private readonly struct FileLease(ReliableFileStorage owner, string path, FileGate access, bool write) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (write)
+                access.Gate.ExitWriteLock();
+            else
+                access.Gate.ExitReadLock();
+            owner.ReleaseFile(path, access);
+        }
+    }
 
     private class DbFile
     {

@@ -10,7 +10,7 @@ using Xunit;
 
 namespace Dalamud.Test.Storage;
 
-public class ReliableFileStorageTests
+public partial class ReliableFileStorageTests
 {
     private const string DbFileName = "dalamudVfs.db";
     private const string TestFileName = "file.txt";

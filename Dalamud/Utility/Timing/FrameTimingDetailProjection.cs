@@ -6,7 +6,7 @@ using System.Threading;
 
 namespace Dalamud.Utility.Timing;
 
-/// <summary>Observed elapsed time, or the interval from a linked submission or UI finalization to entry.</summary>
+/// <summary>Observed elapsed time or an interval from a linked submission or UI finalization.</summary>
 internal enum DetailMeasurement
 {
     /// <summary>Inclusive elapsed time of an operation with two in-range endpoints.</summary>
@@ -17,6 +17,9 @@ internal enum DetailMeasurement
 
     /// <summary>From UI finalization to secondary rendering or presentation in the same Step.</summary>
     SecondaryAge,
+
+    /// <summary>From a staging submission through the successful read and unmap on a later frame.</summary>
+    ReadbackLatency,
 }
 
 /// <summary>A single contributor distribution with its longest observed sample.</summary>
@@ -57,7 +60,7 @@ internal sealed record FrameTimingDetailProjection(
         var samples = new Dictionary<(DetailMeasurement, DetailPhase, DetailPass, int, DetailResult, FrameTimingSource, FrameTimingRole), Samples>();
         var truncated = false;
         var missingLinks = 0;
-        var needQueue = false;
+        var needSubmissions = false;
         var needSecondary = false;
         bool? filterChildren = null;
         Links? parents = null;
@@ -100,11 +103,11 @@ internal sealed record FrameTimingDetailProjection(
                     callbackDeviceLoss = row;
             }
 
-            needQueue |= IsQueue(in row);
+            needSubmissions |= UsesSubmission(in row);
             needSecondary |= IsSecondary(in row) && (details.Groups & DetailGroup.Secondary) != 0;
         }
 
-        if (needQueue || needSecondary)
+        if (needSubmissions || needSecondary)
         {
             var links = parents ?? new Links(rows, needSecondary, validatedIndex, cancellationToken);
             if (needSecondary)
@@ -115,12 +118,12 @@ internal sealed record FrameTimingDetailProjection(
                     cancellationToken.ThrowIfCancellationRequested();
 
                 ref readonly var row = ref rows.ItemRef(i);
-                if (row.StartTick < start || (!IsQueue(in row) && !(needSecondary && IsSecondary(in row))))
+                if (row.StartTick < start || (!UsesSubmission(in row) && !(needSecondary && IsSecondary(in row))))
                     continue;
 
                 var origin = links.FindOrigin(in row, out var measurement);
                 if (origin is { } tick && tick >= start && tick <= row.StartTick)
-                    Add(measurement, in row, row.StartTick - tick);
+                    Add(measurement, in row, (measurement == DetailMeasurement.ReadbackLatency ? row.EndTick : row.StartTick) - tick);
                 else
                     missingLinks++;
             }
@@ -236,8 +239,9 @@ internal sealed record FrameTimingDetailProjection(
         return false;
     }
 
-    private static bool IsQueue(in DetailRecord row) =>
-        row.Phase is DetailPhase.ExecuteBefore or DetailPhase.ExecuteAfter or DetailPhase.RetireAction or DetailPhase.RetirePromotion;
+    private static bool UsesSubmission(in DetailRecord row) =>
+        row.Phase is DetailPhase.ExecuteBefore or DetailPhase.ExecuteAfter or DetailPhase.RetireAction or DetailPhase.RetirePromotion ||
+        row is { Phase: DetailPhase.ReadbackTexture, Result: DetailResult.Completed, Link: > 0, EndTick: > 0 };
 
     private static bool IsSecondary(in DetailRecord row) =>
         row.Phase is DetailPhase.SecondaryViewport or DetailPhase.SecondaryPresent && row.Result != DetailResult.Skipped;
@@ -310,7 +314,8 @@ internal sealed record FrameTimingDetailProjection(
                     cancellationToken.ThrowIfCancellationRequested();
 
                 ref readonly var row = ref rows.ItemRef(i);
-                if (!fullIndex && row.Phase is not (DetailPhase.EnqueueBefore or DetailPhase.EnqueueAfter or DetailPhase.RetireRequest))
+                if (!fullIndex && row.Phase is not (DetailPhase.EnqueueBefore or DetailPhase.EnqueueAfter or DetailPhase.RetireRequest) &&
+                    row is not { Phase: DetailPhase.ReadbackTexture, Result: DetailResult.Created })
                     continue;
 
                 if (row.Phase == DetailPhase.UiFinalize && row.ParentId != 0 && row.Result == DetailResult.Completed)
@@ -341,7 +346,7 @@ internal sealed record FrameTimingDetailProjection(
                 return null;
             }
 
-            measurement = DetailMeasurement.QueueDelay;
+            measurement = row.Phase == DetailPhase.ReadbackTexture ? DetailMeasurement.ReadbackLatency : DetailMeasurement.QueueDelay;
             if (this.index.TryGetValue(row.Link, out var index))
             {
                 ref readonly var origin = ref this.rows.ItemRef(index);
@@ -349,6 +354,7 @@ internal sealed record FrameTimingDetailProjection(
                 {
                     DetailPhase.ExecuteBefore => DetailPhase.EnqueueBefore,
                     DetailPhase.ExecuteAfter => DetailPhase.EnqueueAfter,
+                    DetailPhase.ReadbackTexture => DetailPhase.ReadbackTexture,
                     _ => DetailPhase.RetireRequest,
                 };
                 if (origin.Phase == expected)

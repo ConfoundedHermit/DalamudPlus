@@ -524,13 +524,17 @@ internal sealed partial class TextureManager
             }
             catch (Exception error)
             {
-                // The queue reports exceptions to the caller. Confirm device loss here so
-                // subsequent requests in this same frame see the renderer's terminal state.
-                if (this.interfaceManager.Backend is Dx11Win32Backend backend)
-                    backend.CheckDeviceFailure(error.HResult);
+                this.CheckDeviceFailure(error);
                 throw;
             }
         }
+    }
+
+    // Confirm device loss before subsequent requests in the same frame can start.
+    private void CheckDeviceFailure(Exception error)
+    {
+        if (this.interfaceManager.Backend is Dx11Win32Backend backend)
+            backend.CheckDeviceFailure(error.HResult);
     }
 
     /// <summary>Protects active texture work without holding an admission lock across GPU calls.</summary>

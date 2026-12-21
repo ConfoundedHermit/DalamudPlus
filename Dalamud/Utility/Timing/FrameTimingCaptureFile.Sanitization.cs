@@ -392,7 +392,8 @@ internal static partial class FrameTimingCaptureFile
         private OrderedIds Links(DetailPhase phase) => phase switch
         {
             DetailPhase.FrameworkUpdate or DetailPhase.KernelPresent or DetailPhase.OverlayCallback or DetailPhase.MainReplay => this.operations,
-            DetailPhase.ExecuteBefore or DetailPhase.ExecuteAfter or DetailPhase.RetireAction or DetailPhase.RetirePromotion => this.contributors,
+            DetailPhase.ExecuteBefore or DetailPhase.ExecuteAfter or DetailPhase.RetireAction or
+            DetailPhase.RetirePromotion or DetailPhase.ReadbackTexture => this.contributors,
             _ => throw new InvalidDataException("Unexpected contributor link."),
         };
 

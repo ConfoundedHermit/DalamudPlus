@@ -314,6 +314,33 @@ public sealed class FrameTimingSanitizedDetailTests : IDisposable
     }
 
     [Fact]
+    public void SanitizedReadbackPollsRetainTheSubmissionAndElapsedTime()
+    {
+        var submission = Row(300, DetailPhase.ReadbackTexture) with { Result = DetailResult.Created };
+        var busy = Row(350, DetailPhase.ReadbackTexture) with
+        {
+            Link = submission.Id, StartTick = 1200, EndTick = 1210, Result = DetailResult.Contended,
+        };
+        var ready = Row(400, DetailPhase.ReadbackTexture) with { Link = submission.Id, StartTick = 1300, EndTick = 1320 };
+        var capture = Capture(DetailGroup.Readback, [submission, busy, ready], []);
+        var frozen = FrameTimingDetailProjection.Create(capture.Details!, capture.Summary);
+        Assert.Equal(0, frozen.MissingLinks);
+        var observed = Assert.Single(frozen.Distributions, row => row.Measurement == DetailMeasurement.ReadbackLatency);
+        Assert.Equal(220, observed.Statistics.Max);
+        var document = FrameTimingCaptureFile.Read(this.WriteBothWays(capture), TestContext.Current.CancellationToken);
+        var rows = document.Capture.Details!.Records;
+        Assert.Equal([1L, 2L, 3L], rows.Select(row => row.Id));
+        Assert.Equal([0L, 1L, 1L], rows.Select(row => row.Link));
+        Assert.Equal(220, rows[2].EndTick - rows[0].StartTick);
+        var latency = Assert.Single(document.Capture.DetailView!.Distributions, row => row.Measurement == DetailMeasurement.ReadbackLatency);
+        Assert.Equal(observed.Statistics, latency.Statistics);
+        Assert.Equal(rows[2].Id, latency.Longest.Id);
+
+        var invalid = Capture(DetailGroup.Readback, [submission with { Phase = DetailPhase.ReadbackMap }, ready], []);
+        Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Write(this.PathFor("invalid"), invalid, sanitize: true));
+    }
+
+    [Fact]
     public void SummaryAndContributorLinksUseSeparateMapsIncludingMissingOrigins()
     {
         var rows = ImmutableArray.Create(

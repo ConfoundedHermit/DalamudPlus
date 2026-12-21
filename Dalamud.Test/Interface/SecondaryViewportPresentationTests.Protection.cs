@@ -121,6 +121,10 @@ public partial class SecondaryViewportPresentationTests
                 Assert.Equal(request && !bypass, backend.MultithreadProtected);
             }
 
+            Assert.False(read.IsCompleted);
+            set(gate, 0);
+            DrainReadbackPolls(manager, renderLock, read);
+            Assert.Equal(request && !bypass, backend.MultithreadProtected);
             var result = read.WaitAsync(Limit).GetAwaiter().GetResult();
             Assert.Equal(0xff634221u, BitConverter.ToUInt32(result.RawData));
         });

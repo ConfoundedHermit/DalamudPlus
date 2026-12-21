@@ -42,6 +42,241 @@ public partial class SecondaryViewportPresentationTests
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void GetReadbackPredicate(nint context, out nint predicate, out int value);
 
+    public enum StagedReadResult
+    {
+        Ready,
+        CapacityExceeded,
+        ForeignDevice,
+        CreationFailed,
+        MapFailed,
+        CanceledDuringMap,
+        InvalidPitch,
+    }
+
+    [Theory]
+    [InlineData(StagedReadResult.Ready)]
+    [InlineData(StagedReadResult.CapacityExceeded)]
+    [InlineData(StagedReadResult.ForeignDevice)]
+    [InlineData(StagedReadResult.CreationFailed)]
+    [InlineData(StagedReadResult.MapFailed)]
+    [InlineData(StagedReadResult.CanceledDuringMap)]
+    [InlineData(StagedReadResult.InvalidPitch)]
+    public void QueuedReadStagesOnceAndPollsAtMostOncePerLaterPhase(StagedReadResult outcome)
+    {
+        var manager = CreateReadbackManager(out var renderLock, out var queue);
+        var fallback = outcome is StagedReadResult.CapacityExceeded or StagedReadResult.ForeignDevice;
+        if (outcome == StagedReadResult.CapacityExceeded)
+            SetField(manager, "optionalRenderQueue", new OptionalRenderQueue(new(MaxBytes: 1)));
+        var textures = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
+        GC.SuppressFinalize(textures);
+        using var lifetime = new CancellationTokenSource();
+        using var caller = new CancellationTokenSource();
+        using var view = new NativeComObject(8);
+        using var texture = new NativeComObject(11);
+        using var device = new NativeComObject(41);
+        using var context = new NativeComObject(87);
+        using var staging = new NativeComObject(3);
+        using var gate = new NativeComObject(7);
+        SetField(textures, "disposeCts", lifetime);
+        SetField(textures, "interfaceManager", manager);
+        if (outcome != StagedReadResult.ForeignDevice)
+            PointerWriter(typeof(TextureManager), "device")(textures, device.Address);
+        var copies = 0;
+        var attempts = 0;
+        var unmaps = 0;
+        var entered = 0;
+        var left = 0;
+        var invalid = false;
+        var bytes = GC.AllocateArray<byte>(32, pinned: true);
+        bytes[0] = 17;
+        bytes[^1] = 29;
+        view.SetCallback(0, QueryReadbackResource(view));
+        view.SetCallback(7, new GetOffscreenResource((nint _, out nint value) => value = texture.Acquire()));
+        texture.SetCallback(0, QueryReadbackResource(texture));
+        texture.SetCallback(3, new GetPulseDevice((nint _, out nint value) => value = device.Acquire()));
+        texture.SetCallback(10, new GetPulseDescription((nint _, out D3D11_TEXTURE2D_DESC desc) => desc = new()
+        {
+            Width = 2, Height = 1, MipLevels = 2, ArraySize = 2, SampleDesc = new(1, 0),
+            Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
+        }));
+        device.SetCallback(5, new PipelineState.CreateTextureCallback((nint _, ref D3D11_TEXTURE2D_DESC desc, nint data, out nint result) =>
+        {
+            invalid |= entered != left + 1 || data != 0 || desc.Width != 2 || desc.Height != 1 ||
+                       desc.MipLevels != 1 || desc.ArraySize != 1 || desc.Usage != D3D11_USAGE.D3D11_USAGE_STAGING;
+            if (outcome == StagedReadResult.CreationFailed)
+            {
+                result = 0;
+                return unchecked((int)0x80004005);
+            }
+
+            result = staging.Acquire();
+            return 0;
+        }));
+        device.SetCallback(40, new GetOffscreenResource((nint _, out nint value) => value = context.Acquire()));
+        context.SetCallback(0, QueryReadbackResource(gate));
+        gate.SetMultithreadCallbacks(() => entered++, () => left++, _ => true, () => true);
+        context.SetCallback(86, new GetReadbackPredicate((nint _, out nint predicate, out int value) =>
+        {
+            predicate = 0;
+            value = 0;
+        }));
+        context.SetCallback(46, new CopyReadbackImage((_, dst, index, x, y, z, src, sourceIndex, box) =>
+        {
+            invalid |= entered != left + 1 || dst != staging.Address || src != texture.Address ||
+                       index != 0 || sourceIndex != 0 || x != 0 || y != 0 || z != 0 || box != 0;
+            copies++;
+        }));
+        context.SetCallback(14, new MapTexel((nint _, nint resource, uint index, D3D11_MAP type, uint flags, out D3D11_MAPPED_SUBRESOURCE mapped) =>
+        {
+            invalid |= entered != left + 1 || resource != staging.Address || index != 0 || type != D3D11_MAP.D3D11_MAP_READ ||
+                       flags != (fallback ? 0u : (uint)D3D11_MAP_FLAG.D3D11_MAP_FLAG_DO_NOT_WAIT);
+            mapped = default;
+            attempts++;
+            if (!fallback && attempts <= 2)
+                return DXGI.DXGI_ERROR_WAS_STILL_DRAWING;
+            if (outcome == StagedReadResult.MapFailed)
+                return unchecked((int)0x80004005);
+            if (outcome == StagedReadResult.CanceledDuringMap)
+                caller.Cancel();
+            mapped.RowPitch = outcome == StagedReadResult.InvalidPitch ? uint.MaxValue : 16;
+            mapped.DepthPitch = (uint)bytes.Length;
+            Unsafe.As<D3D11_MAPPED_SUBRESOURCE, nint>(ref mapped) = Marshal.UnsafeAddrOfPinnedArrayElement(bytes, 0);
+            return 0;
+        }));
+        context.SetCallback(15, new UnmapTexel((_, resource, index) =>
+        {
+            invalid |= entered != left + 1 || resource != staging.Address || staging.ReferenceCount < 2 || index != 0;
+            unmaps++;
+        }));
+
+        var source = new ReadbackSource(view.Acquire());
+        var read = textures.GetRawImageAsync(source, cancellationToken: caller.Token);
+        var records = CaptureOptionalWork(DetailGroup.Readback, () =>
+        {
+            Assert.Single(queue);
+            Drain();
+            if (outcome == StagedReadResult.CreationFailed)
+                return;
+            Assert.Equal(1, copies);
+            if (fallback)
+                return;
+
+            for (var poll = 0; poll < 3; poll++)
+            {
+                Assert.False(read.IsCompleted, read.Exception?.ToString());
+                Assert.Equal(poll, attempts);
+                Assert.Equal(0, unmaps);
+                Assert.True(staging.ReferenceCount > 1);
+                Drain();
+            }
+        });
+        if (outcome is StagedReadResult.CreationFailed or StagedReadResult.MapFailed)
+        {
+            var error = Assert.Throws<COMException>(() => read.WaitAsync(Limit).GetAwaiter().GetResult());
+            Assert.Equal(unchecked((int)0x80004005), error.HResult);
+        }
+        else if (outcome == StagedReadResult.CanceledDuringMap)
+        {
+            Assert.ThrowsAny<OperationCanceledException>(() => read.WaitAsync(Limit).GetAwaiter().GetResult());
+        }
+        else if (outcome == StagedReadResult.InvalidPitch)
+        {
+            Assert.Throws<OverflowException>(() => read.WaitAsync(Limit).GetAwaiter().GetResult());
+        }
+        else
+        {
+            var image = read.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Equal(new RawImageSpecification(2, 1, (int)DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM, 16), image.Specification);
+            Assert.Equal(bytes, image.RawData);
+            Assert.Single(records, r => r.Phase == DetailPhase.ReadbackCopy);
+        }
+
+        var failed = outcome == StagedReadResult.CreationFailed;
+        Assert.Equal(failed ? 0 : 1, copies);
+        Assert.Equal(failed ? 0 : fallback ? 1 : 3, attempts);
+        Assert.Equal(failed || outcome == StagedReadResult.MapFailed ? 0 : 1, unmaps);
+        Assert.Equal(attempts, records.Count(r => r.Phase == DetailPhase.ReadbackMap));
+        Assert.Equal(unmaps, records.Count(r => r.Phase == DetailPhase.ReadbackUnmap));
+        if (failed)
+        {
+            Assert.Equal(DetailResult.Failed, Assert.Single(records, r => r.Phase == DetailPhase.ReadbackTexture).Result);
+        }
+        else if (!fallback)
+        {
+            var submission = Assert.Single(records, r => r.Phase == DetailPhase.ReadbackTexture && r.Link == 0);
+            Assert.Equal(DetailResult.Created, submission.Result);
+            var polls = records.Where(r => r.Phase == DetailPhase.ReadbackTexture && r.Link == submission.Id).ToArray();
+            Assert.Equal(3, polls.Length);
+            Assert.Equal(2, polls.Count(r => r.Result == DetailResult.Contended));
+        }
+
+        Assert.Equal(1, source.Disposals);
+        Assert.Equal(1, Assert.Single(source.Shares).Disposals);
+        Assert.False(invalid);
+        Assert.All(new[] { view, texture, device, context, gate, staging }, resource => Assert.Equal(1, resource.ReferenceCount));
+        GC.KeepAlive(bytes);
+
+        void Drain()
+        {
+            using var scope = renderLock.EnterScope();
+            var batch = manager.OptionalRenderQueue.BeginPhase(OptionalRenderQueue.Phase.Before);
+            PresentationTestFixture.Drain(queue);
+            _ = batch.TryRunNext();
+            Assert.False(batch.TryRunNext());
+            Assert.Equal(entered, left);
+            Assert.Equal(0, typeof(TextureManager).GetField("activeRenderOperations", PrivateInstance)!.GetValue(textures));
+        }
+    }
+
+    [Fact]
+    public void QueuedReadKeepsMipZeroFromSubmissionWhileAllImagesCompleteInTheOriginalPhase()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var textures = new ViewportTextureFixture(target.Device, route.Manager);
+            using var source = CreateMipSource(target.Device, target.Context, 1);
+            using var array = CreateArraySource(target.Device, target.Context);
+            using var predicate = new RenderingPredicate(target.Device, target.Context);
+            predicate.Bind();
+            var read = textures.Textures.GetRawImageAsync(source, leaveWrapOpen: true);
+            var all = textures.Textures.GetAllRawImagesAsync(array, leaveWrapOpen: true);
+            route.Present();
+            predicate.AssertBound(true);
+            predicate.Unbind();
+            var images = all.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Equal(2, images.MipLevels);
+            Assert.Equal(new[] { 0x80634221u, 0xFF010203u, 0xFF040506u, 0xFF070809u },
+                         images.Images.Select(image => BitConverter.ToUInt32(image.RawData)));
+            Assert.False(read.IsCompleted, read.Exception?.ToString());
+
+            // Change the original texture before the first poll. The synchronous probe also completes
+            // the earlier staging copy on WARP, since the fixture never invokes a real DXGI Present.
+            var view = (nint)source.Handle.Handle;
+            ComMethod<GetOffscreenResource>(view, 7)(view, out var texture);
+            try
+            {
+                uint[] replacement = [0xFF112233u, 0xFF112233u];
+                using var pin = replacement.AsMemory().Pin();
+                ComMethod<UploadImage>(target.Context, 48)(
+                    target.Context, texture, 0, 0, Marshal.UnsafeAddrOfPinnedArrayElement(replacement, 0), 8, 8);
+                Assert.Equal(replacement[0], ReadRgbaPixel(target.Device, target.Context, texture, 0, 0));
+            }
+            finally
+            {
+                Marshal.Release(texture);
+            }
+
+            route.Present();
+            var image = read.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Equal((2, 1), (image.Specification.Width, image.Specification.Height));
+            Assert.Equal(0x80634221u, BitConverter.ToUInt32(image.RawData));
+            Assert.Equal(0, source.Disposals);
+            Assert.Equal(1, Assert.Single(source.Shares).Disposals);
+        });
+    }
+
     [Fact]
     public void ArrayReadbackUsesOnlyTheFirstImageForDirectAndModifiedReadsAndMapsAllImagesInOrder()
     {
@@ -535,6 +770,22 @@ public partial class SecondaryViewportPresentationTests
         value = resource.Acquire();
         return 0;
     };
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void FlushTestContext(nint context);
+
+    // These WARP fixtures never issue a native DXGI Present. Submit the test copy before polling.
+    private static void DrainReadbackPolls(InterfaceManager manager, Lock renderLock, Task read)
+    {
+        var context = ReadComPointer(manager.Backend!.Renderer, "context");
+        ComMethod<FlushTestContext>(context, 111)(context);
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            using var scope = renderLock.EnterScope();
+            var batch = manager.OptionalRenderQueue.BeginPhase(OptionalRenderQueue.Phase.Before);
+            return read.IsCompleted || !batch.TryRunNext();
+        }, Limit));
+    }
 
     private static InterfaceManager CreateReadbackManager(out Lock renderLock, out ConcurrentQueue<Action> queue)
     {

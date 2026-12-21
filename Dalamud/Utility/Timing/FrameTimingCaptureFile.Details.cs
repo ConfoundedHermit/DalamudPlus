@@ -163,6 +163,7 @@ internal static partial class FrameTimingCaptureFile
                 {
                     DetailPhase.ExecuteBefore => DetailPhase.EnqueueBefore,
                     DetailPhase.ExecuteAfter => DetailPhase.EnqueueAfter,
+                    DetailPhase.ReadbackTexture => DetailPhase.ReadbackTexture,
                     DetailPhase.RetireAction or DetailPhase.RetirePromotion => DetailPhase.RetireRequest,
                     _ => DetailPhase.None,
                 };

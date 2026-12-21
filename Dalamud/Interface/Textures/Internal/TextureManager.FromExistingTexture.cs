@@ -16,6 +16,8 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
 
+using ReadbackImage = (Dalamud.Interface.Textures.RawImageSpecification Specification, byte[] RawData);
+
 namespace Dalamud.Interface.Textures.Internal;
 
 /// <summary>Service responsible for loading and disposing ImGui texture wraps.</summary>
@@ -334,11 +336,12 @@ internal sealed partial class TextureManager
             throw new NotSupportedException("Texture conversion and readback require a single-sample texture.");
     }
 
-    private unsafe void ReadImages(
+    private unsafe Task<ReadbackImage>? ReadImages(
         in WrapAux source,
         ComPtr<ID3D11Texture2D> texture,
-        Span<(RawImageSpecification Specification, byte[] RawData)> images,
-        CancellationToken cancellationToken)
+        Span<ReadbackImage> images,
+        CancellationToken cancellationToken,
+        bool allowPolling = false)
     {
         using var readback = FrameTimingDetail.Begin(DetailPhase.ReadbackTexture, DetailGroup.Readback);
         using var device = source.NewDevRef();
@@ -347,63 +350,101 @@ internal sealed partial class TextureManager
         _ = context.As(&multithread);
         using var guard = new D3D11GraphicsContext.DeviceGuard(multithread.Get());
         cancellationToken.ThrowIfCancellationRequested();
-        this.ApplyTextureDeviceProtection(device.Get(), multithread.Get());
+        var backend = this.ApplyTextureDeviceProtection(device.Get(), multithread.Get());
 
         var desc = texture.GetDesc();
-        var single = images.Length == 1;
         using var staging = default(ComPtr<ID3D11Texture2D>);
         var resource = (ID3D11Resource*)texture.Get();
         if ((desc.CPUAccessFlags & (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ) == 0)
         {
-            var stagingDesc = desc with
+            // Only the presenting device is guaranteed to make progress without forcing a flush.
+            if (allowPolling && (backend != null || device.Get() == this.device.Get()))
             {
-                MipLevels = single ? 1u : desc.MipLevels,
-                ArraySize = single ? 1u : desc.ArraySize,
-                Usage = D3D11_USAGE.D3D11_USAGE_STAGING,
-                BindFlags = 0,
-                CPUAccessFlags = (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ,
-                MiscFlags = 0,
-            };
-            device.Get()->CreateTexture2D(&stagingDesc, null, staging.GetAddressOf()).ThrowOnError();
-            using var predicate = new D3D11PredicationScope(context.Get());
-            var target = (ID3D11Resource*)staging.Get();
-            if (single)
-                context.Get()->CopySubresourceRegion(target, 0, 0, 0, 0, resource, 0, null);
-            else
-                context.Get()->CopyResource(target, resource);
-            resource = target;
+                if (this.TryStageReadback(source, texture, desc, multithread, readback, cancellationToken) is { } pending)
+                {
+                    // No poll can finish in this phase. An already settled task failed or was canceled during preparation.
+                    readback.End(pending.IsCompleted ? DetailResult.Failed : DetailResult.Created);
+                    return pending;
+                }
+
+                // Rejection can also mean cancellation or terminal shutdown. Only live requests fall back.
+                cancellationToken.ThrowIfCancellationRequested();
+                this.CheckRenderDevice();
+                this.interfaceManager.RenderQueueShutdown.ThrowIfCancellationRequested();
+            }
+
+            CopyToStaging(device.Get(), context.Get(), resource, desc, images.Length == 1, staging.GetAddressOf());
+            resource = (ID3D11Resource*)staging.Get();
         }
 
         for (var i = 0; i < images.Length; ++i)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            D3D11_MAPPED_SUBRESOURCE mapped;
-            using var map = FrameTimingDetail.Begin(DetailPhase.ReadbackMap, DetailGroup.Readback, ordinal: i);
-            context.Get()->Map(resource, (uint)i, D3D11_MAP.D3D11_MAP_READ, 0, &mapped).ThrowOnError();
-            try
-            {
-                map.End();
-                cancellationToken.ThrowIfCancellationRequested();
-                using var copy = FrameTimingDetail.Begin(DetailPhase.ReadbackCopy, DetailGroup.Readback, ordinal: i);
-                var mip = i % (int)desc.MipLevels;
-                var specs = new RawImageSpecification(
-                    Math.Max((int)desc.Width >> mip, 1),
-                    Math.Max((int)desc.Height >> mip, 1),
-                    (int)desc.Format,
-                    checked((int)mapped.RowPitch));
-                var bytes = new ReadOnlySpan<byte>(mapped.pData, checked((int)mapped.DepthPitch)).ToArray();
-                images[i] = (specs, bytes);
-                copy.End(count: bytes.Length);
-            }
-            finally
-            {
-                using var unmap = FrameTimingDetail.Begin(DetailPhase.ReadbackUnmap, DetailGroup.Readback, ordinal: i);
-                context.Get()->Unmap(resource, (uint)i);
-                unmap.End();
-            }
-        }
+            TryReadImage(context.Get(), resource, desc, i, false, cancellationToken, out images[i]);
 
         readback.End(count: images.Length);
+        return null;
+    }
+
+    private static unsafe void CopyToStaging(
+        ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Resource* resource, D3D11_TEXTURE2D_DESC desc,
+        bool single, ID3D11Texture2D** staging)
+    {
+        var stagingDesc = desc with
+        {
+            MipLevels = single ? 1u : desc.MipLevels,
+            ArraySize = single ? 1u : desc.ArraySize,
+            Usage = D3D11_USAGE.D3D11_USAGE_STAGING,
+            BindFlags = 0,
+            CPUAccessFlags = (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ,
+            MiscFlags = 0,
+        };
+        device->CreateTexture2D(&stagingDesc, null, staging).ThrowOnError();
+        using var predicate = new D3D11PredicationScope(context);
+        var target = (ID3D11Resource*)*staging;
+        if (single)
+            context->CopySubresourceRegion(target, 0, 0, 0, 0, resource, 0, null);
+        else
+            context->CopyResource(target, resource);
+    }
+
+    private static unsafe bool TryReadImage(
+        ID3D11DeviceContext* context, ID3D11Resource* resource, in D3D11_TEXTURE2D_DESC desc, int index,
+        bool poll, CancellationToken cancellationToken, out ReadbackImage image)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        using var map = FrameTimingDetail.Begin(DetailPhase.ReadbackMap, DetailGroup.Readback, ordinal: index);
+        var flags = poll ? (uint)D3D11_MAP_FLAG.D3D11_MAP_FLAG_DO_NOT_WAIT : 0;
+        var status = context->Map(resource, (uint)index, D3D11_MAP.D3D11_MAP_READ, flags, &mapped);
+        if (poll && status == DXGI.DXGI_ERROR_WAS_STILL_DRAWING)
+        {
+            map.End(DetailResult.Contended, value: status);
+            image = default;
+            return false;
+        }
+
+        status.ThrowOnError();
+        try
+        {
+            map.End();
+            cancellationToken.ThrowIfCancellationRequested();
+            using var copy = FrameTimingDetail.Begin(DetailPhase.ReadbackCopy, DetailGroup.Readback, ordinal: index);
+            var mip = index % (int)desc.MipLevels;
+            var specs = new RawImageSpecification(
+                Math.Max((int)desc.Width >> mip, 1),
+                Math.Max((int)desc.Height >> mip, 1),
+                (int)desc.Format,
+                checked((int)mapped.RowPitch));
+            var bytes = new ReadOnlySpan<byte>(mapped.pData, checked((int)mapped.DepthPitch)).ToArray();
+            image = (specs, bytes);
+            copy.End(count: bytes.Length);
+            return true;
+        }
+        finally
+        {
+            using var unmap = FrameTimingDetail.Begin(DetailPhase.ReadbackUnmap, DetailGroup.Readback, ordinal: index);
+            context->Unmap(resource, (uint)index);
+            unmap.End();
+        }
     }
 
     private unsafe void CopyOrDrawSourceTextureToTarget(
@@ -482,14 +523,17 @@ internal sealed partial class TextureManager
             ? wrapAux.NewTexRef()
             : await this.NoThrottleCreateFromExistingTextureAsync(wrapAux, args, cancellationToken).ConfigureAwait(false);
 
-        return await this.RunDuringPresent(
+        var allowPolling = !this.interfaceManager.IsCurrentThreadInPresent;
+        Task<ReadbackImage>? pending = null;
+        var immediate = await this.RunDuringPresent(
             () =>
             {
-                (RawImageSpecification Specification, byte[] RawData) image = default;
-                this.ReadImages(wrapAux, texture, new(ref image), cancellationToken);
+                ReadbackImage image = default;
+                pending = this.ReadImages(wrapAux, texture, new(ref image), cancellationToken, allowPolling);
                 return image;
             },
             cancellationToken).ConfigureAwait(false);
+        return pending == null ? immediate : await pending.ConfigureAwait(false);
     }
 
     private async Task<ComPtr<ID3D11Texture2D>> NoThrottleCreateFromExistingTextureAsync(

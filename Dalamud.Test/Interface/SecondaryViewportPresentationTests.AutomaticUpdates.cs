@@ -436,7 +436,7 @@ public partial class SecondaryViewportPresentationTests
             var replacement = Task.Run(Request).WaitAsync(Limit).GetAwaiter().GetResult();
             resume.SetResult();
             Task.WhenAll(blockers).WaitAsync(Limit).GetAwaiter().GetResult();
-            capture.DrainRequests(4);
+            capture.DrainRequests(4, Task.WhenAll(original.Read, replacement.Read));
             AssertSize(oldSize, original);
             AssertSize(source.Size, replacement);
             Assert.Equal(forwarded ? 4 : 0, adapter.Lookups);
@@ -613,12 +613,14 @@ public partial class SecondaryViewportPresentationTests
             return texture;
         }
 
-        public void DrainRequests(int count)
+        public void DrainRequests(int count, Task? read = null)
         {
             Assert.True(SpinWait.SpinUntil(() => this.before.Count == count, Limit));
             using var framework = ThreadSafety.EnterFramework();
             using var render = this.render.EnterScope();
             PresentationTestFixture.Drain(this.before);
+            if (read != null)
+                DrainReadbackPolls(this.Manager, this.render, read);
         }
 
         public void Tick() => this.scheduler.Run();

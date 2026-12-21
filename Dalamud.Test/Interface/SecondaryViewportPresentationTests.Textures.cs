@@ -153,9 +153,12 @@ public partial class SecondaryViewportPresentationTests
                         if (read.IsCompleted)
                             break;
                         Assert.Single(requests);
+                        Assert.True(requests.TryDequeue(out var execute));
                         using (renderLock.EnterScope())
-                            PresentationTestFixture.Drain(requests);
+                            execute();
                     }
+
+                    DrainReadbackPolls(manager, renderLock, read);
                 }
                 else
                 {

@@ -580,6 +580,52 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void StagedReadSettlesAfterSubmissionWithoutAnotherPresent(bool lost, bool unload)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var textures = new ViewportTextureFixture(target.Device, route.Manager);
+            using var caller = new CancellationTokenSource();
+            var source = CreateArraySource(target.Device, target.Context);
+            var read = textures.Textures.GetRawImageAsync(source, cancellationToken: caller.Token);
+            route.Present();
+            Assert.False(read.IsCompleted);
+            Assert.True(route.Manager.OptionalRenderQueue.BeginPhase(OptionalRenderQueue.Phase.Before).HasBudget);
+            var retained = Assert.Single(source.Shares);
+            Assert.Equal(0, retained.Disposals);
+
+            if (lost)
+            {
+                target.Backend.ReportDeviceFailure(DXGI.DXGI_ERROR_DEVICE_REMOVED);
+                Assert.Throws<InvalidOperationException>(() => read.WaitAsync(Limit).GetAwaiter().GetResult());
+            }
+            else
+            {
+                if (unload)
+                {
+                    Marshal.AddRef(target.Device);
+                    ((IInternalAsyncDisposableService)textures.Textures).DisposeServiceAsync().WaitAsync(Limit).GetAwaiter().GetResult();
+                }
+                else
+                {
+                    caller.Cancel();
+                }
+
+                Assert.ThrowsAny<OperationCanceledException>(() => read.WaitAsync(Limit).GetAwaiter().GetResult());
+            }
+
+            Assert.False(route.Manager.OptionalRenderQueue.BeginPhase(OptionalRenderQueue.Phase.Before).HasBudget);
+            Assert.Equal(1, source.Disposals);
+            Assert.Equal(1, retained.Disposals);
+        });
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void OptionalJobsFailWithoutAnotherFrameOnRemovalOrIncompatibleReplacement(bool replacement)

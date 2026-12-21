@@ -140,6 +140,8 @@ public partial class SecondaryViewportPresentationTests
                 Assert.False(save.IsCompleted);
                 Assert.Single(Directory.GetFiles(fixture.Directory.FullName));
                 fixture.Route.Present();
+                Assert.False(save.IsCompleted);
+                DrainReadbackPolls(fixture.Route.Manager, fixture.RenderLock, save);
             }
             else
             {

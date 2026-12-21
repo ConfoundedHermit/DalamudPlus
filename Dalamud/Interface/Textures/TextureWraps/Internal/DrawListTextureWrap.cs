@@ -282,8 +282,22 @@ internal sealed unsafe partial class DrawListTextureWrap : IDrawListTextureWrap,
             return E.E_INVALIDARG;
 
         var empty = newWidth == 0 || newHeight == 0;
-        if (!empty && this.width == newWidth && this.height == newHeight)
+        if (empty)
+        {
+            // Empty dimensions alone don't guarantee that the placeholder is installed.
+            lock (this.viewLock)
+            {
+                if (this.width == newWidth && this.height == newHeight &&
+                    this.tex.IsEmpty() && this.rtv.IsEmpty() &&
+                    this.texPremultiplied.IsEmpty() && this.srvPremultiplied.IsEmpty() && this.rtvPremultiplied.IsEmpty() &&
+                    !this.srv.IsEmpty() && this.Handle == this.emptyTexture.Handle)
+                    return S.S_FALSE;
+            }
+        }
+        else if (this.width == newWidth && this.height == newHeight)
+        {
             return S.S_FALSE;
+        }
 
         // Allocate both alpha variants before replacing any current resources.
         using var tmptex = default(ComPtr<ID3D11Texture2D>);

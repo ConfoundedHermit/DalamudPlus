@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -8,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using Dalamud.Bindings.ImGui;
+using Dalamud.Configuration.Internal;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Interface.Textures.TextureWraps;
@@ -38,6 +41,108 @@ public class DrawListTextureSynchronizationTests
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate uint AddViewReference(nint self);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EmptyResizeRequiresTheCurrentPlaceholderAndNoLiveTargets(bool hasTarget)
+    {
+        using var services = new SceneService<ServiceContainer>(new ServiceContainer());
+        using var unavailable = new SceneService<InterfaceManager>();
+        using var initial = new NativeComObject(3);
+        using var replacement = new NativeComObject(3);
+        using var draw = new DrawFixture(hasTarget, emptyView: initial.Address);
+        var texture = draw.Texture;
+
+        // The fixture can leave both render targets attached at the initial 0 x 0 size.
+        texture.Width = 0;
+        texture.Height = 0;
+        Assert.Equal((2, hasTarget ? 1 : 0), (initial.ReferenceCount, initial.ReleaseCalls));
+        draw.Handle = new(replacement.Address);
+        texture.Width = 0;
+        Assert.Equal(draw.Handle, texture.Handle);
+        Assert.Equal(1, initial.ReferenceCount);
+
+        texture.Height = 80;
+        Assert.Equal(new Vector2(0, 80), texture.Size);
+        texture.Height = 90;
+        using (var share = texture.CreateWrapSharingLowLevelResource())
+        {
+            Assert.Equal(draw.Handle, share.Handle);
+            Assert.Equal((0, 90), (share.Width, share.Height));
+        }
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => texture.Width = -1);
+        texture.RealDispose();
+        Assert.Equal(1, replacement.ReferenceCount);
+        Assert.Throws<ObjectDisposedException>(() => texture.Height = 90);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RepeatedCollapseRetiresBothAlphaTargetsOnceAndPreservesShares(bool shutdownBeforeCapture)
+    {
+        using var services = new SceneService<ServiceContainer>(new ServiceContainer());
+        using var fixture = new InterfaceShutdownTests.ShutdownFixture();
+        fixture.PrepareServiceDisposal(() => { });
+        using var scene = new SceneService<InterfaceManager>(fixture.Manager);
+        var pending = (ConcurrentQueue<InterfaceManager.Retirement>)fixture.GetField("pendingRetireQueue")!;
+        var capture = fixture.BindDetour<Action>("PostImGuiCopy");
+        using var empty = new NativeComObject(3);
+        using var draw = new DrawFixture(hasTarget: false, emptyView: empty.Address);
+        var texture = draw.Texture;
+        texture.Width = 0;
+        Assert.Empty(pending);
+        texture.Size = new Vector2(100, 80);
+        capture();
+        capture();
+        Assert.Equal((1, 1), (empty.ReferenceCount, empty.ReleaseCalls));
+
+        var original = draw.CreatedTargets.ToArray();
+        Assert.Equal(6, original.Length);
+        var originalView = Assert.Single(original, target => target.Address == (nint)texture.Handle.Handle);
+        using var retained = texture.CreateWrapSharingLowLevelResource();
+        texture.Width = 0;
+        Assert.Single(pending);
+        Assert.Equal(draw.Handle, texture.Handle);
+        Assert.Equal((0, 80), (texture.Width, texture.Height));
+        texture.Height = 80;
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 100; i++)
+        {
+            texture.Width = 0;
+            texture.Height = 80;
+        }
+
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        Assert.Single(pending);
+        Assert.Equal((2, 1), (empty.ReferenceCount, empty.ReleaseCalls));
+        Assert.All(original, target => Assert.Equal(0, target.ReleaseCalls));
+        if (!shutdownBeforeCapture)
+        {
+            // Promote the old targets, restore the same size, then retire only the displaced set.
+            capture();
+            Assert.All(original, target => Assert.Equal(0, target.ReleaseCalls));
+            texture.Width = 100;
+            Assert.Equal(new Vector2(100, 80), texture.Size);
+            Assert.NotEqual(retained.Handle, texture.Handle);
+            capture();
+            Assert.All(original, target => Assert.Equal(1, target.ReleaseCalls));
+            var restored = draw.CreatedTargets.GetRange(original.Length, original.Length);
+            Assert.Contains(restored, target => target.Address == (nint)texture.Handle.Handle);
+            Assert.All(restored, target => Assert.Equal(2, target.ReferenceCount));
+        }
+
+        fixture.BindDetour<Action>("DisposeInterfaceResources")();
+        Assert.Empty(pending);
+        Assert.All(original, target => Assert.Equal(1, target.ReleaseCalls));
+        Assert.Equal(originalView.Address, (nint)retained.Handle.Handle);
+        Assert.Equal((100, 80), (retained.Width, retained.Height));
+        Assert.Equal(2, originalView.ReferenceCount);
+        texture.RealDispose();
+        Assert.Equal((1, 2), (empty.ReferenceCount, empty.ReleaseCalls));
+    }
 
     [Theory]
     [InlineData(false)]
@@ -337,7 +442,7 @@ public class DrawListTextureSynchronizationTests
     }
 
     /// <summary>
-    /// Exercises clearing and early returns through a controlled immediate context.
+    /// Exercises resizing and clearing through a controlled device and immediate context.
     /// </summary>
     private sealed class DrawFixture : IDalamudTextureWrap
     {
@@ -351,8 +456,30 @@ public class DrawListTextureSynchronizationTests
         private nint activePredicate;
         private int predicateValue;
 
-        public DrawFixture(bool hasTarget = true, bool hasGate = true)
+        public DrawFixture(bool hasTarget = true, bool hasGate = true, nint emptyView = 0)
         {
+            this.Handle = new(emptyView);
+            // Track each texture, shader resource view and render target view independently.
+            this.device.SetCallback(5, new CreateResource((nint _, nint description, nint _, out nint result) =>
+            {
+                var desc = Marshal.PtrToStructure<D3D11_TEXTURE2D_DESC>(description);
+                var texture = new NativeComObject(11);
+                texture.SetCallback(10, new GetDescription((nint _, out D3D11_TEXTURE2D_DESC value) => value = desc));
+                this.CreatedTargets.Add(texture);
+                result = texture.Acquire();
+                return 0;
+            }));
+            foreach (var slot in new[] { 7, 9 })
+            {
+                this.device.SetCallback(slot, new CreateResource((nint _, nint _, nint _, out nint result) =>
+                {
+                    var view = new NativeComObject(3);
+                    this.CreatedTargets.Add(view);
+                    result = view.Acquire();
+                    return 0;
+                }));
+            }
+
             this.device.SetCallback(33, new CheckFeatureSupport((_, _, _, _) => unchecked((int)0x80070057)));
             this.device.SetCallback(37, new DeviceStatus(_ => (int)D3D_FEATURE_LEVEL.D3D_FEATURE_LEVEL_11_0));
             this.device.SetCallback(39, new DeviceStatus(_ => this.RemovalReason));
@@ -403,6 +530,8 @@ public class DrawListTextureSynchronizationTests
             GC.SuppressFinalize(manager);
             GC.SuppressFinalize(textures);
             typeof(TextureManager).GetField("interfaceManager", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(textures, manager);
+            typeof(TextureManager).GetField("dalamudConfiguration", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(textures, new DalamudConfiguration { UseTexturePluginTracking = false });
             var device = this.device.Acquire();
             this.texture = new DrawListTextureWrap(Unsafe.As<nint, ComPtr<ID3D11Device>>(ref device), textures, this, null, "clear")
             {
@@ -418,6 +547,12 @@ public class DrawListTextureSynchronizationTests
                 typeof(DrawListTextureWrap).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
                     .SetValue(this.texture, Unsafe.As<nint, ComPtr<ID3D11RenderTargetView>>(ref address));
         }
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int CreateResource(nint self, nint input, nint options, out nint result);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void GetDescription(nint self, out D3D11_TEXTURE2D_DESC description);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int QueryInterface(nint self, nint iid, out nint value);
@@ -444,6 +579,8 @@ public class DrawListTextureSynchronizationTests
         private delegate void GuardCallback(nint self);
 
         public ImTextureID Handle { get; set; }
+
+        public List<NativeComObject> CreatedTargets { get; } = [];
 
         public DrawListTextureWrap Texture => this.texture;
 
@@ -472,7 +609,8 @@ public class DrawListTextureSynchronizationTests
             this.texture.RealDispose();
             Assert.Equal(this.predicate.Address, this.activePredicate);
             Assert.Equal(1, this.predicateValue);
-            foreach (var item in new[] { this.exposed, this.intermediate, this.gate, this.context, this.device, this.predicate })
+            NativeComObject[] resources = [.. this.CreatedTargets, this.exposed, this.intermediate, this.gate, this.context, this.device, this.predicate];
+            foreach (var item in resources)
             {
                 item.Dispose();
                 Assert.Equal(1, item.ReferenceCount);

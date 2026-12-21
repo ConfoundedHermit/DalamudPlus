@@ -33,7 +33,11 @@ internal class WindowSystemPersistence : IServiceType
     /// <returns>The preset window instance, or null if the preset does not contain this window.</returns>
     public PresetModel.PresetWindow? GetWindow(uint id)
     {
-        return this.ActivePreset.Windows.GetValueOrDefault(id);
+        var window = this.ActivePreset.Windows.GetValueOrDefault(id);
+        if (window != null)
+            window.MayBeStored = true;
+
+        return window;
     }
 
     /// <summary>
@@ -43,15 +47,21 @@ internal class WindowSystemPersistence : IServiceType
     /// <param name="window">The preset window instance.</param>
     public void SaveWindow(uint id, PresetModel.PresetWindow window)
     {
-        // If the window is in the default state, don't save it to avoid saving every possible window
-        // if the user has not customized anything.
+        var windows = this.ActivePreset.Windows;
         if (window.IsDefault)
         {
-            this.ActivePreset.Windows.Remove(id);
+            // A renamed host can edit the instance stored under its old ID.
+            // Fresh defaults have never been stored and need no search.
+            if (!windows.Remove(id) && (!window.MayBeStored || !windows.ContainsValue(window)))
+            {
+                window.MayBeStored = false;
+                return;
+            }
         }
         else
         {
-            this.ActivePreset.Windows[id] = window;
+            windows[id] = window;
+            window.MayBeStored = true;
         }
 
         this.config.QueueSave();

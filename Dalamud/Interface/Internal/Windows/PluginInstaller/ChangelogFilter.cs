@@ -1,93 +1,234 @@
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
 
 using Dalamud.Plugin.Internal.Types;
 using Dalamud.Utility;
 
 namespace Dalamud.Interface.Internal.Windows.PluginInstaller;
 
-/// <summary>Filters one published changelog list in its existing date order.</summary>
-internal sealed class ChangelogFilter
+/// <summary>Filters one published changelog list under the installer's list lock.</summary>
+internal sealed class ChangelogFilter(Func<Action, Task>? run = null) : IDisposable
 {
-    private readonly IReadOnlyList<IChangelogEntry> source;
-    private readonly (string Query, bool Dalamud, bool Plugins) selection;
-    private readonly Dictionary<LocalPlugin, (string Title, bool Matched)>? pluginTitles;
+    private readonly List<PluginChangelogEntry> plugins = [];
+    private IReadOnlyList<IChangelogEntry>? source;
+    private Snapshot? snapshot;
+    private Selection? selection;
+    private List<int>? positions;
+    private Task<List<int>?>? pending;
+    private CancellationTokenSource? cancellation;
+    private bool disposed;
 
-    private ChangelogFilter(IReadOnlyList<IChangelogEntry> source, string query, bool displayDalamud, bool displayPlugins)
+    internal enum State
     {
-        this.source = source;
-        this.selection = (query, displayDalamud, displayPlugins);
-        var search = !string.IsNullOrWhiteSpace(query);
-        if (!search && displayDalamud && displayPlugins)
-        {
-            this.Matches = source;
-            return;
-        }
-
-        var matcher = search ? new FuzzyMatcher(query.ToLowerInvariant(), MatchMode.FuzzyParts) : default;
-        var matches = new List<IChangelogEntry>();
-        bool? coreMatched = null;
-        foreach (var entry in source)
-        {
-            if (entry is PluginChangelogEntry plugin && displayPlugins)
-            {
-                if (!search)
-                {
-                    matches.Add(entry);
-                    continue;
-                }
-
-                // Every version of a plugin reads the same live name from its manifest.
-                this.pluginTitles ??= new(ReferenceEqualityComparer.Instance);
-                if (!this.pluginTitles.TryGetValue(plugin.Plugin, out var result))
-                {
-                    var title = plugin.Title;
-                    result = (title, matcher.Matches(title.ToLowerInvariant()) > 0);
-                    this.pluginTitles.Add(plugin.Plugin, result);
-                }
-
-                if (result.Matched)
-                    matches.Add(entry);
-            }
-            else if (entry is DalamudChangelogEntry && displayDalamud)
-            {
-                // All core releases have the same constant title.
-                coreMatched ??= !search || matcher.Matches(entry.Title.ToLowerInvariant()) > 0;
-                if (coreMatched.Value)
-                    matches.Add(entry);
-            }
-        }
-
-        this.Matches = matches;
+        Loading,
+        Failed,
+        Searching,
+        Ready,
     }
 
-    /// <summary>Gets matching entries in publication order.</summary>
-    internal IReadOnlyList<IChangelogEntry> Matches { get; }
+    internal Task? Pending => this.pending;
 
-    /// <summary>Reuses the result while the list, selection and searchable titles are unchanged.</summary>
-    /// <param name="current">The previous result, if any.</param>
-    /// <param name="source">The list published by the changelog manager.</param>
-    /// <param name="query">The installer search text.</param>
-    /// <param name="displayDalamud">Whether to include core releases.</param>
-    /// <param name="displayPlugins">Whether to include plugin releases.</param>
-    /// <returns>The current filter result.</returns>
-    internal static ChangelogFilter GetOrCreate(
-        ChangelogFilter? current, IReadOnlyList<IChangelogEntry> source, string query, bool displayDalamud, bool displayPlugins)
-        => current != null && ReferenceEquals(current.source, source) &&
-           current.selection == (query, displayDalamud, displayPlugins) && current.TitlesUnchanged()
-               ? current
-               : new(source, query, displayDalamud, displayPlugins);
+    internal int Count => this.positions?.Count ?? this.source?.Count ?? 0;
 
-    private bool TitlesUnchanged()
+    internal IChangelogEntry this[int index] => this.source![this.positions?[index] ?? index];
+
+    public void Dispose()
     {
-        if (this.pluginTitles != null)
+        this.disposed = true;
+        this.Close();
+        this.pending = null;
+    }
+
+    internal void Close()
+    {
+        this.Invalidate();
+        this.source = null;
+        this.snapshot = null;
+        this.plugins.Clear();
+    }
+
+    internal void Invalidate()
+    {
+        if (this.selection == null)
+            return;
+
+        // A token belongs to one selection, title revision and window lifetime.
+        // Drop its result immediately but keep the worker slot until the task exits.
+        this.selection = null;
+        this.positions = null;
+        this.cancellation?.Cancel();
+        this.cancellation?.Dispose();
+        this.cancellation = null;
+        if (this.pending is { IsCompleted: true })
+            this.pending = null;
+    }
+
+    /// <summary>Polls the download and worker on the owner. Only a ready view can be drawn.</summary>
+    internal State Refresh(
+        IReadOnlyList<IChangelogEntry>? source, Task? reload, string query, bool displayDalamud, bool displayPlugins)
+    {
+        if (this.disposed || source == null || reload is { IsCompletedSuccessfully: false })
         {
-            foreach (var (plugin, result) in this.pluginTitles)
+            this.Close();
+            return reload is { IsFaulted: true } or { IsCanceled: true } ? State.Failed : State.Loading;
+        }
+
+        if (!ReferenceEquals(this.source, source))
+        {
+            this.Close();
+            this.source = source;
+        }
+
+        var next = new Selection(query, displayDalamud, displayPlugins);
+        var renamed = next.Search && displayPlugins && this.snapshot != null && this.RefreshTitles();
+        if (renamed || this.selection != next)
+        {
+            this.Invalidate();
+            this.selection = next;
+        }
+
+        if (this.positions != null || source.Count == 0 || (!next.Search && displayDalamud && displayPlugins))
+            return State.Ready;
+
+        this.snapshot ??= this.Capture(source);
+        if (this.pending != null)
+        {
+            if (!this.pending.IsCompleted)
+                return State.Searching;
+
+            var completed = this.pending;
+            this.pending = null;
+            if (this.cancellation != null)
             {
-                if (plugin.Manifest.Name != result.Title)
-                    return false;
+                this.cancellation.Dispose();
+                this.cancellation = null;
+                this.positions = completed.GetAwaiter().GetResult() ?? this.snapshot.Filter(next, CancellationToken.None);
+                return State.Ready;
             }
         }
 
+        this.cancellation = new();
+        using (ExecutionContext.SuppressFlow())
+            this.pending = RunAsync(run ?? Task.Run, this.snapshot, next, this.cancellation.Token);
+        return State.Searching;
+    }
+
+    private static async Task<List<int>?> RunAsync(
+        Func<Action, Task> execute, Snapshot snapshot, Selection selection, CancellationToken token)
+    {
+        try
+        {
+            List<int>? result = null;
+            await execute(() =>
+            {
+                if (!token.IsCancellationRequested)
+                    result = snapshot.Filter(selection, token);
+            }).ConfigureAwait(false);
+            return token.IsCancellationRequested ? null : result;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            // Observe late failures even after close. Only a current request can retry on the owner.
+            Debug.WriteLine(ex);
+            return null;
+        }
+    }
+
+    private Snapshot Capture(IReadOnlyList<IChangelogEntry> entries)
+    {
+        // Slot zero is the constant core title. Each plugin shares one slot across its releases.
+        var ids = new Dictionary<LocalPlugin, int>(ReferenceEqualityComparer.Instance);
+        var slots = new int[entries.Count];
+        string? core = null;
+        for (var i = 0; i < entries.Count; i++)
+        {
+            var entry = entries[i];
+            if (entry is PluginChangelogEntry plugin)
+            {
+                if (!ids.TryGetValue(plugin.Plugin, out var id))
+                {
+                    this.plugins.Add(plugin);
+                    id = this.plugins.Count;
+                    ids.Add(plugin.Plugin, id);
+                }
+
+                slots[i] = id;
+            }
+            else if (entry is DalamudChangelogEntry)
+            {
+                core ??= entry.Title;
+            }
+            else
+            {
+                slots[i] = -1;
+            }
+        }
+
+        var titles = new string[this.plugins.Count + 1];
+        titles[0] = core ?? string.Empty;
+        for (var i = 0; i < this.plugins.Count; i++)
+            titles[i + 1] = this.plugins[i].Title;
+
+        return new(slots, titles);
+    }
+
+    private bool RefreshTitles()
+    {
+        // Development reloads can replace a manifest without replacing the published list.
+        var titles = this.snapshot!.Titles;
+        string[]? updated = null;
+        for (var i = 0; i < this.plugins.Count; i++)
+        {
+            var title = this.plugins[i].Title;
+            if (titles[i + 1] != title)
+            {
+                updated ??= (string[])titles.Clone();
+                updated[i + 1] = title;
+            }
+        }
+
+        if (updated == null)
+            return false;
+
+        this.snapshot = new(this.snapshot.Slots, updated);
         return true;
+    }
+
+    private readonly record struct Selection(string Query, bool Dalamud, bool Plugins)
+    {
+        internal bool Search => !string.IsNullOrWhiteSpace(this.Query);
+    }
+
+    private sealed record Snapshot(int[] Slots, string[] Titles)
+    {
+        internal List<int> Filter(Selection selection, CancellationToken token)
+        {
+            var search = selection.Search;
+            var matcher = search ? new FuzzyMatcher(selection.Query.ToLowerInvariant(), MatchMode.FuzzyParts) : default;
+            var include = new bool[this.Titles.Length];
+            for (var i = 0; i < include.Length; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                include[i] = (i == 0 ? selection.Dalamud : selection.Plugins) &&
+                             (!search || matcher.Matches(this.Titles[i]?.ToLowerInvariant() ?? string.Empty) > 0);
+            }
+
+            var matches = new List<int>();
+            for (var i = 0; i < this.Slots.Length; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var slot = this.Slots[i];
+                if (slot >= 0 && include[slot])
+                    matches.Add(i);
+            }
+
+            return matches;
+        }
     }
 }

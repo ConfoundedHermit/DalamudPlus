@@ -64,6 +64,7 @@ internal class PluginInstallerWindow : Window, IDisposable
             m.InternalName, m.RepoUrl, m.SourceRepo.IsThirdParty, m.SourceRepo.PluginMasterUrl, m.IsAvailableForTesting, m.AcceptsFeedback),
         static u => u.InstalledPlugin);
     private readonly PluginSearch search;
+    private readonly ChangelogFilter changelogFilter = new();
 
     private readonly ProfileManagerWidget profileManagerWidget;
 
@@ -76,7 +77,6 @@ internal class PluginInstallerWindow : Window, IDisposable
 
     private bool disposed;
     private DalamudChangelogManager? dalamudChangelogManager;
-    private ChangelogFilter? changelogFilter;
     private Task? dalamudChangelogRefreshTask;
     private CancellationTokenSource? dalamudChangelogRefreshTaskCts;
 
@@ -287,7 +287,7 @@ internal class PluginInstallerWindow : Window, IDisposable
         this.search.Dispose();
         this.matchingInstalled = null;
         this.openPluginCollapsibles.Clear();
-        this.changelogFilter = null;
+        this.changelogFilter.Dispose();
     }
 
     /// <summary>
@@ -360,6 +360,7 @@ internal class PluginInstallerWindow : Window, IDisposable
         using var scope = this.listLock.EnterScope();
         this.associations.Close();
         this.search.InvalidateCatalog();
+        this.changelogFilter.Close();
         this.matchingInstalled = null;
         this.matchingPluginPositions.Clear();
         this.categoryManager.SetCategoryHighlightsForPlugins([]);
@@ -1344,23 +1345,21 @@ internal class PluginInstallerWindow : Window, IDisposable
     {
         if (this.pluginListInstalled.Count == 0)
         {
-            this.changelogFilter = null;
+            this.changelogFilter.Close();
             ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_SearchNoInstalled);
             return;
         }
 
-        if (this.dalamudChangelogRefreshTask?.IsFaulted == true ||
-            this.dalamudChangelogRefreshTask?.IsCanceled == true)
+        var state = this.changelogFilter.Refresh(
+            this.dalamudChangelogManager?.Changelogs, this.dalamudChangelogRefreshTask, this.searchText, displayDalamud, displayPlugins);
+        if (state == ChangelogFilter.State.Failed)
         {
-            this.changelogFilter = null;
             ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_ChangelogError);
             return;
         }
 
-        var changelogs = this.dalamudChangelogManager?.Changelogs;
-        if (changelogs == null)
+        if (state == ChangelogFilter.State.Loading)
         {
-            this.changelogFilter = null;
             ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_LoadingPlugins);
 
             if (this.dalamudChangelogManager != null &&
@@ -1377,10 +1376,14 @@ internal class PluginInstallerWindow : Window, IDisposable
             return;
         }
 
-        this.changelogFilter = ChangelogFilter.GetOrCreate(
-            this.changelogFilter, changelogs, this.searchText, displayDalamud, displayPlugins);
-        var matches = this.changelogFilter.Matches;
-        if (matches.Count == 0)
+        if (state == ChangelogFilter.State.Searching)
+        {
+            ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_SearchingChangelogs);
+            return;
+        }
+
+        var count = this.changelogFilter.Count;
+        if (count == 0)
         {
             ImGui.TextColored(
                 ImGuiColors.DalamudGrey2,
@@ -1391,9 +1394,9 @@ internal class PluginInstallerWindow : Window, IDisposable
             return;
         }
 
-        for (var i = 0; i < matches.Count; i++)
+        for (var i = 0; i < count; i++)
         {
-            this.DrawChangelog(matches[i]);
+            this.DrawChangelog(this.changelogFilter[i]);
         }
     }
 
@@ -4081,6 +4084,9 @@ internal class PluginInstallerWindow : Window, IDisposable
 
     private void RefreshVisiblePlugins()
     {
+        if (this.categoryManager.CurrentGroupKind != PluginCategoryManager.GroupKind.Changelog)
+            this.changelogFilter.Invalidate();
+
         if (!this.IsPluginListVisible())
             return;
 
@@ -4460,6 +4466,8 @@ internal class PluginInstallerWindow : Window, IDisposable
         #region Search text
 
         public static string TabBody_Searching => Loc.Localize("InstallerSearching", "Searching plugins…");
+
+        public static string TabBody_SearchingChangelogs => Loc.Localize("InstallerSearchingChangelogs", "Searching changelogs…");
 
         public static string TabBody_SearchNoMatching => Loc.Localize("InstallerNoMatching", "No plugins were found matching your search.");
 

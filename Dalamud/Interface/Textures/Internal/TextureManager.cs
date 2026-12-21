@@ -69,6 +69,7 @@ internal sealed partial class TextureManager
     private unsafe TextureManager(InterfaceManager.InterfaceManagerWithScene withScene)
     {
         using var failsafe = new DisposeSafety.ScopedFinalizer();
+        this.ViewportUpdates = new(this.framework.GetTaskFactory(), this.interfaceManager.RenderQueueShutdown);
         this.device = new((ID3D11Device*)withScene.Manager.Backend!.DeviceHandle);
         failsafe.Add(this.ReleaseUnmanagedResources);
         failsafe.Add(this.dynamicPriorityTextureLoader = new(Math.Max(1, Environment.ProcessorCount - 1)));
@@ -112,6 +113,9 @@ internal sealed partial class TextureManager
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get => this.wicManager ?? throw new ObjectDisposedException(nameof(TextureManager));
     }
+
+    /// <summary>Gets the shared framework wakeup for published automatic viewport captures.</summary>
+    internal ViewportTextureWrap.UpdateQueue ViewportUpdates { get; }
 
     /// <inheritdoc/>
     async Task IInternalAsyncDisposableService.DisposeServiceAsync()

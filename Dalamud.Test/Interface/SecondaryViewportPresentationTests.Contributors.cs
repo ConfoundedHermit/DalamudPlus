@@ -179,6 +179,48 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Fact]
+    public void FrameTimingAutomaticCapturesShareOneTickAndKeepSeparateOrderedCopies()
+    {
+        RunOnOwner(() =>
+        {
+            using var capture = new AutomaticViewportFixture();
+            using var source = new OffscreenFixture((Dx11Win32Backend)capture.Probe.Backend);
+            source.Texture.Draw(default(ImDrawDataPtr));
+            // Put the opaque copy first in the after queue, independent of framework task ordering.
+            capture.Tick();
+            using var early = capture.Create(before: true, keepTransparency: true);
+            using var transparent = capture.Create(keepTransparency: true);
+            capture.Frame(before: 1, after: 2);
+            Assert.Equal(4, capture.ScheduledTicks);
+            var original = capture.Texture.Handle;
+            var replacements = new List<bool>();
+            var records = CaptureOptionalWork(DetailGroup.Queue | DetailGroup.Readback, () =>
+            {
+                capture.Tick();
+                // Resolve a different source only after the wakeup has dispatched all three requests.
+                capture.Probe.Replacement = ReadComPointer(source.Texture, "tex");
+                capture.Probe.AfterCopy = () => replacements.Add(!original.Equals(capture.Texture.Handle));
+                capture.Frame(before: 1, after: 2);
+            });
+
+            Assert.Equal(5, capture.ScheduledTicks);
+            Assert.Equal(new[] { false, true, true }, replacements);
+            Assert.Equal(
+                new[] { DetailPhase.EnqueueBefore, DetailPhase.EnqueueAfter, DetailPhase.EnqueueAfter },
+                records.Where(r => r.Phase is DetailPhase.EnqueueBefore or DetailPhase.EnqueueAfter).OrderBy(r => r.Id).Select(r => r.Phase));
+            var copies = records.Where(r => r.Phase == DetailPhase.ViewportCopy).ToArray();
+            Assert.Equal(3, copies.Length);
+            var viewport = ImGui.GetPlatformIO().Viewports[1].ID;
+            Assert.All(copies, copy => Assert.Equal(viewport, copy.Target));
+            Assert.NotEqual(early.Handle, transparent.Handle);
+            Assert.NotEqual(capture.Texture.Handle, transparent.Handle);
+            Assert.Equal(0x8000ff00u, source.ReadPixel(20, 20, early));
+            Assert.Equal(0xff00ff00u, source.ReadPixel(20, 20, capture.Texture));
+            Assert.Equal(0x8000ff00u, source.ReadPixel(20, 20, transparent));
+        });
+    }
+
+    [Fact]
     public void FrameTimingSecondaryPresentationAndTextureReadbackUseTheLiveViewport()
     {
         RunOnOwner(() =>

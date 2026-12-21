@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -22,7 +23,7 @@ using NotSupportedException = System.NotSupportedException;
 namespace Dalamud.Interface.Textures.TextureWraps.Internal;
 
 /// <summary>Owns a texture containing a copy of an ImGui viewport's back buffer.</summary>
-internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDisposable
+internal sealed partial class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDisposable
 {
     private static readonly ModuleLog Log = ModuleLog.Create<ViewportTextureWrap>();
 
@@ -31,8 +32,8 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
     private readonly LocalPlugin? ownerPlugin;
     private readonly CancellationToken cancellationToken;
     private readonly CancellationToken renderQueueShutdown;
-    private readonly CancellationTokenRegistration firstUpdateCancellation;
-    private readonly CancellationTokenRegistration firstUpdateShutdown;
+    private readonly CancellationTokenRegistration callerCancellation;
+    private readonly CancellationTokenRegistration shutdownCancellation;
     private readonly TaskCompletionSource<IDalamudTextureWrap> firstUpdateTaskCompletionSource =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -42,7 +43,10 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
     private ComPtr<ID3D11ShaderResourceView> srv;
     private ComPtr<ID3D11RenderTargetView> rtv;
 
+    private volatile bool registered;
     private volatile bool updatesStopped;
+    private volatile UpdateQueue? updateQueue;
+    private LinkedListNode<ViewportTextureWrap>? updateNode;
     private int disposed;
 
     /// <summary>Initializes a new instance of the <see cref="ViewportTextureWrap"/> class.</summary>
@@ -61,13 +65,21 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         this.cancellationToken = cancellationToken;
         this.renderQueueShutdown = renderQueueShutdown;
 
-        // A canceled tick may never run. Only settle the task here. The presentation callback
-        // owns any in-flight resources until it leaves the graphics and snapshot locks.
-        this.firstUpdateCancellation = cancellationToken.UnsafeRegister(Cancel, this.firstUpdateTaskCompletionSource);
-        this.firstUpdateShutdown = renderQueueShutdown.UnsafeRegister(Cancel, this.firstUpdateTaskCompletionSource);
+        this.callerCancellation = cancellationToken.UnsafeRegister(Cancel, this);
+        this.shutdownCancellation = renderQueueShutdown.UnsafeRegister(Cancel, this);
+        this.registered = true;
+        // Registration can invoke Cancel before both handles are available.
+        if (this.FirstUpdateTask.IsCanceled)
+            this.StopScheduling();
 
-        static void Cancel(object? state, CancellationToken token) =>
-            ((TaskCompletionSource<IDalamudTextureWrap>)state!).TrySetCanceled(token);
+        static void Cancel(object? state, CancellationToken token)
+        {
+            // The presentation callback owns any in-flight resources until it leaves the graphics locks.
+            var wrap = (ViewportTextureWrap)state!;
+            wrap.firstUpdateTaskCompletionSource.TrySetCanceled(token);
+            if (wrap.registered)
+                wrap.StopScheduling();
+        }
     }
 
     /// <summary>Finalizes an instance of the <see cref="ViewportTextureWrap"/> class.</summary>
@@ -110,7 +122,10 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
 
         try
         {
-            Service<Framework>.Get().RunOnTick(this.QueueCopy, cancellationToken: this.cancellationToken);
+            if (this.updateQueue is { } queue)
+                queue.Enqueue(this);
+            else
+                Service<Framework>.Get().RunOnTick(this.QueueCopy, cancellationToken: this.cancellationToken);
         }
         catch (Exception e)
         {
@@ -208,12 +223,17 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
                     return;
                 }
 
-                this.firstUpdateCancellation.Unregister();
-                this.firstUpdateShutdown.Unregister();
+                if (!this.args.AutoUpdate)
+                {
+                    this.StopScheduling();
+                    return;
+                }
+
+                this.updateNode = new(this);
+                this.updateQueue = manager.ViewportUpdates;
             }
 
-            if (this.args.AutoUpdate)
-                this.QueueUpdate();
+            this.QueueUpdate();
         }
         catch (Exception e)
         {
@@ -221,9 +241,17 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         }
     }
 
-    private void StopUpdates(Exception error)
+    private void StopScheduling()
     {
         this.updatesStopped = true;
+        this.updateQueue?.Remove(this);
+        this.callerCancellation.Unregister();
+        this.shutdownCancellation.Unregister();
+    }
+
+    private void StopUpdates(Exception error)
+    {
+        this.StopScheduling();
         if (this.FirstUpdateTask.IsCompletedSuccessfully)
         {
             if (!this.renderQueueShutdown.IsCancellationRequested &&
@@ -386,9 +414,7 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         if (Interlocked.Exchange(ref this.disposed, 1) != 0)
             return;
 
-        this.updatesStopped = true;
-        this.firstUpdateCancellation.Unregister();
-        this.firstUpdateShutdown.Unregister();
+        this.StopScheduling();
         if (defer && Service<InterfaceManager>.GetNullable(ExceptionPropagationMode.None) is { } manager)
             manager.EnqueueDeferredDispose(this);
         else

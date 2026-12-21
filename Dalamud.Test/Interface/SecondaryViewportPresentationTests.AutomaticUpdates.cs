@@ -29,6 +29,143 @@ public partial class SecondaryViewportPresentationTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void AutomaticCapturesSurviveCancellationOfTheFirstRegistrantAndDisposalOfAnother(bool queued)
+    {
+        RunOnOwner(() =>
+        {
+            using var caller = new CancellationTokenSource();
+            using var capture = new AutomaticViewportFixture(caller.Token);
+            capture.Tick();
+            using var disposed = capture.Create();
+            using var survivor = capture.Create();
+            capture.Frame(before: 0, after: 3);
+            Assert.Equal(4, capture.ScheduledTicks);
+            Assert.Equal(3, capture.PendingUpdates);
+            var published = capture.Texture.Handle;
+            if (queued)
+                capture.Tick();
+
+            Task.Run(() =>
+            {
+                caller.Cancel();
+                disposed.Dispose();
+            }).WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Equal(queued ? 0 : 1, capture.PendingUpdates);
+            capture.Frame(before: 0, after: queued ? 3 : 1);
+            Assert.Equal(4, capture.Probe.Reads);
+            Assert.Equal(5, capture.ScheduledTicks);
+            Assert.Equal(1, capture.PendingUpdates);
+            capture.Retire();
+            Assert.Equal(0, ReadComPointer(disposed, "srv"));
+            Assert.Equal(published, capture.Texture.Handle);
+            Assert.Same(survivor, survivor.FirstUpdateTask.GetAwaiter().GetResult());
+            capture.Manager.CloseRenderQueues();
+            Assert.Equal(0, capture.PendingUpdates);
+            capture.AssertStopped();
+        });
+    }
+
+    [Fact]
+    public void AutomaticCapturesShareRetriesOnlyAfterPublicationAndStopIndependently()
+    {
+        RunOnOwner(() =>
+        {
+            using var capture = new AutomaticViewportFixture();
+            using var other = capture.Create(before: true);
+            using var once = capture.Create(automatic: false);
+            using (capture.Probe.Backend.BeginResize())
+            {
+                capture.Frame(before: 1, after: 2);
+                Assert.Equal(6, capture.ScheduledTicks);
+                Assert.Equal(0, capture.PendingUpdates);
+                Assert.False(once.FirstUpdateTask.IsCompleted);
+            }
+
+            capture.Frame(before: 1, after: 2);
+            Assert.Same(once, once.FirstUpdateTask.GetAwaiter().GetResult());
+            Assert.Equal(7, capture.ScheduledTicks);
+            var published = other.Handle;
+            using (capture.Probe.Backend.BeginResize())
+            {
+                capture.Frame(before: 1, after: 1);
+                Assert.Equal(8, capture.ScheduledTicks);
+                Assert.Equal(2, capture.PendingUpdates);
+            }
+
+            // Fail the first copy after recovery. The second still updates and requests another tick.
+            capture.Tick();
+            capture.Probe.Closed = true;
+            _ = capture.Manager.RunBeforeImGuiRender(() => capture.Probe.Closed = false);
+            capture.Frame(before: 2, after: 1);
+            Assert.Equal(9, capture.ScheduledTicks);
+            Assert.Equal(1, capture.PendingUpdates);
+            capture.Frame();
+            Assert.Equal(11, capture.Probe.Reads);
+            Assert.Equal(published, other.Handle);
+            Assert.Same(other, other.FirstUpdateTask.GetAwaiter().GetResult());
+        });
+    }
+
+    [Fact]
+    public void AutomaticCaptureRequestedDuringDispatchWaitsForTheNextTick()
+    {
+        RunOnOwner(() =>
+        {
+            using var capture = new AutomaticViewportFixture();
+            using var early = capture.Create(before: true);
+            capture.Frame(before: 1, after: 1);
+            var checks = 0;
+            TaskScheduler? scheduler = null;
+            capture.Probe.OnDeviceCheck = () =>
+            {
+                if (++checks != 2)
+                    return;
+
+                // The first copy completes while QueueCopy is still checking the second.
+                capture.Probe.OnDeviceCheck = null;
+                scheduler = TaskScheduler.Current;
+                capture.DrainRequests(1);
+            };
+
+            capture.Tick();
+            Assert.Same(TaskScheduler.Default, scheduler);
+            Assert.Equal(3, capture.Probe.Reads);
+            Assert.Equal(1, capture.PendingUpdates);
+            Assert.Equal(4, capture.ScheduledTicks);
+            capture.Frame(before: 1, after: 1);
+            Assert.Equal(5, capture.Probe.Reads);
+            Assert.Equal(2, capture.PendingUpdates);
+            Assert.Equal(5, capture.ScheduledTicks);
+        });
+    }
+
+    [Fact]
+    public void AutomaticCaptureSchedulingFailureStopsTheWholeBatchAndAllowsANewTick()
+    {
+        RunOnOwner(() =>
+        {
+            using var capture = new AutomaticViewportFixture();
+            using var early = capture.Create(before: true);
+            capture.Tick();
+            capture.RejectTickAfterJoiningSecondCopy();
+            capture.Frame(before: 1, after: 1);
+            Assert.Equal(3, capture.ScheduledTicks);
+            Assert.Equal(0, capture.PendingUpdates);
+            Assert.Same(early, early.FirstUpdateTask.GetAwaiter().GetResult());
+            Assert.Same(capture.Texture, capture.Texture.FirstUpdateTask.GetAwaiter().GetResult());
+            capture.AssertStopped();
+
+            using var replacement = capture.Create();
+            capture.Frame();
+            capture.Frame();
+            Assert.Equal(4, capture.Probe.Reads);
+            Assert.Equal(1, capture.PendingUpdates);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void AutomaticCaptureStopsOnClosedViewportOrFailedFirstAlphaRemoval(bool failAlphaRemoval)
     {
         RunOnOwner(() =>
@@ -106,6 +243,7 @@ public partial class SecondaryViewportPresentationTests
             var reads = capture.Probe.Reads;
             Task.Run(capture.Manager.CloseRenderQueues).WaitAsync(Limit).GetAwaiter().GetResult();
             Assert.False(caller.IsCancellationRequested);
+            Assert.Equal(0, capture.PendingUpdates);
             Assert.Equal(!published, capture.Texture.FirstUpdateTask.IsCanceled);
             Assert.Equal(published, capture.Texture.FirstUpdateTask.IsCompletedSuccessfully);
             Assert.Equal(published, srv != 0);
@@ -325,6 +463,8 @@ public partial class SecondaryViewportPresentationTests
     {
         internal IWin32Backend Backend { get; set; } = null!;
 
+        internal Action? OnDeviceCheck { get; set; }
+
         internal Action? AfterCopy { get; set; }
 
         internal nint Replacement { get; set; }
@@ -335,7 +475,10 @@ public partial class SecondaryViewportPresentationTests
 
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
         {
-            if (targetMethod!.Name != nameof(IImGuiBackend.TryReadViewportBackBuffer))
+            if (targetMethod!.Name == "get_IsDeviceLost")
+                this.OnDeviceCheck?.Invoke();
+
+            if (targetMethod.Name != nameof(IImGuiBackend.TryReadViewportBackBuffer))
                 return targetMethod.Invoke(this.Backend, args);
 
             this.Reads++;
@@ -408,6 +551,7 @@ public partial class SecondaryViewportPresentationTests
 
         public AutomaticViewportFixture(CancellationToken token = default, bool automatic = true)
         {
+            this.scheduler.TaskQueued += () => this.ScheduledTicks++;
             this.scene.Backend.Step();
             this.scene.Backend.Step();
             var backend = DispatchProxy.Create<IWin32Backend, ViewportReadProbe>();
@@ -434,11 +578,9 @@ public partial class SecondaryViewportPresentationTests
             this.postCopy = typeof(InterfaceManager).GetMethod("PostImGuiCopy", PrivateInstance)!.CreateDelegate<Action>(manager);
 
             this.textures = new(ReadComPointer(this.scene.Backend.Renderer, "device"), manager);
-
-            this.Texture = new(
-                new() { ViewportId = ImGui.GetPlatformIO().Viewports[1].ID, AutoUpdate = automatic },
-                null, null, token, manager.RenderQueueShutdown);
-            this.Texture.QueueUpdate();
+            var updates = new ViewportTextureWrap.UpdateQueue(ticks.GetTaskFactory(), manager.RenderQueueShutdown);
+            SetField(this.Textures, "<ViewportUpdates>k__BackingField", updates);
+            this.Texture = this.Create(automatic: automatic, token: token);
         }
 
         public ViewportReadProbe Probe { get; }
@@ -448,6 +590,28 @@ public partial class SecondaryViewportPresentationTests
         public TextureManager Textures => this.textures.Textures;
 
         public ViewportTextureWrap Texture { get; }
+
+        public int ScheduledTicks { get; private set; }
+
+        public int PendingUpdates =>
+            (typeof(ViewportTextureWrap.UpdateQueue).GetField("pending", PrivateInstance)!.GetValue(this.Textures.ViewportUpdates)
+             as LinkedList<ViewportTextureWrap>)?.Count ?? 0;
+
+        public ViewportTextureWrap Create(
+            bool automatic = true, bool before = false, bool keepTransparency = false, CancellationToken token = default)
+        {
+            var texture = new ViewportTextureWrap(
+                new()
+                {
+                    ViewportId = ImGui.GetPlatformIO().Viewports[1].ID,
+                    AutoUpdate = automatic,
+                    TakeBeforeImGuiRender = before,
+                    KeepTransparency = keepTransparency,
+                },
+                null, null, token, this.Manager.RenderQueueShutdown);
+            texture.QueueUpdate();
+            return texture;
+        }
 
         public void DrainRequests(int count)
         {
@@ -459,12 +623,34 @@ public partial class SecondaryViewportPresentationTests
 
         public void Tick() => this.scheduler.Run();
 
-        public void Frame(bool queued = true, bool failAlphaRemoval = false)
+        public void RejectTickAfterJoiningSecondCopy()
         {
-            this.scheduler.Run();
-            Assert.Equal(queued ? 1 : 0, this.after.Count);
+            this.scheduler.TaskQueued += Reject;
+
+            void Reject()
+            {
+                this.scheduler.TaskQueued -= Reject;
+                PresentationTestFixture.Drain(this.after);
+                throw new InvalidOperationException("Controlled framework scheduling failure.");
+            }
+        }
+
+        public void Frame(bool queued = true, bool failAlphaRemoval = false) =>
+            this.Frame(null, queued ? 1 : 0, failAlphaRemoval);
+
+        public void Frame(int? before, int after, bool failAlphaRemoval = false)
+        {
+            this.Tick();
+            Assert.Equal(after, this.after.Count);
             using var framework = ThreadSafety.EnterFramework();
             using var render = this.render.EnterScope();
+            // Replacement tests deliberately hold readbacks across this render.
+            if (before.HasValue)
+            {
+                Assert.Equal(before.Value, this.before.Count);
+                PresentationTestFixture.Drain(this.before);
+            }
+
             this.scene.Backend.Render();
             if (!failAlphaRemoval)
             {

@@ -130,6 +130,8 @@ internal sealed partial class TextureManager
         // joining workers and let already admitted draws restore their caller's state.
         this.interfaceManager.CloseRenderQueues();
         this.disposeCts.Cancel();
+        this.framework.Update -= this.BlameTrackerUpdate;
+        this.BlameTracker.Close();
 
         if (Interlocked.Exchange(ref this.dynamicPriorityTextureLoader, null) is { } loader)
             await Task.Run(loader.Dispose).ConfigureAwait(false);

@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Configuration.Internal;
+using Dalamud.Game;
 using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures;
@@ -428,6 +429,8 @@ public partial class SecondaryViewportPresentationTests
             GC.SuppressFinalize(this.Textures);
             SetField(this.Textures, "disposeCts", new CancellationTokenSource());
             SetField(this.Textures, "interfaceManager", manager);
+            SetField(this.Textures, "framework", RuntimeHelpers.GetUninitializedObject(typeof(Framework)));
+            SetField(this.Textures, "<BlameTracker>k__BackingField", new TextureManager.TextureTracker());
             SetField(this.Textures, "dalamudConfiguration", new DalamudConfiguration { UseTexturePluginTracking = false });
             PointerWriter(typeof(TextureManager), "device")(this.Textures, device);
             SetField(this.Textures, "simpleDrawer", this.drawer);

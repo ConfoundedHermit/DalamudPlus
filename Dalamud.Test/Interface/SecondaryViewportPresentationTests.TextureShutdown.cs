@@ -8,12 +8,15 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using Dalamud.Bindings.ImGui;
+using Dalamud.Configuration.Internal;
 using Dalamud.Game;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Interface.Textures.Internal.SharedImmediateTextures;
 using Dalamud.Interface.Textures.TextureWraps;
+using Dalamud.Plugin.Services;
+using Dalamud.Storage.Assets;
 using Dalamud.Utility;
 using Dalamud.Utility.Timing;
 
@@ -27,6 +30,166 @@ namespace Dalamud.Test.Interface;
 
 public partial class SecondaryViewportPresentationTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FirstPreviewChecksTheRetainedViewWhenTheOwnerChanges(bool replaceBeforeAcquisition)
+    {
+        RunOnOwner(() =>
+        {
+            using var backend = new BackendFixture();
+            using var fixture = new InterfaceShutdownTests.ShutdownFixture();
+            fixture.PrepareServiceDisposal(() => { });
+            using var scene = new SceneService<InterfaceManager>(fixture.Manager);
+            using var textures = new ViewportTextureFixture(ReadComPointer(backend.Backend.Renderer, "device"), fixture.Manager);
+            var original = textures.CreateSource();
+            var replacement = textures.CreateSource();
+            var fallback = textures.CreateSource();
+            var assets = (DalamudAssetManager)RuntimeHelpers.GetUninitializedObject(typeof(DalamudAssetManager));
+            var slots = new Task<IDalamudTextureWrap>?[(int)DalamudAsset.Empty4X4 + 1];
+            slots[(int)DalamudAsset.Empty4X4] = Task.FromResult(fallback);
+            SetField(assets, "textureWraps", slots);
+            using var cache = new SceneService<DalamudAssetManager>(assets);
+
+            var manager = textures.Textures;
+            SetField(manager, "dalamudConfiguration", new DalamudConfiguration { UseTexturePluginTracking = true });
+            var owner = new PreviewSource(original);
+            manager.Blame(owner, null);
+            var tag = Assert.Single(manager.BlameTracker.Entries);
+            if (replaceBeforeAcquisition)
+                owner.Current = replacement;
+            else
+                owner.OnShare = () => ((IDeferredDisposable)original).RealDispose();
+
+            // Either the original owner releases its last view during acquisition, or the
+            // captured view belongs to a different generation and must never be displayed.
+            var preview = tag.Handle;
+            Assert.Equal(1, owner.Shares);
+            if (replaceBeforeAcquisition)
+            {
+                Assert.Equal(fallback.Handle, preview);
+                Assert.Null(tag.TrySharePreview());
+                Assert.Equal(nint.Zero, ReadComPointer(tag, "srvDebugPreview"));
+            }
+            else
+            {
+                Assert.Throws<ObjectDisposedException>(() => original.Handle);
+                Assert.Equal((nint)preview.Handle, ReadComPointer(tag, "srvDebugPreview"));
+                Assert.Equal(preview, tag.Handle);
+                Assert.Equal(1, owner.Shares);
+            }
+
+            manager.BlameTracker.Close();
+            fixture.BindDetour<Action>("DisposeInterfaceResources")();
+            GC.KeepAlive(owner);
+        });
+    }
+
+    [Fact]
+    public void TrackedCopyStillProvidesThePreviewAfterTheOriginalRetires()
+    {
+        RunOnOwner(() =>
+        {
+            using var backend = new BackendFixture();
+            using var fixture = new InterfaceShutdownTests.ShutdownFixture();
+            fixture.PrepareServiceDisposal(() => { });
+            using var scene = new SceneService<InterfaceManager>(fixture.Manager);
+            using var textures = new ViewportTextureFixture(ReadComPointer(backend.Backend.Renderer, "device"), fixture.Manager);
+            var manager = textures.Textures;
+            SetField(manager, "dalamudConfiguration", new DalamudConfiguration { UseTexturePluginTracking = true });
+            var original = textures.CreateSource();
+            var tag = Assert.Single(manager.BlameTracker.Entries);
+            var copy = original.CreateWrapSharingLowLevelResource();
+            var capture = fixture.BindDetour<Action>("PostImGuiCopy");
+            original.Dispose();
+            capture();
+            capture();
+            Assert.Throws<ObjectDisposedException>(() => original.Handle);
+            Assert.Equal(copy.Handle, tag.Handle);
+            var export = tag.TrySharePreview();
+            Assert.NotNull(export);
+            Assert.Equal(copy.Handle, export.Handle);
+
+            copy.Dispose();
+            manager.BlameTracker.Update(long.MaxValue);
+            capture();
+            capture();
+            Assert.Throws<ObjectDisposedException>(() => copy.Handle);
+            Assert.False(export.Handle.IsNull);
+            Assert.Null(tag.TrySharePreview());
+            export.Dispose();
+            fixture.BindDetour<Action>("DisposeInterfaceResources")();
+            Assert.Throws<ObjectDisposedException>(() => export.Handle);
+        });
+    }
+
+    [Fact]
+    public void ExpiredPreviewRetiresOnceAndShutdownDrainsItsReplacementWithoutAnotherTick()
+    {
+        RunOnOwner(() =>
+        {
+            using var backend = new BackendFixture();
+            var device = ReadComPointer(backend.Backend.Renderer, "device");
+            using var fixture = new InterfaceShutdownTests.ShutdownFixture();
+            fixture.PrepareServiceDisposal(() => { });
+            using var scene = new SceneService<InterfaceManager>(fixture.Manager);
+            using var textures = new ViewportTextureFixture(device, fixture.Manager);
+            var manager = textures.Textures;
+            var config = new DalamudConfiguration { UseTexturePluginTracking = true };
+            SetField(manager, "dalamudConfiguration", config);
+            var source = textures.CreateSource();
+            var tag = Assert.Single(manager.BlameTracker.Entries);
+            Assert.Same(tag, manager.GetBlame(source));
+            config.UseTexturePluginTracking = false;
+            Assert.Null(manager.GetBlame(textures.CreateSource()));
+
+            // Identical D3D views may share an address. Give the old view its own release counter.
+            using var old = new BackendConstructionTests.NativeComObject(3);
+            PointerWriter(tag.GetType(), "srvDebugPreview")(tag, old.Address);
+            var pending = (ConcurrentQueue<InterfaceManager.Retirement>)fixture.GetField("pendingRetireQueue")!;
+            var now = Environment.TickCount64;
+            Assert.Equal(old.Address, (nint)tag.Handle.Handle);
+            manager.BlameTracker.Update(now);
+            Assert.Empty(pending);
+
+            SetField(tag, "srvDebugPreviewExpiryTick", 0L);
+            var update = typeof(TextureManager).GetMethod("BlameTrackerUpdate", PrivateInstance)!
+                .CreateDelegate<Action<IFramework>>(manager);
+            update(null!);
+            update(null!);
+            Assert.Single(pending);
+            Assert.Equal(nint.Zero, ReadComPointer(tag, "srvDebugPreview"));
+            var replacement = (nint)tag.Handle.Handle;
+            Assert.NotEqual(nint.Zero, replacement);
+            var capture = fixture.BindDetour<Action>("PostImGuiCopy");
+            capture();
+            Assert.Equal(0, old.ReleaseCalls);
+            capture();
+            Assert.Equal(1, old.ReleaseCalls);
+            Assert.Equal(replacement, ReadComPointer(tag, "srvDebugPreview"));
+
+            // Retain a probe on the replacement and give the service its own device reference.
+            var references = Marshal.AddRef(replacement);
+            try
+            {
+                Marshal.AddRef(device);
+                ((IInternalAsyncDisposableService)manager).DisposeServiceAsync().WaitAsync(Limit).GetAwaiter().GetResult();
+                Assert.Empty(manager.BlameTracker.Entries);
+                Assert.Equal(nint.Zero, ReadComPointer(tag, "srvDebugPreview"));
+                Assert.Single(pending);
+                fixture.BindDetour<Action>("DisposeInterfaceResources")();
+                Assert.Empty(pending);
+                Assert.Equal(1, old.ReleaseCalls);
+                Marshal.AddRef(replacement);
+                Assert.Equal(references - 1, Marshal.Release(replacement));
+            }
+            finally
+            {
+                Marshal.Release(replacement);
+            }
+        });
+    }
+
     [Fact]
     public void ShutdownDrainsEachPendingSharedTextureLookupInOrderWithoutAnotherCapture()
     {
@@ -472,6 +635,29 @@ public partial class SecondaryViewportPresentationTests
         GC.SuppressFinalize(manager);
         SetField(manager, "dynamicPriorityTextureLoader", loader);
         return new SceneService<TextureManager>(manager);
+    }
+
+    private sealed class PreviewSource(IDalamudTextureWrap initial) : ForwardingTextureWrap
+    {
+        public IDalamudTextureWrap Current { get; set; } = initial;
+
+        public Action? OnShare { get; set; }
+
+        public int Shares { get; private set; }
+
+        public override IDalamudTextureWrap CreateWrapSharingLowLevelResource()
+        {
+            var retained = this.Current.CreateWrapSharingLowLevelResource();
+            this.Shares++;
+            this.OnShare?.Invoke();
+            return retained;
+        }
+
+        protected override bool TryGetWrap(out IDalamudTextureWrap wrap)
+        {
+            wrap = this.Current;
+            return true;
+        }
     }
 
     private sealed class LoadedSharedTexture() : SharedImmediateTexture("loaded"), IDisposable

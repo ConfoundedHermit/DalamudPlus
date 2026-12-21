@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Threading;
@@ -40,22 +41,12 @@ internal class TexWidget : IDataWindowWidget
                                                ImGuiTableFlags.Reorderable | ImGuiTableFlags.Resizable | ImGuiTableFlags.NoBordersInBodyUntilResize |
                                                ImGuiTableFlags.NoSavedSettings;
 
+    private readonly List<TextureEntry> addedTextures = [];
+
     // TODO: move tracking implementation to PluginStats where applicable,
     //       and show stats over there instead of TexWidget.
-    private static readonly Dictionary<
-        DrawBlameTableColumnUserId,
-        Func<TextureManager.IBlameableDalamudTextureWrap, IComparable>> DrawBlameTableColumnColumnComparers = new()
-        {
-            [DrawBlameTableColumnUserId.Plugins] = static x => string.Join(", ", x.OwnerPlugins.Select(y => y.Name)),
-            [DrawBlameTableColumnUserId.Name] = static x => x.Name,
-            [DrawBlameTableColumnUserId.Size] = static x => x.RawSpecs.EstimatedBytes,
-            [DrawBlameTableColumnUserId.Format] = static x => x.Format,
-            [DrawBlameTableColumnUserId.Width] = static x => x.Width,
-            [DrawBlameTableColumnUserId.Height] = static x => x.Height,
-            [DrawBlameTableColumnUserId.NativeAddress] = static x => x.ResourceAddress,
-        };
-
-    private readonly List<TextureEntry> addedTextures = [];
+    private readonly List<int> blameOrder = [];
+    private readonly List<TextureManager.IBlameableDalamudTextureWrap> blameSnapshot = [];
 
     private string allLoadedTexturesTableName = "##table";
     private string iconId = "18";
@@ -154,14 +145,7 @@ internal class TexWidget : IDataWindowWidget
             conf.QueueSave();
         }
 
-        using (this.textureManager.BlameTrackerLock.EnterScope())
-        {
-            using var pushedId = ImRaii.PushId("blames"u8);
-            var allBlames = this.textureManager.BlameTracker;
-            var sizeSum = allBlames.Sum(static x => Math.Max(0, x.RawSpecs.EstimatedBytes));
-            if (ImGui.CollapsingHeader($"All Loaded Textures: {allBlames.Count:n0} ({Util.FormatBytes(sizeSum)})###header"))
-                this.DrawBlame(allBlames);
-        }
+        this.DrawTrackedTextures();
 
         using (ImRaii.PushId("loadedGameTextures"u8))
         {
@@ -387,7 +371,140 @@ internal class TexWidget : IDataWindowWidget
     /// <param name="textureTask">Task returning a texture.</param>
     public void AddTexture(Task<IDalamudTextureWrap> textureTask) => this.addedTextures.Add(new(Api10: textureTask));
 
-    private unsafe void DrawBlame(List<TextureManager.IBlameableDalamudTextureWrap> allBlames)
+    /// <summary>Builds the live rows and totals without sorting the tracker's unfinished sweep.</summary>
+    /// <param name="entries">Tracked textures under the tracker lock.</param>
+    /// <param name="order">Reusable display order of tracker slots.</param>
+    /// <returns>Total estimated bytes for the displayed entries.</returns>
+    internal static long UpdateBlameRows(IReadOnlyList<TextureManager.IBlameableDalamudTextureWrap> entries, List<int> order)
+    {
+        // A swap can move a tag to a different slot between draws. Refill its previous
+        // display position, append new tags and close gaps left by released ones.
+        var previousCount = order.Count;
+        CollectionsMarshal.AsSpan(order).Fill(-1);
+        var remaining = previousCount;
+        long sizeSum = 0;
+        for (var i = 0; i < entries.Count; i++)
+        {
+            var entry = entries[i];
+            if (entry.IsReleased)
+                continue;
+
+            var position = entry.DisplayIndex;
+            if ((uint)position < (uint)previousCount && order[position] == -1)
+            {
+                order[position] = i;
+                remaining--;
+            }
+            else
+            {
+                entry.DisplayIndex = order.Count;
+                order.Add(i);
+            }
+
+            sizeSum += Math.Max(0, entry.RawSpecs.EstimatedBytes);
+        }
+
+        if (remaining != 0)
+        {
+            order.RemoveAll(static slot => slot < 0);
+            for (var i = 0; i < order.Count; i++)
+                entries[order[i]].DisplayIndex = i;
+        }
+
+        return sizeSum;
+    }
+
+    /// <summary>Sorts live tracker slots, caching mutable keys only for this sort.</summary>
+    /// <param name="entries">Tracked textures at the time the header was drawn.</param>
+    /// <param name="order">Reusable display order of tracker slots.</param>
+    /// <param name="specs">Requested sort columns in priority order.</param>
+    internal static void SortBlameRows(
+        IReadOnlyList<TextureManager.IBlameableDalamudTextureWrap> entries,
+        List<int> order,
+        ReadOnlySpan<ImGuiTableColumnSortSpecs> specs)
+    {
+        string?[]? owners = null;
+        string?[]? names = null;
+        var keys = new Dictionary<DrawBlameTableColumnUserId, Func<int, IComparable>>
+        {
+            [DrawBlameTableColumnUserId.Plugins] = i => (owners ??= new string?[entries.Count])[i] ??= GetOwnerNames(entries[i]),
+            [DrawBlameTableColumnUserId.Name] = i => (names ??= new string?[entries.Count])[i] ??= entries[i].Name,
+            [DrawBlameTableColumnUserId.Size] = i => entries[i].RawSpecs.EstimatedBytes,
+            [DrawBlameTableColumnUserId.Format] = i => entries[i].Format,
+            [DrawBlameTableColumnUserId.Width] = i => entries[i].Width,
+            [DrawBlameTableColumnUserId.Height] = i => entries[i].Height,
+            [DrawBlameTableColumnUserId.NativeAddress] = i => entries[i].ResourceAddress,
+        };
+
+        // Compare the requested columns first, then break ties in the original column order.
+        var columns = new List<(Func<int, IComparable> Key, bool Ascending)>(keys.Count);
+        foreach (var spec in specs)
+        {
+            if (keys.Remove((DrawBlameTableColumnUserId)spec.ColumnUserID, out var key))
+                columns.Add((key, spec.SortDirection == ImGuiSortDirection.Ascending));
+        }
+
+        foreach (var key in keys.Values)
+            columns.Add((key, true));
+
+        try
+        {
+            order.Sort(Compare);
+            for (var i = 0; i < order.Count; i++)
+                entries[order[i]].DisplayIndex = i;
+        }
+        catch
+        {
+            // An interrupted in-place sort can leave duplicate slots. Rebuild the order on the next draw.
+            order.Clear();
+            throw;
+        }
+
+        int Compare(int left, int right)
+        {
+            foreach (var (key, ascending) in columns)
+            {
+                var c = key(left).CompareTo(key(right));
+                if (c != 0)
+                    return ascending ? c : -c;
+            }
+
+            return 0;
+        }
+    }
+
+    private static string GetOwnerNames(TextureManager.IBlameableDalamudTextureWrap entry)
+    {
+        var owners = entry.OwnerPlugins;
+        lock (owners)
+            return string.Join(", ", owners.Select(static owner => owner.Name));
+    }
+
+    private void DrawTrackedTextures()
+    {
+        using var pushedId = ImRaii.PushId("blames"u8);
+        var tracker = this.textureManager.BlameTracker;
+        using (tracker.BlameTrackerLock.EnterScope())
+        {
+            var sizeSum = UpdateBlameRows(tracker.Entries, this.blameOrder);
+            if (!ImGui.CollapsingHeader($"All Loaded Textures: {this.blameOrder.Count:n0} ({Util.FormatBytes(sizeSum)})###header"))
+                return;
+
+            // Release the tracker before sorting, saving or loading a fallback preview.
+            this.blameSnapshot.AddRange(tracker.Entries);
+        }
+
+        try
+        {
+            this.DrawBlame();
+        }
+        finally
+        {
+            this.blameSnapshot.Clear();
+        }
+    }
+
+    private unsafe void DrawBlame()
     {
         var im = Service<InterfaceManager>.Get();
 
@@ -456,53 +573,22 @@ internal class TexWidget : IDataWindowWidget
         var sortSpecs = ImGui.TableGetSortSpecs();
         if (sortSpecs.Handle is not null && (sortSpecs.SpecsDirty || shouldSortAgain))
         {
-            allBlames.Sort(
-                static (a, b) =>
-                {
-                    var sortSpecs = ImGui.TableGetSortSpecs();
-                    var specs = new Span<ImGuiTableColumnSortSpecs>(sortSpecs.Handle->Specs, sortSpecs.SpecsCount);
-                    Span<bool> sorted = stackalloc bool[(int)DrawBlameTableColumnUserId.ColumnCount];
-                    foreach (ref var spec in specs)
-                    {
-                        if (!DrawBlameTableColumnColumnComparers.TryGetValue(
-                                (DrawBlameTableColumnUserId)spec.ColumnUserID,
-                                out var comparableGetter))
-                            continue;
-                        sorted[(int)spec.ColumnUserID] = true;
-                        var ac = comparableGetter(a);
-                        var bc = comparableGetter(b);
-                        var c = ac.CompareTo(bc);
-                        if (c != 0)
-                            return spec.SortDirection == ImGuiSortDirection.Ascending ? c : -c;
-                    }
-
-                    foreach (var (col, comparableGetter) in DrawBlameTableColumnColumnComparers)
-                    {
-                        if (sorted[(int)col])
-                            continue;
-                        var ac = comparableGetter(a);
-                        var bc = comparableGetter(b);
-                        var c = ac.CompareTo(bc);
-                        if (c != 0)
-                            return c;
-                    }
-
-                    return 0;
-                });
+            var specs = new ReadOnlySpan<ImGuiTableColumnSortSpecs>(sortSpecs.Handle->Specs, sortSpecs.SpecsCount);
+            SortBlameRows(this.blameSnapshot, this.blameOrder, specs);
             sortSpecs.SpecsDirty = false;
         }
 
         var clipper = ImGui.ImGuiListClipper();
-        clipper.Begin(allBlames.Count);
+        clipper.Begin(this.blameOrder.Count);
 
         while (clipper.Step())
         {
             for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
             {
-                var wrap = allBlames[i];
+                var wrap = this.blameSnapshot[this.blameOrder[i]];
                 ImGui.TableNextRow();
 
-                using var pushedId = ImRaii.PushId(i);
+                using var pushedId = ImRaii.PushId(RuntimeHelpers.GetHashCode(wrap));
 
                 ImGui.TableNextColumn();
                 ImGui.AlignTextToFramePadding();
@@ -511,10 +597,20 @@ internal class TexWidget : IDataWindowWidget
                 ImGui.TableNextColumn();
                 if (ImGuiComponents.IconButton(FontAwesomeIcon.Save))
                 {
-                    _ = Service<DevTextureSaveMenu>.Get().ShowTextureSaveMenuAsync(
-                        this.DisplayName,
-                        $"{wrap.Handle.Handle:X16}",
-                        Task.FromResult(wrap.CreateWrapSharingLowLevelResource()));
+                    if (wrap.TrySharePreview() is { } preview)
+                    {
+                        _ = Service<DevTextureSaveMenu>.Get().ShowTextureSaveMenuAsync(
+                            this.DisplayName,
+                            $"{preview.Handle.Handle:X16}",
+                            Task.FromResult(preview));
+                    }
+                    else
+                    {
+                        Service<NotificationManager>.Get().AddNotification(
+                            "This texture is no longer available to save.",
+                            this.DisplayName,
+                            NotificationType.Error);
+                    }
                 }
 
                 if (ImGui.IsItemHovered())
@@ -540,8 +636,7 @@ internal class TexWidget : IDataWindowWidget
                 this.TextColumnCopiable(bytes < 0 ? "?" : $"{bytes:n0}", true, true);
 
                 ImGui.TableNextColumn();
-                lock (wrap.OwnerPlugins)
-                    this.TextColumnCopiable(string.Join(", ", wrap.OwnerPlugins.Select(static x => x.Name)), false, true);
+                this.TextColumnCopiable(GetOwnerNames(wrap), false, true);
             }
         }
 

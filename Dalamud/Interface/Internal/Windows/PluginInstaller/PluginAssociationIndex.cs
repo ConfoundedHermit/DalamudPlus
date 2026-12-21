@@ -122,9 +122,10 @@ internal sealed class PluginAssociationIndex<TLocal, TRemote, TUpdate>(
 
     /// <summary>Pairs selected remote positions with locals, then appends remaining locals in display order.</summary>
     internal List<(TRemote? RemoteManifest, TLocal? LocalPlugin)> ProjectAvailable(
-        IReadOnlyList<int> category, Func<TLocal, bool> isFiltered)
+        IReadOnlyList<int> category, IReadOnlyList<TLocal>? matchingInstalled)
     {
-        var rows = new List<(TRemote?, TLocal?)>(category.Count + this.installed.Count);
+        matchingInstalled ??= this.installed;
+        var rows = new List<(TRemote?, TLocal?)>(category.Count + matchingInstalled.Count);
         this.consumed.Clear();
         for (var i = 0; i < category.Count; i++)
         {
@@ -138,10 +139,10 @@ internal sealed class PluginAssociationIndex<TLocal, TRemote, TUpdate>(
                 this.consumed.Add(plugin);
         }
 
-        for (var i = 0; i < this.installed.Count; i++)
+        for (var i = 0; i < matchingInstalled.Count; i++)
         {
-            var plugin = this.installed[i];
-            if (!this.consumed.Contains(plugin) && !isFiltered(plugin))
+            var plugin = matchingInstalled[i];
+            if (!this.consumed.Contains(plugin))
                 rows.Add((null, plugin));
         }
 

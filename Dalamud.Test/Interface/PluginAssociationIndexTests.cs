@@ -13,7 +13,7 @@ namespace Dalamud.Test.Interface;
 
 public class PluginAssociationIndexTests : IDisposable
 {
-    private readonly Worker worker = new();
+    private readonly InstallerWorker worker = new();
     private readonly PluginAssociationIndex<Local, Remote, Update> index;
     private int copies;
 
@@ -320,7 +320,8 @@ public class PluginAssociationIndexTests : IDisposable
             expected.Add((null, plugin));
 
         var category = new CountedList<int>(positions);
-        var actual = this.index.ProjectAvailable(category, p => p.Filtered);
+        var matches = installed.Any(p => p.Filtered) ? installed.Where(p => !p.Filtered).ToArray() : null;
+        var actual = this.index.ProjectAvailable(category, matches);
         Assert.Equal(positions.Length, category.Reads);
         Assert.Equal(expected.Count, actual.Count);
         for (var i = 0; i < expected.Count; i++)
@@ -338,55 +339,6 @@ public class PluginAssociationIndexTests : IDisposable
         string? Name, string? Repo = null, bool ThirdParty = false, string? Source = null, bool Testing = false, bool Feedback = false);
 
     private sealed record Update(Local Plugin);
-
-    private sealed class Worker
-    {
-        private TaskCompletionSource? gate;
-        private Action? action;
-
-        public int Submissions { get; private set; }
-
-        public int Builds { get; private set; }
-
-        public int ThreadId { get; private set; }
-
-        public Task Run(Action build)
-        {
-            Assert.Null(this.gate);
-            this.Submissions++;
-            this.action = build;
-            this.gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            return this.gate.Task;
-        }
-
-        public void Build()
-        {
-            var build = this.action!;
-            this.action = null;
-            Task.Run(() =>
-            {
-                this.ThreadId = Environment.CurrentManagedThreadId;
-                this.Builds++;
-                build();
-            }).WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
-        }
-
-        public void Complete(Task pending, bool fail = false)
-        {
-            var current = this.gate!;
-            if (fail)
-                current.SetException(new InvalidOperationException("Injected build failure"));
-            else
-            {
-                if (this.action != null)
-                    this.Build();
-                current.SetResult();
-            }
-
-            this.gate = null;
-            pending.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
-        }
-    }
 
     private sealed class CountedList<T>(T[] items) : IReadOnlyList<T>
     {

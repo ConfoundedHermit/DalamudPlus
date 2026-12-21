@@ -299,6 +299,35 @@ internal sealed partial class TextureManager
             cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Checks whether copying the entire resource preserves the conversion shader's result.</summary>
+    /// <param name="args">The requested conversion.</param>
+    /// <param name="source">The retained source texture.</param>
+    /// <param name="view">The view the shader would sample.</param>
+    /// <param name="target">The independently allocated conversion target.</param>
+    /// <returns>Whether the conversion can use a direct copy.</returns>
+    internal static bool CanCopyTextureDirectly(
+        TextureModificationArgs args,
+        in D3D11_TEXTURE2D_DESC source,
+        in D3D11_SHADER_RESOURCE_VIEW_DESC view,
+        in D3D11_TEXTURE2D_DESC target)
+    {
+        return args.IsCompleteSourceCopy(source)
+               && IsSingleRgba8Image(source)
+               && view.ViewDimension == D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D
+               && view.Format == source.Format
+               && view.Texture2D.MostDetailedMip == 0
+               && view.Texture2D.MipLevels == 1
+               && IsSingleRgba8Image(target)
+               && target.Width == source.Width
+               && target.Height == source.Height
+               && target.Usage == D3D11_USAGE.D3D11_USAGE_DEFAULT;
+
+        static bool IsSingleRgba8Image(in D3D11_TEXTURE2D_DESC desc) =>
+            desc.Format == DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM
+            && desc.MipLevels == 1 && desc.ArraySize == 1
+            && desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0;
+    }
+
     private static void CheckSampleCount(in D3D11_TEXTURE2D_DESC desc)
     {
         if (desc.SampleDesc.Count != 1)
@@ -377,7 +406,7 @@ internal sealed partial class TextureManager
         readback.End(count: images.Length);
     }
 
-    private unsafe void DrawSourceTextureToTarget(
+    private unsafe void CopyOrDrawSourceTextureToTarget(
         in WrapAux source,
         TextureModificationArgs args,
         SimpleDrawerImpl simpleDrawer,
@@ -386,13 +415,22 @@ internal sealed partial class TextureManager
         var graphics = simpleDrawer.GetGraphicsContext(source.DevPtr, source.CtxPtr);
         using var deviceGuard = graphics.Lock();
         this.ApplyTextureDeviceProtection(graphics.Device);
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC view;
+        source.SrvPtr->GetDesc(&view);
+        var targetDesc = target.GetDesc();
+        if (CanCopyTextureDirectly(args, source.Desc, view, targetDesc))
+        {
+            using var predicate = new D3D11PredicationScope(graphics.Context);
+            graphics.Context->CopyResource((ID3D11Resource*)target.Get(), source.ResPtr);
+            return;
+        }
+
         using var rtv = default(ComPtr<ID3D11RenderTargetView>);
-        var rtvDesc = new D3D11_RENDER_TARGET_VIEW_DESC(target, D3D11_RTV_DIMENSION.D3D11_RTV_DIMENSION_TEXTURE2D);
+        var rtvDesc = new D3D11_RENDER_TARGET_VIEW_DESC(D3D11_RTV_DIMENSION.D3D11_RTV_DIMENSION_TEXTURE2D, targetDesc.Format);
         graphics.Device->CreateRenderTargetView((ID3D11Resource*)target.Get(), &rtvDesc, rtv.GetAddressOf()).ThrowOnError();
 
         // The conversion shader accepts a Texture2D. An array view (even of one slice) cannot be bound to it.
-        D3D11_SHADER_RESOURCE_VIEW_DESC view;
-        source.SrvPtr->GetDesc(&view);
         using var image = default(ComPtr<ID3D11Texture2D>);
         using var imageView = default(ComPtr<ID3D11ShaderResourceView>);
         if (view.ViewDimension != D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D)
@@ -463,7 +501,7 @@ internal sealed partial class TextureManager
         CheckSampleCount(source.Desc);
         using var target = this.CreateConversionTarget(source, args, cancellationToken);
         await this.RunDuringPresent(
-            () => this.DrawSourceTextureToTarget(source, args, this.SimpleDrawer, target),
+            () => this.CopyOrDrawSourceTextureToTarget(source, args, this.SimpleDrawer, target),
             cancellationToken).ConfigureAwait(false);
         return new(target);
     }

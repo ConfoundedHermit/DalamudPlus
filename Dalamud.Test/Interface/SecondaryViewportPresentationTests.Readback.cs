@@ -352,6 +352,51 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(false, 0u)]
+    [InlineData(false, 1u)]
+    public void QueuedDuplicateRetainsMipZeroUnlessCanceledBeforeDeviceEntry(bool cancel, uint? firstMip)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            fixture.Backend.Step();
+            var device = ReadComPointer(fixture.Backend.Renderer, "device");
+            var context = ReadComPointer(fixture.Backend.Renderer, "context");
+            var manager = CreateReadbackManager(out var renderLock, out var queue);
+            using var textures = new ViewportTextureFixture(device, manager);
+            using var loader = new DynamicPriorityQueueLoader(1);
+            SetField(textures.Textures, "dynamicPriorityTextureLoader", loader);
+            using var bindings = new TextureBindings(fixture, textures.Textures.SimpleDrawer);
+            using var cancellation = new CancellationTokenSource();
+            var source = firstMip.HasValue ? CreateMipSource(device, context, firstMip) : textures.CreateSource();
+            var duplicate = textures.Textures.CreateFromExistingTextureAsync(
+                source, leaveWrapOpen: true, cancellationToken: cancellation.Token);
+            source.Dispose();
+            Assert.True(SpinWait.SpinUntil(() => !queue.IsEmpty || duplicate.IsCompleted, Limit));
+            Assert.Single(queue);
+            if (cancel)
+                cancellation.Cancel();
+
+            using var scope = renderLock.EnterScope();
+            PresentationTestFixture.Drain(queue);
+            if (cancel)
+            {
+                Assert.ThrowsAny<OperationCanceledException>(() => duplicate.WaitAsync(Limit).GetAwaiter().GetResult());
+                bindings.AssertRestored(0);
+                return;
+            }
+
+            using var result = duplicate.WaitAsync(Limit).GetAwaiter().GetResult();
+            bindings.AssertRestored(1);
+            Assert.Equal((2, 1), (result.Width, result.Height));
+            Assert.Equal(0x80634221u, textures.ReadPixel(result));
+            Assert.Equal(firstMip.HasValue ? 0x80634221u : 0x0098BADCu, textures.ReadPixel(result, 1));
+        });
+    }
+
+    [Theory]
     [InlineData(false, true)]
     [InlineData(true, true)]
     [InlineData(false, false)]

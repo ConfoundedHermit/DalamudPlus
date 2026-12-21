@@ -43,6 +43,66 @@ public partial class SecondaryViewportPresentationTests
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void GetTextureBlend(nint self, out nint state, out Vector4 factor, out uint mask);
 
+    [Fact]
+    public void DirectTextureCopyRequiresOneMatchingRgba8ImageAndAnUnmodifiedView()
+    {
+        const DXGI_FORMAT rgba = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM;
+        const DXGI_FORMAT srgb = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        var image = new D3D11_TEXTURE2D_DESC
+        {
+            Width = 7,
+            Height = 3,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = rgba,
+            SampleDesc = new(1, 0),
+        };
+        var view = new D3D11_SHADER_RESOURCE_VIEW_DESC
+        {
+            ViewDimension = D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D,
+            Format = rgba,
+            Texture2D = new() { MipLevels = 1 },
+        };
+        var immutable = image with { Usage = D3D11_USAGE.D3D11_USAGE_IMMUTABLE };
+        var full = new TextureModificationArgs { Uv1 = Vector2.One, NewWidth = 7, NewHeight = 3, Format = rgba };
+        Assert.True(TextureManager.CanCopyTextureDirectly(default, image, view, image));
+        Assert.True(TextureManager.CanCopyTextureDirectly(full, immutable, view, image));
+        Assert.False(TextureManager.CanCopyTextureDirectly(default, image, view, immutable));
+        Assert.False(TextureManager.CanCopyTextureDirectly(full with { Uv0 = new(0.1f, 0) }, image, view, image));
+        Assert.False(TextureManager.CanCopyTextureDirectly(full with { Uv1 = new(1, 0.9f) }, image, view, image));
+        Assert.False(TextureManager.CanCopyTextureDirectly(full with { NewWidth = 8 }, image, view, image));
+        Assert.False(TextureManager.CanCopyTextureDirectly(full with { NewHeight = 2 }, image, view, image));
+        Assert.False(TextureManager.CanCopyTextureDirectly(full with { MakeOpaque = true }, image, view, image));
+        Assert.False(TextureManager.CanCopyTextureDirectly(full with { Format = srgb }, image, view, image));
+
+        RejectSourceOrTarget(image with { Width = 6 });
+        RejectSourceOrTarget(image with { Height = 4 });
+        RejectSourceOrTarget(image with { MipLevels = 2 });
+        RejectSourceOrTarget(image with { ArraySize = 2 });
+        RejectSourceOrTarget(image with { SampleDesc = new(2, 0) });
+        RejectSourceOrTarget(image with { SampleDesc = new(1, 1) });
+        RejectSourceOrTarget(image with { Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_TYPELESS });
+        RejectSourceOrTarget(image with { Format = srgb });
+
+        var gamma = image with { Format = srgb };
+        Assert.False(TextureManager.CanCopyTextureDirectly(default, gamma, view with { Format = srgb }, gamma));
+        Assert.False(TextureManager.CanCopyTextureDirectly(default, image, view with { Format = srgb }, image));
+        var arrayView = view with { ViewDimension = D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2DARRAY };
+        Assert.False(TextureManager.CanCopyTextureDirectly(default, image, arrayView, image));
+        var mipView = view;
+        mipView.Texture2D.MostDetailedMip = 1;
+        Assert.False(TextureManager.CanCopyTextureDirectly(default, image, mipView, image));
+        mipView.Texture2D.MostDetailedMip = 0;
+        mipView.Texture2D.MipLevels = 2;
+        Assert.False(TextureManager.CanCopyTextureDirectly(default, image, mipView, image));
+
+        void RejectSourceOrTarget(D3D11_TEXTURE2D_DESC other)
+        {
+            Assert.False(TextureManager.CanCopyTextureDirectly(default, other, view, image));
+            Assert.False(TextureManager.CanCopyTextureDirectly(default, image, view, other));
+        }
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
@@ -143,6 +203,11 @@ public partial class SecondaryViewportPresentationTests
                 var other = otherTextures.CreateSource();
                 var failed = textures.Textures.GetRawImageAsync(other, new() { MakeOpaque = true }, leaveWrapOpen: true);
                 Assert.Throws<InvalidOperationException>(() => failed.GetAwaiter().GetResult());
+                using var loader = new DynamicPriorityQueueLoader(1);
+                SetField(textures.Textures, "dynamicPriorityTextureLoader", loader);
+                var duplicate = textures.Textures.CreateFromExistingTextureAsync(other, leaveWrapOpen: true);
+                var error = Assert.Throws<InvalidOperationException>(() => duplicate.WaitAsync(Limit).GetAwaiter().GetResult());
+                Assert.Contains("another D3D11 device", error.Message);
                 bindings.AssertRestored(0);
             }
 
@@ -197,7 +262,14 @@ public partial class SecondaryViewportPresentationTests
             using var target = new GameTargetFixture();
             using var route = new GameRouteFixture(target);
             using var textures = new ViewportTextureFixture(target.Device, route.Manager);
+            using var loader = new DynamicPriorityQueueLoader(1);
+            SetField(textures.Textures, "dynamicPriorityTextureLoader", loader);
+            var queue = new ConcurrentQueue<Action>();
+            SetField(route.Manager, "runBeforeImGuiRender", queue);
             var source = textures.CreateSource();
+            var duplicate = textures.Textures.CreateFromExistingTextureAsync(source, leaveWrapOpen: true);
+            Assert.True(SpinWait.SpinUntil(() => !queue.IsEmpty || duplicate.IsCompleted, Limit));
+            Assert.Single(queue);
             var conversion = Read(true);
             var readback = Read(false);
             Assert.False(conversion.IsCompleted || readback.IsCompleted);
@@ -208,6 +280,7 @@ public partial class SecondaryViewportPresentationTests
 
             route.Present();
             Assert.Equal(1, route.NativeCalls);
+            AssertFailed(duplicate);
             AssertFailed(conversion);
             AssertFailed(readback);
             AssertFailed(Read(true));

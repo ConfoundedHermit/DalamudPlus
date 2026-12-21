@@ -3,10 +3,13 @@ using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.ImGuiBackend.Renderers;
+using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
+using Dalamud.Utility;
 
 using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
@@ -384,6 +387,69 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Fact]
+    public void ExactTextureDuplicatesSkipDrawingAndKeepIndependentPixelsUnderPredication()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture(createBackend: false);
+            var context = target.Context;
+            var manager = CreateReadbackManager(out var renderLock, out var queue);
+            using var textures = new ViewportTextureFixture(target.Device, manager);
+            using var loader = new DynamicPriorityQueueLoader(1);
+            SetField(textures.Textures, "dynamicPriorityTextureLoader", loader);
+            using var pipeline = target.BindPipelineState(1, 2);
+            using var predicate = new RenderingPredicate(target.Device, context);
+            var desc = new D3D11_QUERY_DESC { Query = D3D11_QUERY.D3D11_QUERY_PIPELINE_STATISTICS };
+            Marshal.ThrowExceptionForHR(ComMethod<CreateQuery>(target.Device, 24)(target.Device, desc, out var query));
+            try
+            {
+                Check(default, 0);
+                Check(new() { Uv1 = Vector2.One, NewWidth = 1, NewHeight = 1 }, 0);
+                // A same-size crop has identical pixels here, but still needs the two conversion triangles.
+                Check(new() { Uv0 = new(0.25f, 0), Uv1 = new(0.75f, 1), NewWidth = 1 }, 2);
+            }
+            finally
+            {
+                Marshal.Release(query);
+            }
+
+            void Check(TextureModificationArgs args, ulong expectedPrimitives)
+            {
+                const uint pixel = 0x0098badcu;
+                using var source = new SampledOutput(target.Device, context, pixel);
+                var duplicate = textures.Textures.CreateFromExistingTextureAsync(source, args, leaveWrapOpen: true);
+                Assert.True(SpinWait.SpinUntil(() => !queue.IsEmpty || duplicate.IsCompleted, Limit));
+                Assert.Single(queue);
+                using var scope = renderLock.EnterScope();
+                source.BindOutput();
+                predicate.Bind();
+                ComMethod<IssueQuery>(context, 27)(context, query);
+                PresentationTestFixture.Drain(queue);
+                ComMethod<IssueQuery>(context, 28)(context, query);
+                using var result = duplicate.WaitAsync(Limit).GetAwaiter().GetResult();
+                predicate.AssertBound(true);
+                source.AssertOutput(true);
+                pipeline.AssertRestored();
+                predicate.Unbind();
+
+                var getData = ComMethod<GetPipelineStatistics>(context, 29);
+                var stats = default(D3D11_QUERY_DATA_PIPELINE_STATISTICS);
+                Assert.True(SpinWait.SpinUntil(() =>
+                {
+                    var status = getData(context, query, out stats, (uint)Unsafe.SizeOf<D3D11_QUERY_DATA_PIPELINE_STATISTICS>(), 0);
+                    Marshal.ThrowExceptionForHR(status);
+                    return status == 0;
+                }, Limit));
+                Assert.Equal(expectedPrimitives, stats.IAPrimitives);
+
+                source.Clear(Vector4.One);
+                Assert.Equal(uint.MaxValue, textures.ReadPixel(source));
+                Assert.Equal(pixel, textures.ReadPixel(result));
+            }
+        });
+    }
+
+    [Fact]
     public void EmptyAndIndexedOffscreenDrawsRestorePredicationAfterClearing()
     {
         RunOnOwner(() =>
@@ -434,6 +500,15 @@ public partial class SecondaryViewportPresentationTests
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void CopyCounter(nint context, nint buffer, uint offset, nint view);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CreateQuery(nint device, in D3D11_QUERY_DESC desc, out nint query);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void IssueQuery(nint context, nint query);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetPipelineStatistics(nint context, nint query, out D3D11_QUERY_DATA_PIPELINE_STATISTICS data, uint size, uint flags);
 
     private static nint AcquireBoundTexture(nint context)
     {
@@ -513,17 +588,11 @@ public partial class SecondaryViewportPresentationTests
         {
             this.context = context;
             var desc = new D3D11_QUERY_DESC { Query = D3D11_QUERY.D3D11_QUERY_OCCLUSION_PREDICATE };
-            Marshal.ThrowExceptionForHR(ComMethod<CreatePredicate>(device, 25)(device, desc, out this.predicate));
+            Marshal.ThrowExceptionForHR(ComMethod<CreateQuery>(device, 25)(device, desc, out this.predicate));
             // No geometry passes the query. A predicate value of zero suppresses the following commands.
-            ComMethod<IssuePredicate>(context, 27)(context, this.predicate);
-            ComMethod<IssuePredicate>(context, 28)(context, this.predicate);
+            ComMethod<IssueQuery>(context, 27)(context, this.predicate);
+            ComMethod<IssueQuery>(context, 28)(context, this.predicate);
         }
-
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int CreatePredicate(nint device, in D3D11_QUERY_DESC desc, out nint predicate);
-
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate void IssuePredicate(nint context, nint predicate);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void SetPredicate(nint context, nint predicate, int value);
@@ -604,6 +673,8 @@ public partial class SecondaryViewportPresentationTests
         public void BindOutput() => ComMethod<BindComputeOutput>(this.context, 68)(this.context, 3, 1, this.output, uint.MaxValue);
 
         public void AssertOutput(bool bound) => AssertView(this.context, 106, 3, bound ? this.output : 0);
+
+        public void Clear(Vector4 color) => ComMethod<ClearOffscreen>(this.context, 52)(this.context, this.output, ref color);
 
         public void Dispose()
         {

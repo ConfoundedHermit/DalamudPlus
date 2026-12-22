@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 using Dalamud.Plugin.Ipc.Exceptions;
@@ -18,6 +19,9 @@ namespace Dalamud.Plugin.Ipc.Internal;
 /// </summary>
 internal class CallGateChannel
 {
+    // Use delegate identity even though subscriptions compare by equality. A signature must not keep a plugin loaded.
+    private static readonly ConditionalWeakTable<Delegate, Signature> Signatures = new();
+
     private readonly ThreadLocal<IpcContext> ipcExecutionContext = new();
     private readonly Lock subscriptionsLock = new();
 
@@ -30,7 +34,7 @@ internal class CallGateChannel
     /// A copy of the actual storage, that will be cleared and populated depending on changes made to
     /// <see cref="subscriptions"/>.
     /// </summary>
-    private ImmutableList<Delegate>? subscriptionsCopy;
+    private volatile ImmutableList<Delegate>? subscriptionsCopy;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CallGateChannel"/> class.
@@ -64,17 +68,28 @@ internal class CallGateChannel
     /// <summary>
     /// Gets or sets an action for when InvokeAction is called.
     /// </summary>
-    public Delegate? Action { get; set; }
+    public Delegate? Action
+    {
+        get => Volatile.Read(ref field);
+        set => Volatile.Write(ref field, value);
+    }
 
     /// <summary>
     /// Gets or sets a func for when InvokeFunc is called.
     /// </summary>
-    public Delegate? Func { get; set; }
+    public Delegate? Func
+    {
+        get => Volatile.Read(ref field);
+        set => Volatile.Write(ref field, value);
+    }
 
     /// <summary>
     /// Gets a value indicating whether this <see cref="CallGateChannel"/> is not being used.
     /// </summary>
     public bool IsEmpty => this.Action is null && this.Func is null && this.Subscriptions.Count == 0;
+
+    /// <summary>Gets an optional observer for signature construction on cache misses.</summary>
+    internal Action? SignatureCreated { get; init; }
 
     /// <inheritdoc cref="CallGatePubSubBase.Subscribe"/>
     internal void Subscribe(Delegate action)
@@ -104,9 +119,7 @@ internal class CallGateChannel
     {
         foreach (var subscription in this.Subscriptions)
         {
-            var methodInfo = subscription.GetMethodInfo();
-            this.CheckAndConvertArgs(args, methodInfo);
-
+            this.CheckAndConvertArgs(args, this.GetSignature(subscription).ParameterTypes);
             subscription.DynamicInvoke(args);
         }
     }
@@ -118,13 +131,9 @@ internal class CallGateChannel
     /// <exception cref="IpcNotReadyError">This is thrown when the IPC publisher has not registered a func for calling yet.</exception>
     internal void InvokeAction(object?[]? args)
     {
-        if (this.Action == null)
-            throw new IpcNotReadyError(this.Name);
-
-        var methodInfo = this.Action.GetMethodInfo();
-        this.CheckAndConvertArgs(args, methodInfo);
-
-        this.Action.DynamicInvoke(args);
+        var action = this.Action ?? throw new IpcNotReadyError(this.Name);
+        this.CheckAndConvertArgs(args, this.GetSignature(action).ParameterTypes);
+        action.DynamicInvoke(args);
     }
 
     /// <summary>
@@ -136,15 +145,13 @@ internal class CallGateChannel
     /// <exception cref="IpcNotReadyError">This is thrown when the IPC publisher has not registered a func for calling yet.</exception>
     internal TRet InvokeFunc<TRet>(object?[]? args)
     {
-        if (this.Func == null)
-            throw new IpcNotReadyError(this.Name);
+        var func = this.Func ?? throw new IpcNotReadyError(this.Name);
+        var signature = this.GetSignature(func);
+        this.CheckAndConvertArgs(args, signature.ParameterTypes);
 
-        var methodInfo = this.Func.GetMethodInfo();
-        this.CheckAndConvertArgs(args, methodInfo);
+        var result = func.DynamicInvoke(args);
 
-        var result = this.Func.DynamicInvoke(args);
-
-        if (typeof(TRet) != methodInfo.ReturnType)
+        if (typeof(TRet) != signature.ReturnType)
             result = this.ConvertObject(result, typeof(TRet));
 
         return (TRet)result;
@@ -176,11 +183,19 @@ internal class CallGateChannel
         this.ipcExecutionContext.Value = null;
     }
 
-    private void CheckAndConvertArgs(object?[]? args, MethodInfo methodInfo)
-    {
-        var paramTypes = methodInfo.GetParameters()
-                                   .Select(pi => pi.ParameterType).ToArray();
+    private Signature GetSignature(Delegate target)
+        => Signatures.GetOrAdd(
+            target,
+            static (key, onCreated) =>
+            {
+                var signature = new Signature(key.GetMethodInfo());
+                onCreated?.Invoke();
+                return signature;
+            },
+            this.SignatureCreated);
 
+    private void CheckAndConvertArgs(object?[]? args, ImmutableArray<Type> paramTypes)
+    {
         if (args is null)
         {
             if (paramTypes.Length == 0)
@@ -214,7 +229,7 @@ internal class CallGateChannel
             {
                 // check the inheritance tree
                 var baseTypes = this.GenerateTypes(argType.BaseType);
-                if (baseTypes.Any(t => t == paramType))
+                if (baseTypes.Contains(paramType))
                 {
                     // The source type inherits from the destination type
                     continue;
@@ -283,5 +298,13 @@ internal class CallGateChannel
         {
             throw new IpcTypeMismatchError(this.Name, obj.GetType(), type, ex);
         }
+    }
+
+    private sealed class Signature(MethodInfo method)
+    {
+        public ImmutableArray<Type> ParameterTypes { get; } =
+            method.GetParameters().Select(static p => p.ParameterType).ToImmutableArray();
+
+        public Type ReturnType { get; } = method.ReturnType;
     }
 }

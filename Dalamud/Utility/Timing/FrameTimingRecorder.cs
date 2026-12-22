@@ -142,7 +142,7 @@ internal sealed class FrameTimingRecorder(
                 var openThroughTick = this.CaptureNow;
                 beforeStopCommit?.Invoke(this);
                 // Only detach the session observed by this stop request.
-                active.CloseCaptureAdmission()?.RequestStop(this.CaptureNow, FrameTimingCaptureStopReason.Disabled);
+                active.CloseCaptureAdmission()?.RequestStop(FrameTimingCaptureStopReason.Disabled);
                 if (Interlocked.CompareExchange(ref this.admission, null, active) == active)
                     active.Close(openThroughTick);
             }
@@ -208,7 +208,7 @@ internal sealed class FrameTimingRecorder(
             var current = Volatile.Read(ref this.admission);
             var session = current as FrameTimingSession;
             // Close the capture at a sampled point while live admission can still accept pre-cutoff entries.
-            session?.CloseCaptureAdmission()?.RequestStop(this.CaptureNow, FrameTimingCaptureStopReason.Shutdown);
+            session?.CloseCaptureAdmission()?.RequestStop(FrameTimingCaptureStopReason.Shutdown);
             if (Interlocked.CompareExchange(ref this.admission, ShutDown, current) != current)
                 continue;
 
@@ -355,7 +355,7 @@ internal sealed class FrameTimingRecorder(
     /// <summary>Accepts a manual cutoff without waiting for frame progress or background finalization.</summary>
     /// <returns>Whether this request ended the capture.</returns>
     internal bool StopCapture() =>
-        Volatile.Read(ref this.activeCapture)?.RequestStop(this.CaptureNow, FrameTimingCaptureStopReason.Manual) == true;
+        Volatile.Read(ref this.activeCapture)?.RequestStop(FrameTimingCaptureStopReason.Manual) == true;
 
     /// <summary>Reserves the single export slot and pins its frozen data. Call outside rendering guards.</summary>
     /// <returns>A lease to dispose after exporting, or <c>null</c> if no capture is available for export.</returns>

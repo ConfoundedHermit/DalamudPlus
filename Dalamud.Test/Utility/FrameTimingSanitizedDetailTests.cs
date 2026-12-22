@@ -24,6 +24,27 @@ public sealed class FrameTimingSanitizedDetailTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void LocalCallbackOwnersNeverEnterSanitizedFilesOrRemapping(bool gpu)
+    {
+        var original = WithOptionalGpu(gpu);
+        var local = original with
+        {
+            SlowCallbacks = new(
+                [new(7, 0, 7, 0, 1000, 1900, new("LocalOnly", 777), 0, CallbackPhase.OpenConfig, DetailResult.Completed)],
+                1, 2, 3),
+        };
+        var path = this.WriteBothWays(local);
+        var reference = this.PathFor("without-callbacks");
+        FrameTimingCaptureFile.Write(reference, original, sanitize: true);
+        Assert.Equal(File.ReadAllBytes(reference), File.ReadAllBytes(path));
+        var imported = FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken).Capture;
+        Assert.Null(imported.SlowCallbacks);
+        Assert.Equal(gpu ? 8 : 7, imported.CollectorVersion);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void EarlierCollectorsKeepOriginalVersionAndContributorLayoutThroughConversion(bool gpu)
     {
         var version = gpu ? 6 : 5;

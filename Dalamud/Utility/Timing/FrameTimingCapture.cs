@@ -119,6 +119,24 @@ internal sealed record FrameTimingFrozenCapture(
     {
     }
 
+    // A record copy may be used to build a shared view. Keep local callback evidence
+    // exclusively on the original instance published by the freeze worker.
+    private FrameTimingFrozenCapture(FrameTimingFrozenCapture source)
+    {
+        this.Options = source.Options;
+        this.StopReason = source.StopReason;
+        this.Summary = source.Summary;
+        this.ArmedTick = source.ArmedTick;
+        this.LeadInEvidence = source.LeadInEvidence;
+        this.LeadInCoverageComplete = source.LeadInCoverageComplete;
+        this.Qualification = source.Qualification;
+        this.Identity = source.Identity;
+        this.CollectorVersion = source.CollectorVersion;
+        this.Details = source.Details;
+        this.Gpu = source.Gpu;
+        this.DetailView = source.DetailView;
+    }
+
     /// <summary>Gets the recorder's identity for this capture, or zero for a capture not frozen by the recorder.</summary>
     internal long Identity { get; init; }
 
@@ -133,6 +151,9 @@ internal sealed record FrameTimingFrozenCapture(
 
     /// <summary>Gets the compact analysis prepared by the freeze worker.</summary>
     internal FrameTimingDetailProjection? DetailView { get; init; }
+
+    /// <summary>Gets the local monitor's slow callbacks, absent on imports and copies.</summary>
+    internal SlowCallbackSummary? SlowCallbacks { get; init; }
 
     /// <summary>Gets the open operations and coverage at the accepted cutoff.</summary>
     internal FrameTimingRecovery Recovery => this.Summary.Recovery;

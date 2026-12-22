@@ -10,7 +10,8 @@ namespace Dalamud.Utility.Timing;
 /// <summary>Owns append-only storage and the monotonic bounds of one active capture.</summary>
 internal sealed class FrameTimingActiveCapture(
     long id, FrameTimingCaptureOptions options, long sessionId, int capacity, TimeProvider clock, FrameTimingRecorder? recorder = null,
-    bool monitorAnalysisActive = false, Action? afterCapacityPublication = null, DetailBuffer.OwnerTable? owners = null)
+    bool monitorAnalysisActive = false, Action? afterCapacityPublication = null, DetailBuffer.OwnerTable? owners = null,
+    int slowCallbackCapacity = SlowCallbackTable.DefaultCapacity)
 {
     // A single seal also snapshots which possible publications can still affect cadence adjacency.
     private const long UntrackedCadenceWriter = 1L << 42;
@@ -31,7 +32,7 @@ internal sealed class FrameTimingActiveCapture(
     private readonly FrameTimingRouteHistory routes = new();
     private ReShadeRoute? armedRoute;
     private readonly DetailBuffer? details = options.Details == DetailGroup.None ? null :
-        new(options.Details, id, sessionId, clock, Math.Min(DetailBuffer.Capacity, capacity * 3), owners, options.GpuTiming);
+        new(options.Details, id, sessionId, clock, Math.Min(DetailBuffer.Capacity, capacity * 3), owners, options.GpuTiming, slowCallbackCapacity);
 
     private Storage? storage = new(capacity);
     private StopRequest? stop;
@@ -158,6 +159,9 @@ internal sealed class FrameTimingActiveCapture(
         return Volatile.Read(ref this.stop) is not null ? -id : Volatile.Read(ref this.arm) is not null ? id : 0;
     }
 
+    /// <summary>Samples a stop after closing local callback publication.</summary>
+    internal bool RequestStop(FrameTimingCaptureStopReason reason) => this.RequestStop(this.SampleCutoff(), reason);
+
     /// <summary>Accepts a cutoff or keeps the existing stop. A due deadline takes precedence over a later request.</summary>
     /// <param name="tick">The requested exclusive cutoff on the capture clock.</param>
     /// <param name="reason">The event that requested the stop.</param>
@@ -193,7 +197,7 @@ internal sealed class FrameTimingActiveCapture(
     /// <summary>Detaches a capture that could not be started or whose finalization failed.</summary>
     internal void Abandon()
     {
-        this.RequestStop(this.clock.GetTimestamp(), FrameTimingCaptureStopReason.Disabled);
+        this.RequestStop(FrameTimingCaptureStopReason.Disabled);
         this.details?.Discard();
         Interlocked.Exchange(ref this.storage, null);
     }
@@ -277,6 +281,14 @@ internal sealed class FrameTimingActiveCapture(
         }
 
         return count;
+    }
+
+    private long SampleCutoff()
+    {
+        // If this thread pauses after sampling, later completions must not displace
+        // the slow calls that were eligible at the sampled tick.
+        this.details?.SealSlowCallbacks();
+        return this.clock.GetTimestamp();
     }
 
     private bool RequestStop(
@@ -400,6 +412,7 @@ internal sealed class FrameTimingActiveCapture(
         // Publication writes the Step first, then the GPU link. Read in reverse order so a
         // resolved link always has its matching publication if the Step is still retained.
         var gpu = this.details?.Gpu?.Freeze(startTick, cutoff);
+        var callbacks = this.details?.FreezeSlowCallbacks(startTick, cutoff);
         var contributors = this.details?.Freeze(startTick, cutoff);
 
         // Read the stamps before copying slots. A stamp that disappeared since the seal has
@@ -488,6 +501,7 @@ internal sealed class FrameTimingActiveCapture(
         {
             Identity = id,
             Details = contributors,
+            SlowCallbacks = callbacks,
             Gpu = gpu,
             DetailView = contributors is null ? null : FrameTimingDetailProjection.Create(contributors, summary),
         };
@@ -628,7 +642,7 @@ internal sealed class FrameTimingActiveCapture(
                 }
                 else
                 {
-                    var cutoff = capture.clock.GetTimestamp();
+                    var cutoff = capture.SampleCutoff();
                     this.Dispose();
                     capture.RequestStop(cutoff, FrameTimingCaptureStopReason.Capacity);
                 }
@@ -674,7 +688,7 @@ internal sealed class FrameTimingActiveCapture(
         private void CommitAtCapacity(
             FrameTimingActiveCapture capture, ref Slot slot, long lastObserved, CapacityPublication publication)
         {
-            var sample = capture.clock.GetTimestamp();
+            var sample = capture.SampleCutoff();
             var cutoff = Math.Max(sample, FrameTimingCaptureTicks.Add(lastObserved, 1));
 
             // The stop CAS publishes the boundary and this slot together. A competing stopper can

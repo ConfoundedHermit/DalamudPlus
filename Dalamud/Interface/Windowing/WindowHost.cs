@@ -19,6 +19,7 @@ using Dalamud.Interface.Utility.Internal;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing.Persistence;
 using Dalamud.Logging.Internal;
+using Dalamud.Utility.Timing;
 
 using FFXIVClientStructs.FFXIV.Client.UI;
 
@@ -45,6 +46,7 @@ public class WindowHost
     private readonly List<TitleBarButton> allButtons = [];
 
     private bool internalLastIsOpen = false;
+    private bool firstDrawPending;
     private bool didPushInternalAlpha = false;
     private float? internalAlpha = null;
 
@@ -140,6 +142,7 @@ public class WindowHost
 
         if (!this.Window.IsOpen)
         {
+            this.firstDrawPending = false;
             if (this.Window.IsOpen != this.internalLastIsOpen)
             {
                 this.internalLastIsOpen = this.Window.IsOpen;
@@ -180,9 +183,7 @@ public class WindowHost
         if (this.fadeInTimer > FadeInOutTime)
             this.fadeInTimer = FadeInOutTime;
 
-        this.Window.Update();
-
-        if (!this.Window.DrawConditions())
+        if (!this.UpdateAndCheckConditions())
         {
             this.Window.IsFocused = false;
             this.Window.IsHovered = false;
@@ -196,10 +197,15 @@ public class WindowHost
 
         this.PreHandlePreset(persistence);
 
-        if (this.internalLastIsOpen != this.Window.IsOpen && this.Window.IsOpen)
+        var opening = this.internalLastIsOpen != this.Window.IsOpen && this.Window.IsOpen;
+        var timeOpening = opening && FrameTimingDetail.Enabled(DetailGroup.Plugins);
+        if (opening)
         {
             this.internalLastIsOpen = this.Window.IsOpen;
-            this.Window.OnOpen();
+            if (timeOpening)
+                this.TimeOpeningStage(CallbackPhase.WindowOnOpen, static window => window.OnOpen());
+            else
+                this.Window.OnOpen();
 
             if (internalDrawParams.Flags.HasFlag(WindowDrawFlags.UseSoundEffects) && !this.Window.DisableWindowSounds)
             {
@@ -219,7 +225,11 @@ public class WindowHost
                 this.didPushInternalAlpha = true;
             }
 
-            this.Window.PreDraw();
+            if (timeOpening)
+                this.TimeOpeningStage(CallbackPhase.WindowPreDraw, static window => window.PreDraw());
+            else
+                this.Window.PreDraw();
+
             this.ApplyConditionals();
         }
         else
@@ -355,7 +365,13 @@ public class WindowHost
                 // Draw the actual window contents
                 try
                 {
-                    this.Window.Draw();
+                    // A collapsed window can reach OnOpen before ImGui admits the first Draw.
+                    var timeDraw = this.firstDrawPending && FrameTimingDetail.Enabled(DetailGroup.Plugins);
+                    this.firstDrawPending = false;
+                    if (timeDraw)
+                        this.TimeOpeningStage(CallbackPhase.WindowFirstDraw, static window => window.Draw());
+                    else
+                        this.Window.Draw();
                 }
                 catch (Exception ex)
                 {
@@ -611,13 +627,44 @@ public class WindowHost
                 this.didPushInternalAlpha = false;
             }
 
-            this.Window.PostDraw();
+            if (timeOpening)
+                this.TimeOpeningStage(CallbackPhase.WindowPostDraw, static window => window.PostDraw());
+            else
+                this.Window.PostDraw();
         }
 
         this.PostHandlePreset(persistence);
 
         if (hasNamespace)
             ImGui.PopID();
+    }
+
+    private bool UpdateAndCheckConditions()
+    {
+        // A suppressed window can stay open for many frames without reaching OnOpen.
+        // Observe only its first attempt, then wait for the actual opening callbacks.
+        if (this.internalLastIsOpen || this.firstDrawPending)
+        {
+            this.Window.Update();
+            return this.Window.DrawConditions();
+        }
+
+        this.firstDrawPending = true;
+        using var update = FrameTimingDetail.BeginStage(CallbackPhase.WindowUpdate);
+        this.Window.Update();
+        update.End();
+
+        using var conditions = FrameTimingDetail.BeginStage(CallbackPhase.WindowConditions);
+        var draw = this.Window.DrawConditions();
+        conditions.End(draw ? DetailResult.Completed : DetailResult.Suppressed);
+        return draw;
+    }
+
+    private void TimeOpeningStage(CallbackPhase phase, Action<IWindow> invoke)
+    {
+        using var stage = FrameTimingDetail.BeginStage(phase);
+        invoke(this.Window);
+        stage.End();
     }
 
     private unsafe void ApplyConditionals()

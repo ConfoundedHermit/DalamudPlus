@@ -16,6 +16,25 @@ public sealed class FrameTimingDetailFileTests : IDisposable
     private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("dalamud-timing-detail-");
 
     [Fact]
+    public void RecordCopiesAndStandardFilesOmitLocalCallbackEvidence()
+    {
+        var capture = Capture([Parent(), Child()]) with
+        {
+            SlowCallbacks = new(
+                [new(30, 0, 30, 0, 1010, 1500, new("LocalOnly", 177), 2, CallbackPhase.OpenMain, DetailResult.Failed)],
+                1, 0, 0),
+        };
+        var copy = capture with { };
+        Assert.Null(copy.SlowCallbacks);
+        Assert.Same(capture.Details, copy.Details);
+        Assert.Same(capture.Summary, copy.Summary);
+        var path = this.Write(capture);
+        Assert.Equal(File.ReadAllBytes(this.Write(copy)), File.ReadAllBytes(path));
+        Assert.Null(FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken).Capture.SlowCallbacks);
+        Assert.NotNull(capture.SlowCallbacks);
+    }
+
+    [Fact]
     public void BlocksRetainCrossingParentsAndOwnerGenerationsWithinTheOriginalImportLimit()
     {
         // A partial block follows a full one. The open parent began in the lead-in and

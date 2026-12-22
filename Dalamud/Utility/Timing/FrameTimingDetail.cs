@@ -4,7 +4,54 @@ using System.Runtime.CompilerServices;
 namespace Dalamud.Utility.Timing;
 
 /// <summary>Locates an invocation without keeping the backing array alive during the observed work.</summary>
-internal readonly record struct DetailCursor(DetailBuffer? Buffer, long Id, int Index, long StepId = 0);
+internal readonly record struct DetailCursor(
+    DetailBuffer? Buffer, long Id, int Index, long StepId = 0, long OperationId = 0, int PluginSlot = 0);
+
+/// <summary>Tracks local nesting without inserting new parents into the persisted detail graph.</summary>
+internal readonly ref struct CallbackStage
+{
+    [ThreadStatic]
+    private static (DetailBuffer? Buffer, SlowCallbackRecord Row) current;
+
+    private readonly (DetailBuffer? Buffer, SlowCallbackRecord Row) previous;
+    private readonly long id;
+
+    internal CallbackStage(DetailBuffer buffer, scoped in SlowCallbackRecord row)
+    {
+        this.id = row.Id;
+        this.previous = current;
+        current = (buffer, row);
+    }
+
+    /// <summary>Records exceptional unwind unless the stage already ended.</summary>
+    public void Dispose() => this.End(DetailResult.Failed);
+
+    internal void End(DetailResult result = DetailResult.Completed)
+    {
+        if (this.id == 0 || current.Row.Id != this.id)
+            return;
+
+        var (buffer, row) = current;
+        current = this.previous;
+        buffer!.EndStage(row, result);
+    }
+
+    // Local and ordinary invocation IDs increase in entry order. The most recent
+    // active parent can be either kind, even when opening another plugin's UI.
+    internal static void Link(DetailBuffer buffer, ref SlowCallbackRecord row, long? windowOwnerId = null)
+    {
+        if (current.Buffer != buffer)
+            return;
+
+        ref readonly var stage = ref current.Row;
+        if (stage.Id > row.ParentId)
+            row = row with { ParentId = stage.Id };
+        if (stage.RootId < row.RootId)
+            row = row with { RootId = stage.RootId, OperationId = stage.OperationId };
+        if (stage.Id > windowOwnerId)
+            row = row with { Owner = stage.Owner, Ordinal = stage.Ordinal };
+    }
+}
 
 /// <summary>A synchronous contributor. Disposal without an explicit result records exceptional unwind.</summary>
 internal struct DetailScope(DetailCursor cursor, DetailCursor previous) : IDisposable
@@ -111,6 +158,13 @@ internal static class FrameTimingDetail
         return buffer?.Enabled(DetailGroup.Plugins) == true ? buffer.Begin(phase, ordinal: ordinal, plugin: owner) : default;
     }
 
+    /// <summary>Starts a local opening or managed tick stage only for plugin timing captures.</summary>
+    internal static CallbackStage BeginStage(CallbackPhase phase, DetailOwner owner = default, int ordinal = -1)
+    {
+        var buffer = Active;
+        return buffer?.Enabled(DetailGroup.Plugins) == true ? buffer.BeginStage(phase, owner, ordinal) : default;
+    }
+
     /// <summary>Links a main replay to its renderer entry and the snapshot under read exclusion.</summary>
     /// <param name="entry">The independently recorded renderer entry.</param>
     /// <param name="snapshot">The snapshot passed to the renderer.</param>
@@ -186,6 +240,6 @@ internal static class FrameTimingDetail
             _ => DetailPhase.None,
         };
         var link = phase is DetailPhase.FrameworkUpdate or DetailPhase.KernelPresent or DetailPhase.OverlayCallback ? operation : 0;
-        return phase != DetailPhase.None ? buffer.Begin(phase, source: source, link: link, role: role) : default;
+        return phase != DetailPhase.None ? buffer.Begin(phase, source: source, link: link, role: role, operation: operation) : default;
     }
 }

@@ -18,6 +18,349 @@ public partial class FrameTimingCaptureTests
             .Select(phase => new object[] { phase.ToString() });
 
     [Fact]
+    public async Task SlowCallbacksKeepSeparateQuotasAndLoadIdentityBeyondContributorRollover()
+    {
+        var clock = new CaptureClock();
+        var options = ManualOptions with { Details = DetailGroup.Plugins };
+        var capture = new FrameTimingActiveCapture(1, options, 2, 4, clock, slowCallbackCapacity: 1);
+        var buffer = capture.Details!;
+        var root = buffer.Begin(DetailPhase.KernelPresent, link: 701);
+        var dispatch = FrameTimingDetail.BeginPlugin(DetailPhase.PluginDraw, new("First", 17));
+        var handler = FrameTimingDetail.BeginPlugin(DetailPhase.PluginDrawHandler, new("First", 17), 5);
+        var ids = (Root: root.Id, Draw: dispatch.Id, Handler: handler.Id);
+        clock.AdvanceTo(1010);
+        using (var stage = FrameTimingDetail.BeginStage(CallbackPhase.WindowFirstDraw))
+        {
+            clock.AdvanceTo(1100);
+            stage.End(DetailResult.Failed);
+        }
+
+        clock.AdvanceTo(1200);
+        handler.End();
+        clock.AdvanceTo(1300);
+        dispatch.End();
+        root.End();
+        for (var i = 0; i < 100; i++)
+        {
+            var regular = buffer.Begin(DetailPhase.PluginUpdateHandler, ordinal: i, plugin: new("First", 18));
+            clock.AdvanceTo(1301 + i);
+            regular.End();
+        }
+
+        // Even the last named owner disappears from the ordinary export.
+        for (var i = 0; i < 20; i++)
+            buffer.Begin(DetailPhase.Step).End();
+
+        Assert.True(capture.RequestStop(1401, FrameTimingCaptureStopReason.Manual));
+        var frozen = await capture.FinalizeAsync();
+        Assert.Empty(frozen.Details!.Owners);
+        Assert.True(frozen.Details.RetainedFromTick > 1300);
+        var slow = frozen.SlowCallbacks!;
+        Assert.Equal(100, slow.Discarded);
+        Assert.Equal(0, slow.Lost);
+        Assert.Equal([CallbackPhase.PluginDraw, CallbackPhase.PluginDrawHandler, CallbackPhase.WindowFirstDraw],
+                     slow.Records.Select(r => r.Phase));
+        Assert.Equal([ids.Root, ids.Draw, ids.Handler], slow.Records.Select(r => r.ParentId));
+        Assert.Equal([300L, 200, 90], slow.Records.Select(r => r.EndTick - r.StartTick));
+        Assert.Equal(DetailResult.Failed, slow.Records[2].Result);
+        Assert.Equal(5, slow.Records[2].Ordinal);
+        Assert.All(slow.Records, r =>
+        {
+            Assert.Equal(ids.Root, r.RootId);
+            Assert.Equal(701, r.OperationId);
+            Assert.Equal(new DetailOwner("First", 17), r.Owner);
+        });
+        Assert.Null(buffer.FreezeSlowCallbacks(1000, 1401));
+    }
+
+    [Fact]
+    public async Task StandaloneStepKeepsItsSummaryOperationOnlyInLocalCallbackEvidence()
+    {
+        var clock = new CaptureClock();
+        var recorder = new FrameTimingRecorder(captureCapacity: 8, captureClock: clock);
+        Assert.True(recorder.SetEnabled(true));
+        Assert.True(recorder.TryStartCapture(ManualOptions with { Details = DetailGroup.Plugins }, out _));
+        var step = recorder.Begin(FrameTimingSpan.Step, out _);
+        FrameTimingDetail.BeginPlugin(DetailPhase.PluginDraw, new("Standalone", 20)).End();
+        step.End();
+        clock.AdvanceTo(1001);
+        Assert.True(recorder.StopCapture());
+        var frozen = await WaitForFrozenAsync(recorder);
+        var root = Assert.Single(frozen.Details!.Records, r => r.Phase == DetailPhase.Step);
+        Assert.Equal(0, root.Link);
+        var draw = Assert.Single(frozen.SlowCallbacks!.Records);
+        Assert.Equal(root.Id, draw.RootId);
+        Assert.Equal(Assert.Single(frozen.Summary.Records).OperationId, draw.OperationId);
+        Assert.True(draw.OperationId > 0);
+    }
+
+    [Theory]
+    [InlineData(5)]
+    [InlineData(200)]
+    public void ManualCutoffPreservesTheRankingBeforeAllReturnsOnTheStopTick(int innerDuration)
+    {
+        var clock = new CaptureClock();
+        var buffer = new DetailBuffer(DetailGroup.Plugins, 1, 2, clock, 2, slowCallbackCapacity: 1);
+        var early = buffer.Begin(DetailPhase.PluginDraw);
+        var id = early.Id;
+        clock.AdvanceTo(1100);
+        early.End();
+        var outer = buffer.Begin(DetailPhase.PluginDraw);
+        clock.AdvanceTo(1400 - innerDuration);
+        var inner = buffer.Begin(DetailPhase.PluginDraw);
+        clock.AdvanceTo(1400);
+        inner.End();
+        outer.End();
+        var slow = buffer.FreezeSlowCallbacks(1000, 1400)!;
+        Assert.Equal(id, Assert.Single(slow.Records).Id);
+        Assert.Equal(2, slow.Lost);
+        Assert.Equal(0, slow.Discarded);
+    }
+
+    [Theory]
+    [InlineData((int)FrameTimingCaptureStopReason.Manual)]
+    [InlineData((int)FrameTimingCaptureStopReason.Disabled)]
+    [InlineData((int)FrameTimingCaptureStopReason.Capacity)]
+    public async Task StopSampleCannotLetLaterReturnsEvictEarlierCompletions(int stopReason)
+    {
+        var reason = (FrameTimingCaptureStopReason)stopReason;
+        var clock = new CaptureClock();
+        var recorder = new FrameTimingRecorder(captureCapacity: 1, captureClock: clock);
+        Assert.True(recorder.SetEnabled(true));
+        Assert.True(recorder.TryStartCapture(ManualOptions with { Details = DetailGroup.Plugins }, out _));
+        var buffer = recorder.Details!;
+        for (var i = 0; i < SlowCallbackTable.DefaultCapacity; i++)
+            buffer.Begin(DetailPhase.PluginDraw, ordinal: i).End();
+
+        var outer = buffer.Begin(DetailPhase.PluginDraw);
+        var inner = buffer.Begin(DetailPhase.PluginDraw);
+        clock.AdvanceTo(1090);
+        void FinishLate()
+        {
+            clock.AdvanceTo(1100);
+            inner.End();
+            clock.AdvanceTo(1110);
+            outer.End();
+        }
+
+        if (reason == FrameTimingCaptureStopReason.Disabled)
+        {
+            // Disabling first samples the live session bound, then the capture cutoff.
+            CaptureClock.AfterNextTimestamp(() => CaptureClock.AfterNextTimestamp(FinishLate));
+            Assert.True(recorder.SetEnabled(false));
+        }
+        else if (reason == FrameTimingCaptureStopReason.Capacity)
+        {
+            using var point = recorder.BeginCapturePoint();
+            CaptureClock.AfterNextTimestamp(FinishLate);
+            Assert.True(point.Record(FrameTimingSpan.CaptureMonitorActivity, observedTick: 1080));
+        }
+        else
+        {
+            CaptureClock.AfterNextTimestamp(FinishLate);
+            Assert.True(recorder.StopCapture());
+        }
+
+        var capture = await WaitForFrozenAsync(recorder);
+        Assert.Equal(reason, capture.StopReason);
+        Assert.Equal(1090, capture.Summary.CutoffTick);
+        var slow = capture.SlowCallbacks!;
+        Assert.Equal(Enumerable.Range(0, slow.CapacityPerGroup), slow.Records.Select(r => r.Ordinal));
+        Assert.Equal(0, slow.Discarded);
+        Assert.Equal(2, slow.Lost);
+    }
+
+    [Fact]
+    public void EarlierReturnPublishedAfterTheLatestTickParticipatesInBothRankings()
+    {
+        var table = new SlowCallbackTable(2);
+        var row = new SlowCallbackRecord(1, 0, 1, 0, 1000, 1010, default, 0, CallbackPhase.PluginDraw, DetailResult.Completed);
+        table.Start();
+        table.Offer(row);
+        table.Start();
+        table.Offer(row with { Id = 2, EndTick = 1200 });
+        table.Start();
+        table.Offer(row with { Id = 3, EndTick = 1100 });
+        var before = table.Freeze(1000, 1200);
+        Assert.Equal([3L, 1], before.Records.Select(r => r.Id));
+        Assert.Equal(1, before.Lost);
+        Assert.Equal(0, before.Discarded);
+        var all = table.Freeze(1000, 1201);
+        Assert.Equal([2L, 3], all.Records.Select(r => r.Id));
+        Assert.Equal(0, all.Lost);
+        Assert.Equal(1, all.Discarded);
+    }
+
+    [Fact]
+    public void RepeatedCallbackReplacementsAllocateNoManagedStorageAfterWarmup()
+    {
+        var clock = new CaptureClock();
+        var buffer = new DetailBuffer(DetailGroup.Plugins, 1, 2, clock, 8);
+        for (var i = 1; i <= 64; i++)
+            Draw(i);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 65; i <= 1088; i++)
+            Draw(i);
+
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        var slow = buffer.FreezeSlowCallbacks(1000, clock.GetTimestamp() + 1)!;
+        Assert.Equal(0, slow.Lost);
+        Assert.Equal(2 * (1088 - slow.CapacityPerGroup), slow.Discarded);
+        Assert.Equal(1088, slow.Records[0].EndTick - slow.Records[0].StartTick);
+
+        void Draw(int elapsed)
+        {
+            var handler = buffer.Begin(DetailPhase.PluginDrawHandler, plugin: new("Fixture", 5));
+            using var stage = FrameTimingDetail.BeginStage(CallbackPhase.WindowFirstDraw);
+            clock.AdvanceTo(clock.GetTimestamp() + elapsed);
+            stage.End();
+            handler.End();
+        }
+    }
+
+    [Fact]
+    public void AbandonAndShutdownDropSlowCallbackStorageWithAnOpeningStillActive()
+    {
+        var clock = new CaptureClock();
+        var options = ManualOptions with { Details = DetailGroup.Plugins };
+        var abandoned = new FrameTimingActiveCapture(1, options, 2, 4, clock);
+        var before = abandoned.Details!;
+        abandoned.Abandon();
+        Assert.Null(before.FreezeSlowCallbacks(1000, 1100));
+
+        var recorder = new FrameTimingRecorder(captureCapacity: 8, captureClock: clock);
+        Assert.True(recorder.SetEnabled(true));
+        Assert.True(recorder.TryStartCapture(options, out _));
+        var buffer = recorder.Details!;
+        using (var stage = buffer.BeginStage(CallbackPhase.OpenMain, new("Closing", 23), 0))
+        {
+            Assert.False(buffer.HasWriters);
+            clock.AdvanceTo(1050);
+            recorder.Shutdown();
+            Assert.True(SpinWait.SpinUntil(() => recorder.CaptureStatus is null, Timeout));
+            Assert.Null(buffer.FreezeSlowCallbacks(1000, 1050));
+            stage.End();
+        }
+
+        Assert.Null(recorder.CaptureError);
+        Assert.Null(recorder.FrozenCapture);
+    }
+
+    [Fact]
+    public void SameTickCallbacksFillEverySlotBeforeRankDiscardsBegin()
+    {
+        var clock = new CaptureClock();
+        var buffer = new DetailBuffer(DetailGroup.Plugins, 1, 2, clock, 4, slowCallbackCapacity: 3);
+        for (var i = 0; i < 4; i++)
+            buffer.Begin(DetailPhase.PluginUpdateHandler, ordinal: i).End();
+
+        var slow = buffer.FreezeSlowCallbacks(1000, 1001)!;
+        Assert.Equal([0, 1, 2], slow.Records.Select(row => row.Ordinal));
+        Assert.Equal(1, slow.Discarded);
+        Assert.Equal(0, slow.Lost);
+    }
+
+    [Fact]
+    public void TiedCompletionsPreferTheEarlierStartThenTheEarlierInvocation()
+    {
+        var clock = new CaptureClock();
+        var buffer = new DetailBuffer(DetailGroup.Plugins, 1, 2, clock, 4, slowCallbackCapacity: 1);
+        buffer.Begin(DetailPhase.PluginUpdateHandler).End();
+        var earlier = buffer.Begin(DetailPhase.PluginDrawHandler);
+        var id = earlier.Id;
+        var nested = buffer.Begin(DetailPhase.PluginUpdateHandler);
+        clock.AdvanceTo(1100);
+        nested.End();
+        earlier.End();
+        var later = buffer.Begin(DetailPhase.PluginDrawHandler);
+        clock.AdvanceTo(1200);
+        later.End();
+        var slow = buffer.FreezeSlowCallbacks(1000, 1201)!;
+        var row = Assert.Single(slow.Records);
+        Assert.Equal(id, row.Id);
+        Assert.Equal(0, row.ParentId);
+        Assert.Equal(0, row.OperationId);
+        Assert.Equal(0, row.Owner.Generation);
+        Assert.Equal(3, slow.Discarded);
+        Assert.Equal(0, slow.Lost);
+    }
+
+    [Fact]
+    public void SlowCallbackSealKeepsPublishedSlotsDuringContentionWithoutWaiting()
+    {
+        var table = new SlowCallbackTable(1);
+        var row = new SlowCallbackRecord(1, 0, 1, 0, 1000, 1020, default, 1, CallbackPhase.PluginDrawHandler, DetailResult.Completed);
+        table.Start();
+        table.Offer(row);
+        table.Start();
+        Assert.True(table.Handlers.TryReserve(out var reserved));
+        table.Start();
+        table.Offer(row with { Id = 2, EndTick = 1030 });
+        var frozen = table.Freeze(1000, 1100);
+        Assert.Equal(row, Assert.Single(frozen.Records));
+        Assert.Equal(2, frozen.Lost);
+        Assert.Equal(0, frozen.Discarded);
+        table.Handlers.Publish(reserved, row with { Id = 3, EndTick = 1040 });
+        Assert.Equal(row, Assert.Single(table.Freeze(1000, 1100).Records));
+    }
+
+    [Fact]
+    public void SlowCallbackStagesRespectLeadInCutoffAndReplacement()
+    {
+        var clock = new CaptureClock();
+        var buffer = new DetailBuffer(DetailGroup.Plugins, 1, 2, clock, 8);
+        buffer.SetBounds(1100, 1500);
+        using var root = buffer.Begin(DetailPhase.FrameworkUpdate, link: 17);
+        var carry = FrameTimingDetail.BeginPlugin(DetailPhase.PluginUpdateHandler, new("Carry", 1));
+        using var opening = FrameTimingDetail.BeginStage(CallbackPhase.OpenMain, new("Carry", 1));
+        clock.AdvanceTo(1100);
+        opening.End();
+        carry.End();
+        using var config = FrameTimingDetail.BeginStage(CallbackPhase.Configuration);
+        clock.AdvanceTo(1101);
+        config.End();
+        using var stalled = FrameTimingDetail.BeginStage(CallbackPhase.Scheduler);
+        var update = FrameTimingDetail.BeginPlugin(DetailPhase.PluginUpdateHandler, new("Exit", 2));
+        clock.AdvanceTo(1200);
+        update.End();
+        buffer.Seal();
+        var slow = buffer.FreezeSlowCallbacks(1100, 1200)!;
+        Assert.Equal(CallbackPhase.Configuration, Assert.Single(slow.Records).Phase);
+        Assert.Equal(2, slow.Lost);
+        var next = new DetailBuffer(DetailGroup.Plugins, 2, 3, clock, 8);
+        stalled.End();
+        using var nextRoot = next.Begin(DetailPhase.Step);
+        FrameTimingDetail.BeginStage(CallbackPhase.Scheduler).End();
+        var later = Assert.Single(next.FreezeSlowCallbacks(1200, 1201)!.Records);
+        Assert.Equal(nextRoot.Id, later.ParentId);
+        Assert.Equal(0, later.OperationId);
+        Assert.Single(slow.Records);
+    }
+
+    [Fact]
+    public void StageClockErrorsAndSaturationCannotSuppressContributorReturns()
+    {
+        var clock = new CaptureClock();
+        var buffer = new DetailBuffer(DetailGroup.Plugins, 1, 2, clock, 1);
+        var draw = buffer.Begin(DetailPhase.PluginDraw);
+        CaptureClock.BeforeNextTimestamp(() => throw new InvalidOperationException());
+        FrameTimingDetail.BeginStage(CallbackPhase.OpenMain).End();
+        using var stage = FrameTimingDetail.BeginStage(CallbackPhase.WindowFirstDraw);
+        CaptureClock.BeforeNextTimestamp(() => throw new InvalidOperationException());
+        stage.End();
+        Assert.Equal(0, FrameTimingDetail.BeginPlugin(DetailPhase.PluginDrawHandler, default).Id);
+        draw.End();
+
+        var slow = buffer.FreezeSlowCallbacks(1000, 1001)!;
+        Assert.Equal(3, slow.Lost);
+        Assert.Equal(CallbackPhase.PluginDraw, Assert.Single(slow.Records).Phase);
+        var details = buffer.Freeze(1000, 1001);
+        Assert.Equal(DetailResult.Completed, Assert.Single(details.Records).Result);
+        Assert.Equal(1, details.Dropped);
+    }
+
+    [Fact]
     public async Task ContributorDistributionsSeparateDrawingFromCorrelationAndObservation()
     {
         var clock = new CaptureClock();
@@ -331,6 +674,8 @@ public partial class FrameTimingCaptureTests
             var frozen = await WaitForFrozenAsync(recorder);
             Assert.True(frozen.Summary.CompletionReadValidated);
             Assert.Equal(1, frozen.DetailView!.Pending);
+            Assert.Empty(frozen.SlowCallbacks!.Records);
+            Assert.Equal(1, frozen.SlowCallbacks.Lost);
             Assert.Contains(frozen.DetailView.Progress, row => row.Phase == DetailPhase.PluginUpdateHandler && row.EndTick == 0);
             Assert.False(recorder.TryStartCapture(ManualOptions, out _));
         }

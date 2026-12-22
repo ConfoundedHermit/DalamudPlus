@@ -223,13 +223,87 @@ internal sealed partial class FrameTimingMonitorWindow
         }, -1f);
     }
 
-    private static string OwnerLabel(FrameTimingDetailProjection data, int owner) => owner switch
+    private static void DrawSlowCallbacks(FrameTimingFrozenCapture capture)
+    {
+        if (capture.SlowCallbacks is not { } callbacks)
+        {
+            ImGui.TextDisabled((capture.Options.Details & DetailGroup.Plugins) == 0
+                                   ? "Slow callbacks disabled. Select Plugin Draw and Update for the next capture."u8
+                                   : "Slow callbacks unavailable for this capture."u8);
+            return;
+        }
+
+        if (callbacks.Records.IsEmpty)
+            ImGui.TextDisabled("Slow callbacks · No completed callbacks retained."u8);
+        else if (!ImGui.CollapsingHeader("Frozen capture · Slow callbacks"u8))
+            return;
+
+        ImGui.TextWrapped($"Local only · Up to {callbacks.CapacityPerGroup} calls per group, longest first (Draw dispatch, handlers, opening and framework stages).");
+        ImGui.TextWrapped($"Discarded by rank {callbacks.Discarded:N0} · Lost observations {callbacks.Lost:N0} (includes unfinished calls and contention)");
+        if (!callbacks.Records.IsEmpty)
+            DrawSlowCallbackTable(callbacks, capture.Summary);
+    }
+
+    private static void DrawSlowCallbackTable(SlowCallbackSummary callbacks, FrameTimingSummary summary)
+    {
+        ImGui.TextWrapped("Start is relative to capture start. Inclusive times overlap because they include nested calls. Handler numbers start at zero. A dash means unavailable."u8);
+        using var table = ImRaii.Table(
+            "Slow callbacks"u8, 6, TableFlags | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
+            new Vector2(0, (2 + (2 * Math.Min(callbacks.Records.Length, 6))) * ImGui.GetTextLineHeightWithSpacing()),
+            Math.Max(ImGui.GetContentRegionAvail().X, 74 * ImGui.GetFontSize()));
+        if (!table)
+            return;
+
+        ImGui.TableSetupScrollFreeze(1, 1);
+        ImGui.TableSetupColumn("Phase / outcome"u8);
+        ImGui.TableSetupColumn("Inclusive / start (ms)"u8);
+        ImGui.TableSetupColumn("Plugin / load"u8, ImGuiTableColumnFlags.WidthFixed, 14 * ImGui.GetFontSize());
+        ImGui.TableSetupColumn("Handler"u8);
+        ImGui.TableSetupColumn("Invocation / parent"u8);
+        ImGui.TableSetupColumn("Root / Summary"u8);
+        ImGui.TableHeadersRow();
+        var scale = 1000d / summary.ClockFrequency;
+        var start = summary.RetainedFromTick;
+        ImGuiClip.ClippedDraw(callbacks.Records, row =>
+        {
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.Phase.ToString());
+            ImGui.TextUnformatted(row.Result.ToString());
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"{(row.EndTick - row.StartTick) * scale:G6} ms");
+            ImGui.TextUnformatted($"+{(row.StartTick - start) * scale:F3} ms");
+            ImGui.TableNextColumn();
+            var label = OwnerLabel(row.Owner);
+            ImGui.TextUnformatted(label);
+            if (ImGui.IsItemHovered())
+            {
+                using var tooltip = ImRaii.Tooltip();
+                ImGui.TextUnformatted(label);
+            }
+
+            ImGui.TextUnformatted(row.Owner.Generation > 0 ? $"Load {row.Owner.Generation}" : "—");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.Ordinal >= 0 ? $"#{row.Ordinal}" : "—");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"#{row.Id}");
+            ImGui.TextUnformatted(row.ParentId == 0 ? "—" : $"Parent #{row.ParentId}");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.RootId == 0 ? "—" : $"Root #{row.RootId}");
+            ImGui.TextUnformatted(row.OperationId == 0 ? "—" : $"Summary #{row.OperationId}");
+        }, -1f);
+    }
+
+    private static string OwnerLabel(FrameTimingDetailProjection data, int owner) =>
+        OwnerLabel(owner > 0 ? data.Owners[owner - 1] : new(string.Empty, owner));
+
+    private static string OwnerLabel(DetailOwner owner) => owner.Generation switch
     {
         -3 => "Unloaded",
         -2 => "Unmapped",
         -1 => "Ambiguous",
         0 => "Unknown",
-        _ => data.Owners[owner - 1].Label.Replace('\r', ' ').Replace('\n', ' '),
+        _ => owner.Label.Replace('\r', ' ').Replace('\n', ' '),
     };
 
     private void DrawContributorSelection()
@@ -278,6 +352,9 @@ internal sealed partial class FrameTimingMonitorWindow
         using (ImRaii.Disabled((this.captureDetails & ~DetailGroup.Construction) != 0))
             Toggle("Construction and replay"u8, DetailGroup.Construction);
         Toggle("Plugin Draw and Update"u8, DetailGroup.Plugins);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Keeps slow callbacks, window opening stages and framework work in the local frozen capture."u8);
+
         Toggle("Renderer and callbacks"u8, DetailGroup.Renderer);
         Toggle("Synchronization"u8, DetailGroup.Synchronization);
         Toggle("Queue latency"u8, DetailGroup.Queue);

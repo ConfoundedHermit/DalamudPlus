@@ -342,6 +342,12 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                     using var completed = FrameTimingDetail.BeginPlugin(DetailPhase.PluginUpdateHandler, new("Test plugin", 1), ordinal: 0);
                     clock.Advance(TimeSpan.FromMilliseconds(1));
                     completed.End();
+                    using (var open = FrameTimingDetail.BeginStage(CallbackPhase.OpenConfig, new("Local plugin", 21), ordinal: 5))
+                    {
+                        clock.Advance(TimeSpan.FromMilliseconds(25));
+                        open.End(DetailResult.Failed);
+                    }
+
                     using var child = FrameTimingDetail.BeginPlugin(DetailPhase.PluginUpdateHandler, new("Test plugin", 1));
                     clock.Advance(TimeSpan.FromSeconds(1));
                     fixture.Controller.StopCapture();
@@ -363,6 +369,26 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                     Assert.Same(view, fixture.Controller.FrozenCapture!.DetailView);
 
                     fixture.ClickControl("Frozen capture · Contributor evidence");
+                    fixture.ClickControl("Frozen capture · Slow callbacks");
+                    var local = fixture.LoggedFrame();
+                    Assert.Contains("Local only", local);
+                    Assert.Contains("Discarded by rank 0", local);
+                    Assert.Contains("Lost observations 1", local);
+                    Assert.Contains("Inclusive / start (ms)", local);
+                    Assert.Contains("OpenConfig", local);
+                    Assert.Contains("Failed", local);
+                    Assert.Contains("Local plugin", local);
+                    Assert.Contains("Load 21", local);
+                    Assert.Contains("#5", local);
+                    Assert.Contains("25 ms", local);
+                    Assert.Contains($"+{1001d:F3} ms", local);
+                    Assert.Contains($"Parent #{view.Progress[0].Id}", local);
+                    Assert.Contains($"Root #{view.Progress[0].Id}", local);
+                    Assert.Contains($"Summary #{view.Progress[0].Link}", local);
+                    fixture.ClickControl("Compare##FrameTimingView");
+                    Assert.DoesNotContain("Local plugin", fixture.LoggedFrame());
+                    fixture.ClickControl("Charts##FrameTimingView");
+                    fixture.ClickControl("Frozen capture · Slow callbacks");
                     var path = Path.Combine(Path.GetTempPath(), $"dalamud-plugins-{Guid.NewGuid():N}.frametime");
                     try
                     {
@@ -381,6 +407,8 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                         Assert.Contains("Sanitized v1", shared);
                         Assert.Contains("Review the plugin names", shared);
                         Assert.Contains("Test plugin", shared);
+                        Assert.Contains("Slow callbacks are unavailable in saved captures", shared);
+                        Assert.DoesNotContain("Local plugin", shared);
                     }
                     finally
                     {
@@ -391,6 +419,32 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                 {
                     update.End();
                 }
+            },
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task PluginTimingWithNoCompletionsShowsAnEmptyLocalReview()
+    {
+        await Task.Factory.StartNew(
+            () =>
+            {
+                var clock = new ManualClock();
+                clock.AdvanceRefreshInterval();
+                using var fixture = new NativeFixture(captureClock: clock);
+                Assert.True(fixture.Recorder.SetEnabled(true));
+                fixture.Controller.StartCapture(TimeSpan.Zero, null, 60, new("", "", false), details: DetailGroup.Plugins);
+                fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
+                Assert.Null(fixture.Controller.CaptureError);
+                clock.AdvanceRefreshInterval();
+                fixture.Controller.StopCapture();
+                fixture.FrameUntil(() => fixture.Controller.FrozenCapture is not null);
+                fixture.ClickControl("Captures###FrameTimingCaptures");
+                var report = fixture.LoggedFrame();
+                Assert.Contains("No completed callbacks retained", report);
+                Assert.DoesNotContain("Slow callbacks disabled", report);
             },
             TestContext.Current.CancellationToken,
             TaskCreationOptions.LongRunning,
@@ -450,6 +504,7 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                 Assert.Contains("CustomCallback", report);
                 Assert.Contains("CaptureWhole", report);
                 Assert.Contains("Result / GPU ms", report);
+                Assert.Contains("Slow callbacks disabled", report);
                 Assert.Same(frozen, fixture.Controller.FrozenCapture);
             },
             TestContext.Current.CancellationToken,

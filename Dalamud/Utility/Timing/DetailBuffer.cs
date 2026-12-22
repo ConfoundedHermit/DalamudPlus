@@ -11,7 +11,7 @@ namespace Dalamud.Utility.Timing;
 /// </summary>
 internal sealed class DetailBuffer(
     DetailGroup groups, long captureId, long sessionId, TimeProvider clock, int capacity, DetailBuffer.OwnerTable? owners = null,
-    bool gpuTiming = false)
+    bool gpuTiming = false, int slowCallbackCapacity = SlowCallbackTable.DefaultCapacity)
 {
     /// <summary>The maximum number of invocation slots per capture.</summary>
     internal const int Capacity = 640 * 1024;
@@ -23,6 +23,7 @@ internal sealed class DetailBuffer(
     private const long Returning = 1L << 62;
     private static long nextId;
     private readonly OwnerTable? owners = owners ?? ((groups & DetailGroup.Plugins) == 0 ? null : new());
+    private SlowCallbackTable? callbacks = (groups & DetailGroup.Plugins) == 0 ? null : new(slowCallbackCapacity);
     private Slot[]? slots = new Slot[capacity];
     private long start;
     private long deadline = long.MaxValue;
@@ -89,11 +90,12 @@ internal sealed class DetailBuffer(
     /// <param name="plugin">The plugin load to resolve in the capture's owner table.</param>
     /// <param name="snapshot">The snapshot being replayed, if any.</param>
     /// <param name="role">The callback's role at admission, inherited together with its source.</param>
+    /// <param name="operation">The Summary operation when this is a root without a persisted link.</param>
     /// <returns>A scope for reporting the return, or an inactive scope if entry failed.</returns>
     internal DetailScope Begin(
         DetailPhase phase, DetailPass pass = default, int ordinal = -1, int layer = -1, uint target = 0,
         long link = 0, FrameTimingSource source = default, bool detached = false,
-        DetailOwner plugin = default, FrameTimingSnapshot snapshot = default, FrameTimingRole role = default)
+        DetailOwner plugin = default, FrameTimingSnapshot snapshot = default, FrameTimingRole role = default, long operation = 0)
     {
         if (!this.TryPin(out var storage))
             return default;
@@ -101,7 +103,13 @@ internal sealed class DetailBuffer(
         try
         {
             var tick = clock.GetTimestamp();
-            if (tick >= this.deadline || !this.TryReserve(storage, out var index))
+            if (tick >= this.deadline)
+                return default;
+
+            var isPlugin = phase is DetailPhase.PluginDraw or DetailPhase.PluginDrawHandler or DetailPhase.PluginUpdateHandler;
+            if (isPlugin && tick >= this.start)
+                this.callbacks?.Start();
+            if (!this.TryReserve(storage, out var index))
                 return default;
 
             var parent = FrameTimingDetail.Parent(this);
@@ -131,7 +139,13 @@ internal sealed class DetailBuffer(
             slot.PublishedSnapshot = 0;
             Volatile.Write(ref slot.State, id);
             var step = phase == DetailPhase.Step ? id : nested && phase != DetailPhase.MainReplay ? parent.StepId : 0;
-            return FrameTimingDetail.Push(new(this, id, index, step), detached);
+            if (nested)
+                operation = parent.OperationId;
+            else if (phase is DetailPhase.FrameworkUpdate or DetailPhase.KernelPresent or DetailPhase.OverlayCallback or DetailPhase.MainReplay)
+                operation = link;
+
+            var pluginSlot = isPlugin ? index + 1 : nested ? parent.PluginSlot : 0;
+            return FrameTimingDetail.Push(new(this, id, index, step, operation, pluginSlot), detached);
         }
         catch (Exception)
         {
@@ -142,6 +156,73 @@ internal sealed class DetailBuffer(
         finally
         {
             Interlocked.Decrement(ref this.writers);
+        }
+    }
+
+    /// <summary>Captures ancestry at entry without reserving or evicting a contributor slot.</summary>
+    internal CallbackStage BeginStage(CallbackPhase phase, DetailOwner owner, int ordinal)
+    {
+        if (Volatile.Read(ref this.callbacks) is not { } table)
+            return default;
+
+        long tick;
+        try
+        {
+            tick = clock.GetTimestamp();
+        }
+        catch (Exception)
+        {
+            table.Start();
+            return default;
+        }
+
+        if (tick < this.start || tick >= this.deadline || !this.TryPin(out var storage))
+            return default;
+
+        try
+        {
+            table.Start();
+            var id = Interlocked.Increment(ref nextId);
+            var parent = FrameTimingDetail.Parent(this);
+            var root = parent.Id == 0 ? id : storage[parent.Index].Entry.RootId;
+            long? windowOwnerId = null;
+            if (phase is >= CallbackPhase.WindowUpdate and <= CallbackPhase.WindowPostDraw)
+            {
+                windowOwnerId = 0;
+                if (parent.PluginSlot != 0)
+                {
+                    ref readonly var plugin = ref storage[parent.PluginSlot - 1].Entry;
+                    windowOwnerId = plugin.Id;
+                    owner = this.owners!.Get(plugin.Owner);
+                    ordinal = plugin.Ordinal;
+                }
+            }
+
+            var row = new SlowCallbackRecord(id, parent.Id, root, parent.OperationId, tick, 0, owner, ordinal, phase, DetailResult.Unknown);
+            CallbackStage.Link(this, ref row, windowOwnerId);
+            return new(this, row);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref this.writers);
+        }
+    }
+
+    /// <summary>Observes the return only in the buffer that admitted this stage.</summary>
+    internal void EndStage(in SlowCallbackRecord row, DetailResult result)
+    {
+        if (Volatile.Read(ref this.callbacks) is not { } table || !this.Enabled(DetailGroup.Plugins))
+            return;
+
+        try
+        {
+            var tick = clock.GetTimestamp();
+            if (tick >= row.StartTick && tick < this.deadline && result != DetailResult.Unknown)
+                table.Offer(row with { EndTick = tick, Result = result });
+        }
+        catch (Exception)
+        {
+            // The unmatched start counts as lost. Never replace the callback's own result.
         }
     }
 
@@ -189,10 +270,14 @@ internal sealed class DetailBuffer(
         }
     }
 
+    /// <summary>Protects the local rankings before sampling a stop that can be preempted.</summary>
+    internal void SealSlowCallbacks() => Volatile.Read(ref this.callbacks)?.Seal();
+
     /// <summary>Closes admission without waiting for active writers.</summary>
     internal void Seal()
     {
         Interlocked.Or(ref this.writers, int.MinValue);
+        this.SealSlowCallbacks();
         this.Gpu?.Seal();
     }
 
@@ -201,8 +286,13 @@ internal sealed class DetailBuffer(
     {
         this.Seal();
         this.Gpu?.Discard();
+        Interlocked.Exchange(ref this.callbacks, null);
         Interlocked.Exchange(ref this.slots, null);
     }
+
+    /// <summary>Detaches local evidence independently of the surviving contributor window.</summary>
+    internal SlowCallbackSummary? FreezeSlowCallbacks(long startTick, long cutoff) =>
+        Interlocked.Exchange(ref this.callbacks, null)?.Freeze(startTick, cutoff);
 
     /// <summary>Detaches the slots and copies the evidence visible at cutoff, including open operations.</summary>
     /// <param name="startTick">The inclusive start of the measured range.</param>
@@ -318,11 +408,38 @@ internal sealed class DetailBuffer(
             }
 
             slot.Return = new(tick, Environment.CurrentManagedThreadId, result, value, count);
+            if (cursor.PluginSlot == cursor.Index + 1 && slot.Entry.StartTick >= this.start &&
+                result != DetailResult.Unknown && Volatile.Read(ref this.callbacks) is { } table)
+            {
+                this.OfferCallback(table, slot.Entry, cursor.OperationId, tick, result);
+            }
+
             Volatile.Write(ref slot.State, -cursor.Id);
         }
         catch (Exception)
         {
             Interlocked.Increment(ref this.uncertain);
+        }
+    }
+
+    private void OfferCallback(SlowCallbackTable table, in DetailRecord entry, long operation, long tick, DetailResult result)
+    {
+        try
+        {
+            var phase = entry.Phase switch
+            {
+                DetailPhase.PluginDraw => CallbackPhase.PluginDraw,
+                DetailPhase.PluginDrawHandler => CallbackPhase.PluginDrawHandler,
+                _ => CallbackPhase.PluginUpdateHandler,
+            };
+            var row = new SlowCallbackRecord(entry.Id, entry.ParentId, entry.RootId, operation, entry.StartTick, tick,
+                                             this.owners!.Get(entry.Owner), entry.Ordinal, phase, result);
+            CallbackStage.Link(this, ref row);
+            table.Offer(row);
+        }
+        catch (Exception)
+        {
+            // A lost local observation must never suppress the ordinary contributor return.
         }
     }
 
@@ -419,6 +536,11 @@ internal sealed class DetailBuffer(
         private readonly long[] generations = new long[MaxOwners];
         private readonly string?[] labels = new string?[MaxOwners];
         private readonly int[] cache = new int[MaxOwners];
+
+        /// <summary>Copies an already resolved load or its explicit attribution status.</summary>
+        internal DetailOwner Get(int owner) => owner > 0
+            ? new(this.labels[owner - 1]!, this.generations[owner - 1])
+            : new(string.Empty, owner);
 
         /// <summary>Resolves a precomputed owner, using a bounded scan only on a cache miss.</summary>
         /// <param name="owner">The registration observed at dispatch.</param>

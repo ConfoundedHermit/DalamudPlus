@@ -1031,6 +1031,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
 
         DrawRecovery("Saved capture", capture.Metadata.Recovery);
         DrawContributors("Saved capture", capture.Metadata.Details, capture.Metadata.Gpu);
+        ImGui.TextDisabled("Slow callbacks are unavailable in saved captures."u8);
         ImGui.Separator();
         ImGui.TextWrapped("Matched main delivery includes contention and excludes observation, foreign targets and repeats. Trailing gaps stop at deactivation or cutoff. Displayed pacing is unavailable."u8);
         foreach (var row in capture.Cadence)
@@ -1635,6 +1636,9 @@ internal sealed partial class FrameTimingMonitorWindow : Window
 
         DrawRecovery("Frozen capture", capture.Recovery);
         DrawContributors("Frozen capture", capture.DetailView, capture.Gpu);
+        if (this.view == MonitorView.Charts)
+            DrawSlowCallbacks(capture);
+
         if (ImGui.Checkbox("Show frozen capture in charts"u8, ref this.showFrozenCapture))
             this.ClearSelection();
 

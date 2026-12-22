@@ -13,10 +13,12 @@ internal sealed class PluginAssociationTables(PluginAssociationTables.Keys keys)
     private int[]? updates;
     private int[]? matches;
 
-    // While the worker is busy, the owner has a separate instance. Only populate the
-    // lookups the visible rows actually need, at most once for this revision.
+    /// <summary>Gets the number of passes used to populate lookups for this revision.</summary>
+    /// <remarks>The owner uses a separate instance while the worker is busy, building each lookup once as visible rows need it.</remarks>
     internal int LookupPasses { get; private set; }
 
+    /// <summary>Prepares all lookups for the captured catalog.</summary>
+    /// <param name="token">Cancellation checked between passes.</param>
     internal void Build(CancellationToken token)
     {
         if (token.IsCancellationRequested)
@@ -44,6 +46,9 @@ internal sealed class PluginAssociationTables(PluginAssociationTables.Keys keys)
             this.BuildUpdates();
     }
 
+    /// <summary>Matches a manifest to an installed plugin, checking the source for third-party manifests.</summary>
+    /// <param name="position">The manifest's position in the available catalog.</param>
+    /// <returns>The first matching non-development plugin's position, or -1.</returns>
     internal int FindLocal(int position)
     {
         if (this.matches != null)
@@ -54,24 +59,37 @@ internal sealed class PluginAssociationTables(PluginAssociationTables.Keys keys)
         return this.locals!.GetValueOrDefault((remote.Name, remote.IsThirdParty, remote.IsThirdParty ? remote.Source : null), -1);
     }
 
+    /// <summary>Looks up a manifest by name and repository.</summary>
+    /// <param name="name">The plugin's internal name.</param>
+    /// <param name="repoUrl">The manifest's repository URL.</param>
+    /// <returns>The first matching position in the available catalog, or -1.</returns>
     internal int FindRemote(string? name, string? repoUrl)
     {
         this.BuildRemotes();
         return this.remotes!.GetValueOrDefault((name, repoUrl), -1);
     }
 
+    /// <summary>Looks up an installed plugin's update.</summary>
+    /// <param name="installedId">The plugin's position in the installed catalog.</param>
+    /// <returns>The first matching position in the update list, or -1.</returns>
     internal int FindUpdate(int installedId)
     {
         this.BuildUpdates();
         return this.updates![installedId];
     }
 
+    /// <summary>Checks the testing flags for a plugin.</summary>
+    /// <param name="name">The plugin's internal name.</param>
+    /// <returns>Whether any matching manifest offers testing.</returns>
     internal bool HasTesting(string? name)
     {
         this.BuildCapabilities();
         return this.testing!.Contains(name);
     }
 
+    /// <summary>Checks the feedback flags for a plugin.</summary>
+    /// <param name="name">The plugin's internal name.</param>
+    /// <returns>Whether any matching manifest accepts feedback.</returns>
     internal bool AcceptsFeedback(string? name)
     {
         this.BuildCapabilities();
@@ -144,10 +162,13 @@ internal sealed class PluginAssociationTables(PluginAssociationTables.Keys keys)
         }
     }
 
+    /// <summary>Installed plugin keys used to match an available manifest.</summary>
     internal readonly record struct Local(string? Name, string? Source, bool IsDev);
 
+    /// <summary>Available manifest keys and capabilities used by the installer.</summary>
     internal readonly record struct Remote(
         string? Name, string? RepoUrl, bool IsThirdParty, string? Source, bool HasTesting, bool AcceptsFeedback);
 
+    /// <summary>Catalog keys in display order and the installed position for each update.</summary>
     internal sealed record Keys(Local[] Installed, Remote[] Available, int[] UpdateIds);
 }

@@ -173,7 +173,7 @@ public class ChangelogFilterTests : IDisposable
         Assert.Equal(State.Loading, this.Draw(null, "red", reload: reload.Task));
         Assert.Equal(State.Loading, this.Draw(entries, "red", reload: reload.Task));
         if (cancel)
-            reload.SetCanceled();
+            reload.SetCanceled(new System.Threading.CancellationToken(canceled: true));
         else
         {
             reload.SetException(new InvalidOperationException("Download failed"));

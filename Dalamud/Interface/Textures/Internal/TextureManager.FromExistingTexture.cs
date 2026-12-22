@@ -216,6 +216,35 @@ internal sealed partial class TextureManager
         }
     }
 
+    /// <summary>Checks whether copying the entire resource preserves the conversion shader's result.</summary>
+    /// <param name="args">The requested conversion.</param>
+    /// <param name="source">The retained source texture.</param>
+    /// <param name="view">The view the shader would sample.</param>
+    /// <param name="target">The independently allocated conversion target.</param>
+    /// <returns>Whether the conversion can use a direct copy.</returns>
+    internal static bool CanCopyTextureDirectly(
+        TextureModificationArgs args,
+        in D3D11_TEXTURE2D_DESC source,
+        in D3D11_SHADER_RESOURCE_VIEW_DESC view,
+        in D3D11_TEXTURE2D_DESC target)
+    {
+        return args.IsCompleteSourceCopy(source)
+               && IsSingleRgba8Image(source)
+               && view.ViewDimension == D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D
+               && view.Format == source.Format
+               && view.Texture2D.MostDetailedMip == 0
+               && view.Texture2D.MipLevels == 1
+               && IsSingleRgba8Image(target)
+               && target.Width == source.Width
+               && target.Height == source.Height
+               && target.Usage == D3D11_USAGE.D3D11_USAGE_DEFAULT;
+
+        static bool IsSingleRgba8Image(in D3D11_TEXTURE2D_DESC desc) =>
+            desc.Format == DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM
+            && desc.MipLevels == 1 && desc.ArraySize == 1
+            && desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0;
+    }
+
     /// <summary>Converts a retained source, transferring ownership to the loader even on rejection.</summary>
     /// <param name="retained">The independent source reference.</param>
     /// <param name="args">The requested conversion.</param>
@@ -237,54 +266,6 @@ internal sealed partial class TextureManager
         return loader.LoadWithHandoffAsync<IDalamudTextureWrap>(
             null, (token, completion) => this.PrepareConversion(retained, args, debugName, token, completion),
             cancellationToken, retained);
-    }
-
-    private DynamicPriorityQueueLoader.LoadResult<IDalamudTextureWrap> PrepareConversion(
-        IDalamudTextureWrap retained, TextureModificationArgs args, string? debugName, CancellationToken token, Task completion)
-    {
-        token.ThrowIfCancellationRequested();
-        args.ThrowOnInvalidValues();
-        var source = new WrapAux(retained, true);
-        try
-        {
-            CheckSampleCount(source.Desc);
-            var transfer = this.TryTransferConversion(source, args, token, completion);
-            var texture = transfer ?? this.NoThrottleCreateFromExistingTextureAsync(source, args, token);
-            return new(this.FinishConversionAsync(source, args, debugName, token, texture), transfer != null);
-        }
-        catch
-        {
-            source.Dispose();
-            throw;
-        }
-    }
-
-    private async Task<IDalamudTextureWrap> FinishConversionAsync(
-        WrapAux source, TextureModificationArgs args, string? debugName, CancellationToken token, Task<ComPtr<ID3D11Texture2D>> texture)
-    {
-        // Both dispatch paths borrow the same source until the graphics callback has returned.
-        using var owned = source;
-        using var tex = await texture.ConfigureAwait(false);
-        using var operation = this.EnterRenderOperation(token);
-        using var device = source.NewDevRef();
-        var desc = tex.GetDesc();
-        unsafe
-        {
-            using var srv = device.CreateShaderResourceView(
-                tex, new(tex.Get(), D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D));
-            var name = debugName ??
-                       $"{nameof(this.CreateFromExistingTextureAsync)}({desc.Width}x{desc.Height}, {args})";
-            var result = new UnknownTextureWrap((IUnknown*)srv.Get(), (int)desc.Width, (int)desc.Height, true);
-            try
-            {
-                return this.BlameSetName(result, name);
-            }
-            catch
-            {
-                result.Dispose();
-                throw;
-            }
-        }
     }
 
     /// <summary>Reads the first image while the caller holds the source reference.</summary>
@@ -322,87 +303,10 @@ internal sealed partial class TextureManager
             cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Checks whether copying the entire resource preserves the conversion shader's result.</summary>
-    /// <param name="args">The requested conversion.</param>
-    /// <param name="source">The retained source texture.</param>
-    /// <param name="view">The view the shader would sample.</param>
-    /// <param name="target">The independently allocated conversion target.</param>
-    /// <returns>Whether the conversion can use a direct copy.</returns>
-    internal static bool CanCopyTextureDirectly(
-        TextureModificationArgs args,
-        in D3D11_TEXTURE2D_DESC source,
-        in D3D11_SHADER_RESOURCE_VIEW_DESC view,
-        in D3D11_TEXTURE2D_DESC target)
-    {
-        return args.IsCompleteSourceCopy(source)
-               && IsSingleRgba8Image(source)
-               && view.ViewDimension == D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D
-               && view.Format == source.Format
-               && view.Texture2D.MostDetailedMip == 0
-               && view.Texture2D.MipLevels == 1
-               && IsSingleRgba8Image(target)
-               && target.Width == source.Width
-               && target.Height == source.Height
-               && target.Usage == D3D11_USAGE.D3D11_USAGE_DEFAULT;
-
-        static bool IsSingleRgba8Image(in D3D11_TEXTURE2D_DESC desc) =>
-            desc.Format == DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM
-            && desc.MipLevels == 1 && desc.ArraySize == 1
-            && desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0;
-    }
-
     private static void CheckSampleCount(in D3D11_TEXTURE2D_DESC desc)
     {
         if (desc.SampleDesc.Count != 1)
             throw new NotSupportedException("Texture conversion and readback require a single-sample texture.");
-    }
-
-    private unsafe Task<ReadbackImage>? ReadImages(
-        in WrapAux source,
-        ComPtr<ID3D11Texture2D> texture,
-        Span<ReadbackImage> images,
-        CancellationToken cancellationToken,
-        bool allowPolling = false)
-    {
-        using var readback = FrameTimingDetail.Begin(DetailPhase.ReadbackTexture, DetailGroup.Readback);
-        using var device = source.NewDevRef();
-        using var context = source.NewCtxRef();
-        using var multithread = default(ComPtr<ID3D11Multithread>);
-        _ = context.As(&multithread);
-        using var guard = new D3D11GraphicsContext.DeviceGuard(multithread.Get());
-        cancellationToken.ThrowIfCancellationRequested();
-        var backend = this.ApplyTextureDeviceProtection(device.Get(), multithread.Get());
-
-        var desc = texture.GetDesc();
-        using var staging = default(ComPtr<ID3D11Texture2D>);
-        var resource = (ID3D11Resource*)texture.Get();
-        if ((desc.CPUAccessFlags & (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ) == 0)
-        {
-            // Only the presenting device is guaranteed to make progress without forcing a flush.
-            if (allowPolling && (backend != null || device.Get() == this.device.Get()))
-            {
-                if (this.TryStageReadback(source, texture, desc, multithread, readback, cancellationToken) is { } pending)
-                {
-                    // No poll can finish in this phase. An already settled task failed or was canceled during preparation.
-                    readback.End(pending.IsCompleted ? DetailResult.Failed : DetailResult.Created);
-                    return pending;
-                }
-
-                // Rejection can also mean cancellation or terminal shutdown. Only live requests fall back.
-                cancellationToken.ThrowIfCancellationRequested();
-                this.CheckRenderDevice();
-                this.interfaceManager.RenderQueueShutdown.ThrowIfCancellationRequested();
-            }
-
-            CopyToStaging(device.Get(), context.Get(), resource, desc, images.Length == 1, staging.GetAddressOf());
-            resource = (ID3D11Resource*)staging.Get();
-        }
-
-        for (var i = 0; i < images.Length; ++i)
-            TryReadImage(context.Get(), resource, desc, i, false, cancellationToken, out images[i]);
-
-        readback.End(count: images.Length);
-        return null;
     }
 
     private static unsafe void CopyToStaging(
@@ -466,6 +370,119 @@ internal sealed partial class TextureManager
             context->Unmap(resource, (uint)index);
             unmap.End();
         }
+    }
+
+    private static D3D11_TEXTURE2D_DESC DescribeConversionTarget(in D3D11_TEXTURE2D_DESC source, TextureModificationArgs args) =>
+        new()
+        {
+            Width = args.NewWidth == 0
+                        ? (uint)MathF.Round((args.Uv1Effective.X - args.Uv0.X) * source.Width)
+                        : (uint)args.NewWidth,
+            Height = args.NewHeight == 0
+                         ? (uint)MathF.Round((args.Uv1Effective.Y - args.Uv0.Y) * source.Height)
+                         : (uint)args.NewHeight,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = args.Format == DXGI_FORMAT.DXGI_FORMAT_UNKNOWN ? source.Format : args.Format,
+            SampleDesc = new(1, 0),
+            Usage = D3D11_USAGE.D3D11_USAGE_DEFAULT,
+            BindFlags = (uint)(D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_FLAG.D3D11_BIND_RENDER_TARGET),
+        };
+
+    private DynamicPriorityQueueLoader.LoadResult<IDalamudTextureWrap> PrepareConversion(
+        IDalamudTextureWrap retained, TextureModificationArgs args, string? debugName, CancellationToken token, Task completion)
+    {
+        token.ThrowIfCancellationRequested();
+        args.ThrowOnInvalidValues();
+        var source = new WrapAux(retained, true);
+        try
+        {
+            CheckSampleCount(source.Desc);
+            var transfer = this.TryTransferConversion(source, args, token, completion);
+            var texture = transfer ?? this.NoThrottleCreateFromExistingTextureAsync(source, args, token);
+            return new(this.FinishConversionAsync(source, args, debugName, token, texture), transfer != null);
+        }
+        catch
+        {
+            source.Dispose();
+            throw;
+        }
+    }
+
+    private async Task<IDalamudTextureWrap> FinishConversionAsync(
+        WrapAux source, TextureModificationArgs args, string? debugName, CancellationToken token, Task<ComPtr<ID3D11Texture2D>> texture)
+    {
+        // Both dispatch paths borrow the same source until the graphics callback has returned.
+        using var owned = source;
+        using var tex = await texture.ConfigureAwait(false);
+        using var operation = this.EnterRenderOperation(token);
+        using var device = source.NewDevRef();
+        var desc = tex.GetDesc();
+        unsafe
+        {
+            using var srv = device.CreateShaderResourceView(
+                tex, new(tex.Get(), D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D));
+            var name = debugName ??
+                       $"{nameof(this.CreateFromExistingTextureAsync)}({desc.Width}x{desc.Height}, {args})";
+            var result = new UnknownTextureWrap((IUnknown*)srv.Get(), (int)desc.Width, (int)desc.Height, true);
+            try
+            {
+                return this.BlameSetName(result, name);
+            }
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
+        }
+    }
+
+    private unsafe Task<ReadbackImage>? ReadImages(
+        in WrapAux source,
+        ComPtr<ID3D11Texture2D> texture,
+        Span<ReadbackImage> images,
+        CancellationToken cancellationToken,
+        bool allowPolling = false)
+    {
+        using var readback = FrameTimingDetail.Begin(DetailPhase.ReadbackTexture, DetailGroup.Readback);
+        using var device = source.NewDevRef();
+        using var context = source.NewCtxRef();
+        using var multithread = default(ComPtr<ID3D11Multithread>);
+        _ = context.As(&multithread);
+        using var guard = new D3D11GraphicsContext.DeviceGuard(multithread.Get());
+        cancellationToken.ThrowIfCancellationRequested();
+        var backend = this.ApplyTextureDeviceProtection(device.Get(), multithread.Get());
+
+        var desc = texture.GetDesc();
+        using var staging = default(ComPtr<ID3D11Texture2D>);
+        var resource = (ID3D11Resource*)texture.Get();
+        if ((desc.CPUAccessFlags & (uint)D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ) == 0)
+        {
+            // Only the presenting device is guaranteed to make progress without forcing a flush.
+            if (allowPolling && (backend != null || device.Get() == this.device.Get()))
+            {
+                if (this.TryStageReadback(source, texture, desc, multithread, readback, cancellationToken) is { } pending)
+                {
+                    // No poll can finish in this phase. An already settled task failed or was canceled during preparation.
+                    readback.End(pending.IsCompleted ? DetailResult.Failed : DetailResult.Created);
+                    return pending;
+                }
+
+                // Rejection can also mean cancellation or terminal shutdown. Only live requests fall back.
+                cancellationToken.ThrowIfCancellationRequested();
+                this.CheckRenderDevice();
+                this.interfaceManager.RenderQueueShutdown.ThrowIfCancellationRequested();
+            }
+
+            CopyToStaging(device.Get(), context.Get(), resource, desc, images.Length == 1, staging.GetAddressOf());
+            resource = (ID3D11Resource*)staging.Get();
+        }
+
+        for (var i = 0; i < images.Length; ++i)
+            TryReadImage(context.Get(), resource, desc, i, false, cancellationToken, out images[i]);
+
+        readback.End(count: images.Length);
+        return null;
     }
 
     private unsafe void CopyOrDrawSourceTextureToTarget(
@@ -580,23 +597,6 @@ internal sealed partial class TextureManager
         using var device = source.NewDevRef();
         return device.CreateTexture2D(DescribeConversionTarget(source.Desc, args));
     }
-
-    private static D3D11_TEXTURE2D_DESC DescribeConversionTarget(in D3D11_TEXTURE2D_DESC source, TextureModificationArgs args) =>
-        new()
-        {
-            Width = args.NewWidth == 0
-                        ? (uint)MathF.Round((args.Uv1Effective.X - args.Uv0.X) * source.Width)
-                        : (uint)args.NewWidth,
-            Height = args.NewHeight == 0
-                         ? (uint)MathF.Round((args.Uv1Effective.Y - args.Uv0.Y) * source.Height)
-                         : (uint)args.NewHeight,
-            MipLevels = 1,
-            ArraySize = 1,
-            Format = args.Format == DXGI_FORMAT.DXGI_FORMAT_UNKNOWN ? source.Format : args.Format,
-            SampleDesc = new(1, 0),
-            Usage = D3D11_USAGE.D3D11_USAGE_DEFAULT,
-            BindFlags = (uint)(D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_FLAG.D3D11_BIND_RENDER_TARGET),
-        };
 
     /// <summary>Auxiliary data from <see cref="IDalamudTextureWrap"/>.</summary>
     private unsafe struct WrapAux : IDisposable

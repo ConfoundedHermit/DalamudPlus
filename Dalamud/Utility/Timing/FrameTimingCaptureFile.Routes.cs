@@ -81,19 +81,19 @@ internal static partial class FrameTimingCaptureFile
             throw new InvalidDataException("Invalid presentation route change.");
     }
 
+    private static JsonSerializerOptions CreateLegacyOptions()
+    {
+        var options = new JsonSerializerOptions(JsonOptions);
+        options.Converters.Insert(0, new UnsupportedRole());
+        return options;
+    }
+
     private sealed record RouteHeader(int Count, long? UncertainFromTick)
     {
         internal static RouteHeader? FromSummary(FrameTimingSummary summary) =>
             summary.Routes is { } routes && (!routes.Changes.IsEmpty || routes.UncertainFromTick.HasValue)
                 ? new(routes.Changes.Length, routes.UncertainFromTick)
                 : null;
-    }
-
-    private static JsonSerializerOptions CreateLegacyOptions()
-    {
-        var options = new JsonSerializerOptions(JsonOptions);
-        options.Converters.Insert(0, new UnsupportedRole());
-        return options;
     }
 
     // A missing role in a legacy file is valid. An explicitly written default is not.

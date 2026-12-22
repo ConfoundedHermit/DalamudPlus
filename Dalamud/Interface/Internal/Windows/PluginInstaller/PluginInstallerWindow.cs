@@ -52,8 +52,6 @@ internal class PluginInstallerWindow : Window, IDisposable
     private readonly PluginCategoryManager categoryManager = new();
 
     private readonly PluginExpansions openPluginCollapsibles = new();
-    private List<int> matchingPluginPositions = [];
-    private List<LocalPlugin>? matchingInstalled;
 
     private readonly DateTime timeLoaded;
 
@@ -63,11 +61,11 @@ internal class PluginInstallerWindow : Window, IDisposable
         static m => new(
             m.InternalName, m.RepoUrl, m.SourceRepo.IsThirdParty, m.SourceRepo.PluginMasterUrl, m.IsAvailableForTesting, m.AcceptsFeedback),
         static u => u.InstalledPlugin);
+
     private readonly PluginSearch search;
     private readonly ChangelogFilter changelogFilter = new();
 
     private readonly ProfileManagerWidget profileManagerWidget;
-    private ProfileRemoval? profileRemoval;
 
     private readonly Stopwatch tooltipFadeInStopwatch = new();
     private readonly InOutCubic tooltipFadeEasing = new(TimeSpan.FromSeconds(0.2f))
@@ -75,6 +73,10 @@ internal class PluginInstallerWindow : Window, IDisposable
         Point1 = Vector2.Zero,
         Point2 = Vector2.One,
     };
+
+    private List<int> matchingPluginPositions = [];
+    private List<LocalPlugin>? matchingInstalled;
+    private ProfileRemoval? profileRemoval;
 
     private bool disposed;
     private DalamudChangelogManager? dalamudChangelogManager;
@@ -209,6 +211,31 @@ internal class PluginInstallerWindow : Window, IDisposable
         this.profileManagerWidget = new(this);
     }
 
+    /// <summary>Sort order for the installer's plugin lists.</summary>
+    internal enum PluginSortKind
+    {
+        /// <summary>Sort by display name.</summary>
+        Alphabetical,
+
+        /// <summary>Show the most downloaded plugins first.</summary>
+        DownloadCount,
+
+        /// <summary>Show the most recently updated plugins first.</summary>
+        LastUpdate,
+
+        /// <summary>Show unseen plugins first.</summary>
+        NewOrNot,
+
+        /// <summary>Prioritize installed plugins in the available list and loaded plugins in the installed list.</summary>
+        EnabledDisabled,
+
+        /// <summary>Group installed plugins by default profile membership.</summary>
+        ProfileOrNot,
+
+        /// <summary>Sort by descending search score, breaking ties by display name.</summary>
+        SearchScore,
+    }
+
     private enum OperationStatus
     {
         Idle,
@@ -226,17 +253,6 @@ internal class PluginInstallerWindow : Window, IDisposable
         Installing,
         Manager,
         ProfilesLoading,
-    }
-
-    internal enum PluginSortKind
-    {
-        Alphabetical,
-        DownloadCount,
-        LastUpdate,
-        NewOrNot,
-        EnabledDisabled,
-        ProfileOrNot,
-        SearchScore,
     }
 
     [Flags]

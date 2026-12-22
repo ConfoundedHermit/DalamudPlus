@@ -95,14 +95,62 @@ internal unsafe partial class Dx11Renderer
         }
     }
 
+    private struct BlurSurface : IDisposable
+    {
+        public ComPtr<ID3D11Texture2D> Texture;
+        public ComPtr<ID3D11ShaderResourceView> Srv;
+        public ComPtr<ID3D11RenderTargetView> Rtv;
+
+        public void Create(ID3D11Device* device, int width, int height, DXGI_FORMAT format, int scale)
+        {
+            var desc = new D3D11_TEXTURE2D_DESC
+            {
+                Width = (uint)Math.Max(1, width / scale),
+                Height = (uint)Math.Max(1, height / scale),
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = format,
+                SampleDesc = new(1, 0),
+                BindFlags = (uint)(D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE |
+                                   (scale == 1 ? 0 : D3D11_BIND_FLAG.D3D11_BIND_RENDER_TARGET)),
+            };
+
+            fixed (ID3D11Texture2D** texture = &this.Texture.GetPinnableReference())
+                device->CreateTexture2D(&desc, null, texture).ThrowOnError();
+            var resource = (ID3D11Resource*)this.Texture.Get();
+            fixed (ID3D11ShaderResourceView** srv = &this.Srv.GetPinnableReference())
+                device->CreateShaderResourceView(resource, null, srv).ThrowOnError();
+            if (scale == 1)
+                return;
+
+            fixed (ID3D11RenderTargetView** rtv = &this.Rtv.GetPinnableReference())
+                device->CreateRenderTargetView(resource, null, rtv).ThrowOnError();
+        }
+
+        public void Dispose()
+        {
+            this.Rtv.Reset();
+            this.Srv.Reset();
+            this.Texture.Reset();
+        }
+    }
+
     private sealed class BlurScratch : IDisposable
     {
-        public BlurSurface Capture;
-        public BlurSurface Half;
-        public BlurSurface Quarter;
-        public BlurSurface Eighth;
-
+        private BlurSurface capture;
+        private BlurSurface half;
+        private BlurSurface quarter;
+        private BlurSurface eighth;
         private DXGI_FORMAT format;
+
+        // Creation and disposal must update the COM pointers in place.
+        public ref BlurSurface Capture => ref this.capture;
+
+        public ref BlurSurface Half => ref this.half;
+
+        public ref BlurSurface Quarter => ref this.quarter;
+
+        public ref BlurSurface Eighth => ref this.eighth;
 
         public (int Width, int Height) Size { get; private set; }
 
@@ -153,46 +201,6 @@ internal unsafe partial class Dx11Renderer
             this.Half.Dispose();
             this.Quarter.Dispose();
             this.Eighth.Dispose();
-        }
-    }
-
-    private struct BlurSurface : IDisposable
-    {
-        public ComPtr<ID3D11Texture2D> Texture;
-        public ComPtr<ID3D11ShaderResourceView> Srv;
-        public ComPtr<ID3D11RenderTargetView> Rtv;
-
-        public void Create(ID3D11Device* device, int width, int height, DXGI_FORMAT format, int scale)
-        {
-            var desc = new D3D11_TEXTURE2D_DESC
-            {
-                Width = (uint)Math.Max(1, width / scale),
-                Height = (uint)Math.Max(1, height / scale),
-                MipLevels = 1,
-                ArraySize = 1,
-                Format = format,
-                SampleDesc = new(1, 0),
-                BindFlags = (uint)(D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE |
-                                   (scale == 1 ? 0 : D3D11_BIND_FLAG.D3D11_BIND_RENDER_TARGET)),
-            };
-
-            fixed (ID3D11Texture2D** texture = &this.Texture.GetPinnableReference())
-                device->CreateTexture2D(&desc, null, texture).ThrowOnError();
-            var resource = (ID3D11Resource*)this.Texture.Get();
-            fixed (ID3D11ShaderResourceView** srv = &this.Srv.GetPinnableReference())
-                device->CreateShaderResourceView(resource, null, srv).ThrowOnError();
-            if (scale == 1)
-                return;
-
-            fixed (ID3D11RenderTargetView** rtv = &this.Rtv.GetPinnableReference())
-                device->CreateRenderTargetView(resource, null, rtv).ThrowOnError();
-        }
-
-        public void Dispose()
-        {
-            this.Rtv.Reset();
-            this.Srv.Reset();
-            this.Texture.Reset();
         }
     }
 }

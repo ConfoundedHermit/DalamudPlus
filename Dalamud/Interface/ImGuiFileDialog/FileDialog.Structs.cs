@@ -9,13 +9,25 @@ namespace Dalamud.Interface.ImGuiFileDialog;
 /// </summary>
 public partial class FileDialog
 {
+    /// <summary>One row of the directory listing.</summary>
     internal struct FileStruct
     {
+        /// <summary>The kind of entry.</summary>
         public FileStructType Type;
+
+        /// <summary>The name displayed in the listing.</summary>
         public string FileName;
+
+        /// <summary>The extension without the leading dot.</summary>
         public string Ext;
+
+        /// <summary>The size in bytes used for sorting.</summary>
         public long FileSize;
+
+        /// <summary>The size displayed for files, empty for directories.</summary>
         public string FormattedFileSize;
+
+        /// <summary>The formatted last write time.</summary>
         public string FileModifiedDate;
     }
 

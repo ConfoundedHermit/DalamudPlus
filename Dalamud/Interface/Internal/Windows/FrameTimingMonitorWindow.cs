@@ -144,33 +144,6 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         }
     }
 
-    /// <summary>Clears live charts and cancels unpublished comparisons when the monitor stops drawing.</summary>
-    internal void StopReadout()
-    {
-        if (this.shuttingDown)
-            return;
-
-        lock (this.readoutLock)
-        {
-            if (!this.shuttingDown)
-            {
-                this.ClearReadout();
-                this.controller.CancelPendingComparison();
-            }
-        }
-    }
-
-    /// <summary>Prevents new draws and cancels the comparison after any in-progress draw finishes.</summary>
-    internal void Shutdown()
-    {
-        this.shuttingDown = true;
-        lock (this.readoutLock)
-        {
-            this.ClearReadout();
-            this.controller.ShutdownComparison();
-        }
-    }
-
     /// <summary>Gets the same source name for plots, event evidence and saved reports.</summary>
     /// <param name="source">Recorded source.</param>
     /// <returns>The display name.</returns>
@@ -203,6 +176,33 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         FrameTimingSource.ReShadeOverlay => "ReShade delivers this event during its overlay stage."u8,
         _ => "Standalone work has no enclosing update or presentation callback recorded."u8,
     };
+
+    /// <summary>Clears live charts and cancels unpublished comparisons when the monitor stops drawing.</summary>
+    internal void StopReadout()
+    {
+        if (this.shuttingDown)
+            return;
+
+        lock (this.readoutLock)
+        {
+            if (!this.shuttingDown)
+            {
+                this.ClearReadout();
+                this.controller.CancelPendingComparison();
+            }
+        }
+    }
+
+    /// <summary>Prevents new draws and cancels the comparison after any in-progress draw finishes.</summary>
+    internal void Shutdown()
+    {
+        this.shuttingDown = true;
+        lock (this.readoutLock)
+        {
+            this.ClearReadout();
+            this.controller.ShutdownComparison();
+        }
+    }
 
     private static string OperationSource(FrameTimingSource source, FrameTimingSpan span) =>
         source == FrameTimingSource.None && span == FrameTimingSpan.CaptureReplayEntry ? "Unknown source" : SourceLabel(source);

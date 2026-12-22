@@ -16,6 +16,9 @@ internal readonly ref struct CallbackStage
     private readonly (DetailBuffer? Buffer, SlowCallbackRecord Row) previous;
     private readonly long id;
 
+    /// <summary>Initializes a new instance of the <see cref="CallbackStage"/> struct.</summary>
+    /// <param name="buffer">The capture that admitted the stage.</param>
+    /// <param name="row">The stage to make current on this thread.</param>
     internal CallbackStage(DetailBuffer buffer, scoped in SlowCallbackRecord row)
     {
         this.id = row.Id;
@@ -26,18 +29,11 @@ internal readonly ref struct CallbackStage
     /// <summary>Records exceptional unwind unless the stage already ended.</summary>
     public void Dispose() => this.End(DetailResult.Failed);
 
-    internal void End(DetailResult result = DetailResult.Completed)
-    {
-        if (this.id == 0 || current.Row.Id != this.id)
-            return;
-
-        var (buffer, row) = current;
-        current = this.previous;
-        buffer!.EndStage(row, result);
-    }
-
-    // Local and ordinary invocation IDs increase in entry order. The most recent
-    // active parent can be either kind, even when opening another plugin's UI.
+    /// <summary>Links a callback to its nearest active parent in the same capture.</summary>
+    /// <param name="buffer">The capture that owns the callback.</param>
+    /// <param name="row">The callback whose ancestry and attribution may change.</param>
+    /// <param name="windowOwnerId">The enclosing plugin invocation ID, zero if unknown, or null outside window stages.</param>
+    /// <remarks>Local stages and ordinary contributors share increasing invocation IDs. Either can be the most recent parent.</remarks>
     internal static void Link(DetailBuffer buffer, ref SlowCallbackRecord row, long? windowOwnerId = null)
     {
         if (current.Buffer != buffer)
@@ -50,6 +46,18 @@ internal readonly ref struct CallbackStage
             row = row with { RootId = stage.RootId, OperationId = stage.OperationId };
         if (stage.Id > windowOwnerId)
             row = row with { Owner = stage.Owner, Ordinal = stage.Ordinal };
+    }
+
+    /// <summary>Restores the previous stage and records the return if this stage is still current.</summary>
+    /// <param name="result">The stage's outcome.</param>
+    internal void End(DetailResult result = DetailResult.Completed)
+    {
+        if (this.id == 0 || current.Row.Id != this.id)
+            return;
+
+        var (buffer, row) = current;
+        current = this.previous;
+        buffer!.EndStage(row, result);
     }
 }
 
@@ -159,6 +167,10 @@ internal static class FrameTimingDetail
     }
 
     /// <summary>Starts a local opening or managed tick stage only for plugin timing captures.</summary>
+    /// <param name="phase">The callback stage about to start.</param>
+    /// <param name="owner">The plugin load identity, when known.</param>
+    /// <param name="ordinal">The handler's position in the invocation list, or -1 if absent.</param>
+    /// <returns>The admitted stage, or an inactive stage if no entry was recorded.</returns>
     internal static CallbackStage BeginStage(CallbackPhase phase, DetailOwner owner = default, int ordinal = -1)
     {
         var buffer = Active;

@@ -40,7 +40,7 @@ public class DynamicPriorityQueueLoaderTests
         {
             var (lifetime, linked) = await prepared.Task.WaitAsync(Timeout, testToken);
             Assert.Same(request, lifetime);
-            var unrelated = loader.LoadAsync(null, _ => Task.FromResult(23), default);
+            var unrelated = loader.LoadAsync(null, _ => Task.FromResult(23), testToken);
             Assert.Equal(23, await unrelated.WaitAsync(Timeout, testToken));
             if (stopLoader)
             {
@@ -64,7 +64,7 @@ public class DynamicPriorityQueueLoaderTests
         }
         finally
         {
-            finish.TrySetCanceled();
+            finish.TrySetCanceled(CancellationToken.None);
             if (shutdown != null)
                 await shutdown.WaitAsync(Timeout, testToken);
         }
@@ -87,13 +87,13 @@ public class DynamicPriorityQueueLoaderTests
         {
             started.SetResult();
             return new(finish.Task, false);
-        }, default, active);
+        }, testToken, active);
         Task<bool> following;
         try
         {
             await started.Task.WaitAsync(Timeout, testToken);
             var canceled = loader.LoadWithHandoffAsync<int>(null, (_, _) => throw new InvalidOperationException(), caller.Token, queued);
-            following = loader.LoadAsync(null, _ => Task.FromResult(fallback.IsCompleted && active.Releases == 1), default);
+            following = loader.LoadAsync(null, _ => Task.FromResult(fallback.IsCompleted && active.Releases == 1), testToken);
             caller.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled.WaitAsync(Timeout, testToken));
             Assert.Equal(1, queued.Releases);
@@ -118,15 +118,15 @@ public class DynamicPriorityQueueLoaderTests
         using var loader = new DynamicPriorityQueueLoader(1);
         var failed = new Input(throws: true);
         var failure = new InvalidOperationException();
-        var request = loader.LoadWithHandoffAsync<int>(null, (_, _) => throw failure, default, failed);
+        var request = loader.LoadWithHandoffAsync<int>(null, (_, _) => throw failure, token, failed);
         Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => request.WaitAsync(Timeout, token)));
         var immediate = new Input();
-        var next = loader.LoadWithHandoffAsync<int>(null, (_, _) => new(Task.FromResult(7), true), default, immediate);
+        var next = loader.LoadWithHandoffAsync<int>(null, (_, _) => new(Task.FromResult(7), true), token, immediate);
         Assert.Equal(7, await next.WaitAsync(Timeout, token));
         loader.Dispose();
         var rejected = new Input();
         await Assert.ThrowsAsync<ObjectDisposedException>(() =>
-            loader.LoadWithHandoffAsync<int>(null, (_, _) => throw failure, default, rejected));
+            loader.LoadWithHandoffAsync<int>(null, (_, _) => throw failure, token, rejected));
         Assert.All(new[] { failed, immediate, rejected }, input => Assert.Equal(1, input.Releases));
     }
 
@@ -154,7 +154,7 @@ public class DynamicPriorityQueueLoaderTests
                 token.ThrowIfCancellationRequested();
                 return 42;
             },
-            default,
+            CancellationToken.None,
             activeInput);
 
         await started.Task.WaitAsync(Timeout, testToken);
@@ -168,10 +168,10 @@ public class DynamicPriorityQueueLoaderTests
         try
         {
             // Hold one transfer before publication and enqueue more than two batches behind it.
-            pending[0] = loader.LoadAsync(priority, Load, default, throwing, owned[0]);
+            pending[0] = loader.LoadAsync(priority, Load, CancellationToken.None, throwing, owned[0]);
             await writer.Paused.Task.WaitAsync(Timeout, testToken);
             for (var i = 1; i < owned.Length; i++)
-                pending[i] = loader.LoadAsync(priority, Load, default, owned[i]);
+                pending[i] = loader.LoadAsync(priority, Load, CancellationToken.None, owned[i]);
 
             // These conversions have no caller token. Only loader shutdown can settle them.
             var textures = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
@@ -180,8 +180,8 @@ public class DynamicPriorityQueueLoaderTests
                 .SetValue(textures, loader);
             var transferred = new TextureInput();
             var borrowed = new TextureInput();
-            pending[^2] = textures.CreateFromExistingTextureAsync(transferred);
-            pending[^1] = textures.CreateFromExistingTextureAsync(borrowed, leaveWrapOpen: true);
+            pending[^2] = textures.CreateFromExistingTextureAsync(transferred, cancellationToken: CancellationToken.None);
+            pending[^1] = textures.CreateFromExistingTextureAsync(borrowed, leaveWrapOpen: true, cancellationToken: CancellationToken.None);
 
             shutdown = Task.Run(loader.Dispose, testToken);
             await stopping.Task.WaitAsync(Timeout, testToken);
@@ -189,7 +189,7 @@ public class DynamicPriorityQueueLoaderTests
             var rejected = new Input();
             var rejectionFailure = new Input(throws: true);
             await Assert.ThrowsAsync<ObjectDisposedException>(() =>
-                loader.LoadAsync(priority, Load, default, rejectionFailure, rejected));
+                loader.LoadAsync(priority, Load, CancellationToken.None, rejectionFailure, rejected));
             Assert.Equal(1, rejectionFailure.Releases);
             Assert.Equal(1, rejected.Releases);
 
@@ -318,9 +318,9 @@ public class DynamicPriorityQueueLoaderTests
         var throwing = new Input(throws: true);
         var owned = new Input();
         var borrowed = new Input();
-        var first = loader.LoadAsync(null, _ => Task.FromResult(1), default, throwing, owned, null);
+        var first = loader.LoadAsync(null, _ => Task.FromResult(1), testToken, throwing, owned, null);
         Assert.Equal(1, await first.WaitAsync(Timeout, testToken));
-        var second = loader.LoadAsync(null, _ => Task.FromResult(borrowed), default);
+        var second = loader.LoadAsync(null, _ => Task.FromResult(borrowed), testToken);
         Assert.Same(borrowed, await second.WaitAsync(Timeout, testToken));
         Assert.Equal(1, throwing.Releases);
         Assert.Equal(1, owned.Releases);

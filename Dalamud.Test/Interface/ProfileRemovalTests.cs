@@ -335,7 +335,7 @@ public class ProfileRemovalTests
 
     private static T Read<T>(object target, string field) => (T)target.GetType().GetField(field, Private)!.GetValue(target)!;
 
-    private static void Set(object target, string field, object value) => target.GetType().GetField(field, Private)!.SetValue(target, value);
+    private static void Set<T>(object target, string field, T value) => target.GetType().GetField(field, Private)!.SetValue(target, value);
 
     private sealed class TestManager(DalamudConfiguration config) : ProfileManager(config)
     {

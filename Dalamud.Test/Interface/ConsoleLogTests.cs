@@ -21,7 +21,7 @@ public class ConsoleLogTests
         Assert.Null(Compile(string.Empty));
         var regex = Compile("Ab");
         Assert.NotNull(regex);
-        Assert.True(regex.IsMatch("ab"));
+        Assert.Matches(regex, "ab");
         Assert.NotEqual(Regex.InfiniteMatchTimeout, regex.MatchTimeout);
     }
 

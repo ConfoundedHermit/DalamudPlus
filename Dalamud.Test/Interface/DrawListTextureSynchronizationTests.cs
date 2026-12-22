@@ -179,7 +179,7 @@ public class DrawListTextureSynchronizationTests
             return (uint)original.ReferenceCount;
         }));
         var acquisition = Task.Run(source.CreateWrapSharingLowLevelResource, TestContext.Current.CancellationToken);
-        var reachedAddRef = entered.Wait(WorkerTimeout);
+        var reachedAddRef = entered.Wait(WorkerTimeout, CancellationToken.None);
         ExceptionDispatchInfo? failure = null;
         var owner = new Thread(() =>
         {

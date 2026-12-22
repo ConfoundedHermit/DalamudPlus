@@ -196,7 +196,7 @@ public class PluginAssociationIndexTests : IDisposable
                 this.AssertCatalog(installed, remotes, changes);
             }
         },
-        CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).WaitAsync(TimeSpan.FromSeconds(30));
+        CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).WaitAsync(TimeSpan.FromSeconds(30), CancellationToken.None);
 
     [Fact]
     public void ReplacingACompletedBuildBeforeApplyRejectsItsPositions()

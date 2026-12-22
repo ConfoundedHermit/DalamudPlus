@@ -44,7 +44,7 @@ public sealed class FrameTimingRouteHistoryTests
         Assert.Equal(Game, frozen.Options.Settings.Route);
         Assert.Equal(Game.Source, frozen.Options.Settings.EffectivePresentationSource);
         Assert.Equal(new FrameTimingRouteChange(2000, Late), Assert.Single(frozen.Summary.Routes!.Changes));
-        var range = FrameTimingRange.Create(frozen.Summary, 2000, 4000, 60);
+        var range = FrameTimingRange.Create(frozen.Summary, 2000, 4000, 60, null, TestContext.Current.CancellationToken);
         Assert.False(range.Presentation.Mixed);
         Assert.Equal(Late.Source, range.Presentation.Source);
         Assert.Equal(2, range.Presentation.Deliveries);
@@ -106,7 +106,7 @@ public sealed class FrameTimingRouteHistoryTests
         var cached = recorder.ReadSummary(previousSummary: stopped)!;
         Assert.Same(stopped.Routes, cached.Routes);
         Assert.Same(stopped.Cadence[0], cached.Cadence[0]);
-        var range = FrameTimingRange.Create(cached, cached.RetainedFromTick, cached.CutoffTick, 60);
+        var range = FrameTimingRange.Create(cached, cached.RetainedFromTick, cached.CutoffTick, 60, null, TestContext.Current.CancellationToken);
         Assert.Equal(Late.Source, range.Presentation.Source);
         Assert.Equal(2, range.Presentation.Deliveries);
         Assert.Equal(1, range.Cadence.Single(row => row.Source == Late.Source).Samples.Statistics.Count);
@@ -144,11 +144,11 @@ public sealed class FrameTimingRouteHistoryTests
         var cached = recorder.ReadSummary(previousSummary: stopped)!;
         Assert.Equal(0, cached.EvictedRecords);
         Assert.Same(stopped.Routes, cached.Routes);
-        var all = FrameTimingRange.Create(cached, cached.RetainedFromTick, cached.CutoffTick, 60);
+        var all = FrameTimingRange.Create(cached, cached.RetainedFromTick, cached.CutoffTick, 60, null, TestContext.Current.CancellationToken);
         Assert.True(all.Presentation.Uncertain);
         Assert.Null(all.Presentation.Start);
         Assert.Equal(disabled, all.Presentation.End);
-        var suffix = FrameTimingRange.Create(cached, fallbackStart, cached.CutoffTick, 60);
+        var suffix = FrameTimingRange.Create(cached, fallbackStart, cached.CutoffTick, 60, null, TestContext.Current.CancellationToken);
         Assert.False(suffix.Presentation.Uncertain);
         Assert.Equal(Game.Source, suffix.Presentation.Source);
         Assert.Equal((RouteReason.Disabled, 1), Assert.Single(suffix.Presentation.Fallbacks));

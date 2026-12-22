@@ -230,7 +230,7 @@ public partial class SecondaryViewportPresentationTests
             nint ScratchTexture(string name)
             {
                 var scratch = typeof(Dx11Renderer).GetField("blurScratch", PrivateInstance)!.GetValue(backend.Renderer)!;
-                var surface = scratch.GetType().GetField(name)!.GetValue(scratch)!;
+                var surface = scratch.GetType().GetProperty(name)!.GetValue(scratch)!;
                 return NativeAddress((ComPtr<ID3D11Texture2D>)surface.GetType().GetField("Texture")!.GetValue(surface)!);
             }
 

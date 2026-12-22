@@ -55,6 +55,17 @@ internal partial class InterfaceManager
             retained.SetMultithreadProtectionRequest(ShouldRequestMultithreadProtection(participation));
     }
 
+    private static void LogRoute(ReShadeRoute? status)
+    {
+        if (status == null)
+            return;
+
+        Log.Information(
+            "UI route {Route}, event {Event}, callback policy {Policy}, reason {Reason}, order {Order}, " +
+            "ReShade support {Capability}, NvPresent {Nvidia}, strikes {Strikes}",
+            status.Route, status.Event, status.Policy, status.Reason, status.Order, status.Capability, status.NvPresent, status.Strikes);
+    }
+
     // Resize or Present can see a new game chain before the next framework inspection.
     private bool RequestProtectionForChain(nint chain) =>
         ShouldRequestMultithreadProtection(chain != 0 && chain == this.routeChain ? this.nvPresent : NvPresentDetector.DetectionResult.Unknown);
@@ -312,16 +323,5 @@ internal partial class InterfaceManager
         this.routeStatus = status;
         FrameTimingRecorder.Instance.SetRoute(status);
         return status;
-    }
-
-    private static void LogRoute(ReShadeRoute? status)
-    {
-        if (status == null)
-            return;
-
-        Log.Information(
-            "UI route {Route}, event {Event}, callback policy {Policy}, reason {Reason}, order {Order}, " +
-            "ReShade support {Capability}, NvPresent {Nvidia}, strikes {Strikes}",
-            status.Route, status.Event, status.Policy, status.Reason, status.Order, status.Capability, status.NvPresent, status.Strikes);
     }
 }

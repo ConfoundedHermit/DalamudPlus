@@ -210,7 +210,7 @@ public partial class SecondaryViewportPresentationTests
                 using var loader = new DynamicPriorityQueueLoader(1);
                 SetField(textures.Textures, "dynamicPriorityTextureLoader", loader);
                 var duplicate = textures.Textures.CreateFromExistingTextureAsync(other, leaveWrapOpen: true);
-                var error = Assert.Throws<InvalidOperationException>(() => duplicate.WaitAsync(Limit).GetAwaiter().GetResult());
+                var error = Assert.Throws<InvalidOperationException>(() => duplicate.WaitAsync(Limit, TestContext.Current.CancellationToken).GetAwaiter().GetResult());
                 Assert.Contains("another D3D11 device", error.Message);
                 bindings.AssertRestored(0);
             }

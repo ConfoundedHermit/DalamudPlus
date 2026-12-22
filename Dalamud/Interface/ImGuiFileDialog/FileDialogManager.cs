@@ -30,15 +30,17 @@ public class FileDialogManager
     private Action<bool, List<string>>? multiCallback;
     private string savedPath = ".";
 
-    internal FileDialog.DirectoryReader Reader { get; init; } = FileDialog.DirectoryReader.Shared;
-
-    internal FileDialog? CurrentDialog => this.dialog;
-
     /// <summary>
     /// Event fires when a new file is selected by the user
     /// </summary>
     /// <returns>Returns the path of the file as a string</returns>
     public event EventHandler<string>? SelectionChanged;
+
+    /// <summary>Gets the directory reader used by dialogs this manager opens.</summary>
+    internal FileDialog.DirectoryReader Reader { get; init; } = FileDialog.DirectoryReader.Shared;
+
+    /// <summary>Gets the active dialog, or null when none is open.</summary>
+    internal FileDialog? CurrentDialog => this.dialog;
 
     /// <summary>
     /// Create a dialog which selects an already existing folder.

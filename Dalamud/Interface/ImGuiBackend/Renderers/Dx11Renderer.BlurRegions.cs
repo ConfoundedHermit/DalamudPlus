@@ -5,6 +5,7 @@ using TerraFX.Interop.Windows;
 
 namespace Dalamud.Interface.ImGuiBackend.Renderers;
 
+/// <summary>Calculates the source and destination rectangles for each blur pass.</summary>
 internal unsafe partial class Dx11Renderer
 {
     /// <summary>Works backward from the composite to the scene pixels needed by this blur.</summary>
@@ -72,12 +73,25 @@ internal unsafe partial class Dx11Renderer
     /// <summary>The half and quarter targets each have two writes with different sampling footprints.</summary>
     internal struct BlurRegions(RECT source, RECT downHalf, RECT downQuarter, RECT eighth, RECT upQuarter, RECT upHalf, RECT composite)
     {
+        /// <summary>Scene pixels copied into the capture texture.</summary>
         public RECT Source = source;
+
+        /// <summary>First downsample at half resolution.</summary>
         public RECT DownHalf = downHalf;
+
+        /// <summary>Second downsample at quarter resolution.</summary>
         public RECT DownQuarter = downQuarter;
+
+        /// <summary>Final downsample at one eighth resolution.</summary>
         public RECT Eighth = eighth;
+
+        /// <summary>First upsample at quarter resolution.</summary>
         public RECT UpQuarter = upQuarter;
+
+        /// <summary>Second upsample at half resolution.</summary>
         public RECT UpHalf = upHalf;
+
+        /// <summary>Final composite clipped to the blur mask.</summary>
         public RECT Composite = composite;
     }
 }

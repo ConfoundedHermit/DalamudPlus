@@ -772,7 +772,7 @@ public partial class SecondaryViewportPresentationTests
             if (cancel)
             {
                 caller.Cancel();
-                Assert.ThrowsAny<OperationCanceledException>(() => transferred.WaitAsync(Limit).GetAwaiter().GetResult());
+                Assert.ThrowsAny<OperationCanceledException>(() => transferred.WaitAsync(Limit, CancellationToken.None).GetAwaiter().GetResult());
                 Assert.False(optional.BeginPhase(OptionalRenderQueue.Phase.Before).HasBudget);
                 Assert.False(next.IsCompleted);
             }
@@ -830,7 +830,7 @@ public partial class SecondaryViewportPresentationTests
             if (lost)
             {
                 target.Backend.ReportDeviceFailure(DXGI.DXGI_ERROR_DEVICE_REMOVED);
-                Assert.Throws<InvalidOperationException>(() => read.WaitAsync(Limit).GetAwaiter().GetResult());
+                Assert.Throws<InvalidOperationException>(() => read.WaitAsync(Limit, TestContext.Current.CancellationToken).GetAwaiter().GetResult());
             }
             else
             {
@@ -844,7 +844,7 @@ public partial class SecondaryViewportPresentationTests
                     caller.Cancel();
                 }
 
-                Assert.ThrowsAny<OperationCanceledException>(() => read.WaitAsync(Limit).GetAwaiter().GetResult());
+                Assert.ThrowsAny<OperationCanceledException>(() => read.WaitAsync(Limit, CancellationToken.None).GetAwaiter().GetResult());
             }
 
             Assert.False(route.Manager.OptionalRenderQueue.BeginPhase(OptionalRenderQueue.Phase.Before).HasBudget);

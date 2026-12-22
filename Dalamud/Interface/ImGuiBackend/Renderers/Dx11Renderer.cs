@@ -295,6 +295,25 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         return new UnknownTextureWrap((IUnknown*)srvTemp.Get(), specs.Width, specs.Height, true);
     }
 
+    /// <summary>Bounds the final blur draw in target pixels, including the shader's half-pixel coverage fringe.</summary>
+    /// <param name="mask">The display-relative blur rectangle.</param>
+    /// <param name="rounding">The corner radius in pixels.</param>
+    /// <param name="full">The full-resolution scissor starting at the origin.</param>
+    /// <returns>The clipped scissor with exclusive right and bottom edges.</returns>
+    internal static RECT GetBlurScissor(Vector4 mask, float rounding, RECT full)
+    {
+        // Leave non-finite values and large coordinates that can lose precision in the shader to the full pass.
+        const float limit = D3D11.D3D11_VIEWPORT_BOUNDS_MAX;
+        if (!Vector4.LessThanOrEqualAll(Vector4.Abs(mask), new Vector4(limit)) || !(rounding >= 0 && rounding <= limit))
+            return full;
+
+        var expanded = mask + new Vector4(-0.5f, -0.5f, 0.5f, 0.5f);
+        var bounds = Vector4.Clamp(expanded, Vector4.Zero, new Vector4(full.right, full.bottom, full.right, full.bottom));
+        return new RECT(
+            (int)MathF.Floor(bounds.X), (int)MathF.Floor(bounds.Y),
+            (int)MathF.Ceiling(bounds.Z), (int)MathF.Ceiling(bounds.W));
+    }
+
     /// <summary>Polls older work under the existing device and snapshot guards, before issuing new ranges.</summary>
     /// <param name="backend">The owner whose resize announcement can race polling.</param>
     internal void PollGpuTiming(Dx11Win32Backend backend)
@@ -422,25 +441,6 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         {
             replay.EndReplay(entry, snapshot, entryTick, outcome, detail);
         }
-    }
-
-    /// <summary>Bounds the final blur draw in target pixels, including the shader's half-pixel coverage fringe.</summary>
-    /// <param name="mask">The display-relative blur rectangle.</param>
-    /// <param name="rounding">The corner radius in pixels.</param>
-    /// <param name="full">The full-resolution scissor starting at the origin.</param>
-    /// <returns>The clipped scissor with exclusive right and bottom edges.</returns>
-    internal static RECT GetBlurScissor(Vector4 mask, float rounding, RECT full)
-    {
-        // Leave non-finite values and large coordinates that can lose precision in the shader to the full pass.
-        const float limit = D3D11.D3D11_VIEWPORT_BOUNDS_MAX;
-        if (!Vector4.LessThanOrEqualAll(Vector4.Abs(mask), new Vector4(limit)) || !(rounding >= 0 && rounding <= limit))
-            return full;
-
-        var expanded = mask + new Vector4(-0.5f, -0.5f, 0.5f, 0.5f);
-        var bounds = Vector4.Clamp(expanded, Vector4.Zero, new Vector4(full.right, full.bottom, full.right, full.bottom));
-        return new RECT(
-            (int)MathF.Floor(bounds.X), (int)MathF.Floor(bounds.Y),
-            (int)MathF.Ceiling(bounds.Z), (int)MathF.Ceiling(bounds.W));
     }
 
     private FrameTimingGpuScope BeginGpu(DetailPhase phase, DetailPass pass, in DetailScope operation) =>

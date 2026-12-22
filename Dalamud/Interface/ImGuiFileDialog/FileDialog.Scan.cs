@@ -23,24 +23,40 @@ public partial class FileDialog
     private bool notifySortOnSuccess;
     private string? scanError;
 
+    /// <summary>The status of the requested directory listing.</summary>
     internal enum ScanState
     {
+        /// <summary>No scan is pending.</summary>
         Idle,
+
+        /// <summary>The dialog is waiting for the sorted listing.</summary>
         Loading,
+
+        /// <summary>The dialog has accepted the listing.</summary>
         Ready,
+
+        /// <summary>The scan failed and can be retried.</summary>
         Failed,
     }
 
+    /// <summary>Gets the reader that supplies directory entries for this dialog.</summary>
     internal DirectoryReader Reader { get; init; } = DirectoryReader.Shared;
 
+    /// <summary>Gets the status of the current scan.</summary>
     internal ScanState State { get; private set; }
 
+    /// <summary>Gets the rows that match the current search.</summary>
     internal IReadOnlyList<FileStruct> VisibleFiles => string.IsNullOrEmpty(this.searchBuffer) ? this.files : this.searchResults;
 
+    /// <summary>Gets the last successfully listed path, or null before the first successful scan.</summary>
     internal string? AcceptedPath => this.pathDecomposition.Count == 0 ? null : this.currentPath;
 
+    /// <summary>Requests the listing for a directory in the current view.</summary>
+    /// <param name="name">The directory name or <c>..</c> for the parent.</param>
     internal void SelectDirectory(string name) => this.SetPath(this.GetEntryPath(name));
 
+    /// <summary>Clears the selection and requests a new listing.</summary>
+    /// <param name="path">The directory to open.</param>
     internal void SetPath(string path)
     {
         this.destination = new Destination(path);
@@ -53,9 +69,10 @@ public partial class FileDialog
         this.RequestListing();
     }
 
+    /// <summary>Restarts the scan for the requested destination.</summary>
     internal void RetryListing() => this.RequestListing();
 
-    // Only the owner consumes the current task. Even a completed scan is discarded on replacement.
+    /// <summary>Applies the latest completed scan on the dialog thread, discarding superseded results.</summary>
     internal void UpdateListing()
     {
         if (!this.visible || this.pendingListing is not { IsCompletedSuccessfully: true } completed)
@@ -230,14 +247,45 @@ public partial class FileDialog
             this.pendingListing = ScanAsync(this.Reader, request, previous, this.scanCancellation.Token);
     }
 
+    /// <summary>Metadata read before formatting a listing row.</summary>
+    /// <param name="Name">The entry name within the directory.</param>
+    /// <param name="IsDirectory">Whether the entry is a directory.</param>
+    /// <param name="Modified">The local time of the last write.</param>
+    /// <param name="Length">The file size in bytes, or zero for a directory.</param>
     internal readonly record struct DirectoryEntry(string Name, bool IsDirectory, DateTime Modified, long Length = 0);
 
+    private readonly record struct Destination(string Input)
+    {
+        // Capture relative inputs now, including Home ("."). Full path expansion can probe short names.
+        private string? BasePath { get; } = Path.IsPathFullyQualified(Input) ? null : Environment.CurrentDirectory;
+
+        public string Resolve()
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(this.Input);
+            var path = this.Input.Length == 2 && this.Input[1] == ':' ? this.Input + '\\' : this.Input;
+            var full = Path.TrimEndingDirectorySeparator(this.BasePath == null ? Path.GetFullPath(path) : Path.GetFullPath(path, this.BasePath));
+            if (full.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                var separator = full.IndexOf('\\', 2);
+                if (separator <= 2 || separator == full.Length - 1)
+                    throw new DirectoryNotFoundException("Specify a network share.");
+            }
+
+            return full;
+        }
+    }
+
+    /// <summary>Limits concurrent scans that use the same directory reader.</summary>
+    /// <param name="read">Enumerates entries for a path, directory-only flag and cancellation token.</param>
     internal sealed class DirectoryReader(Func<string, bool, CancellationToken, IEnumerable<DirectoryEntry>> read)
     {
+        /// <summary>Gets the default reader shared by file dialogs.</summary>
         internal static DirectoryReader Shared { get; } = new(Enumerate);
 
+        /// <summary>Gets the semaphore that bounds concurrent scans.</summary>
         internal SemaphoreSlim Slots { get; } = new(2, 2);
 
+        /// <summary>Gets the function that enumerates directory entries.</summary>
         internal Func<string, bool, CancellationToken, IEnumerable<DirectoryEntry>> Read { get; } = read;
 
         private static IEnumerable<DirectoryEntry> Enumerate(string path, bool directoriesOnly, CancellationToken token)
@@ -259,27 +307,6 @@ public partial class FileDialog
                     return !directoriesOnly || entry.IsDirectory;
                 },
             };
-        }
-    }
-
-    private readonly record struct Destination(string Input)
-    {
-        // Capture relative inputs now, including Home ("."). Full path expansion can probe short names.
-        private string? BasePath { get; } = Path.IsPathFullyQualified(Input) ? null : Environment.CurrentDirectory;
-
-        public string Resolve()
-        {
-            ArgumentException.ThrowIfNullOrWhiteSpace(this.Input);
-            var path = this.Input.Length == 2 && this.Input[1] == ':' ? this.Input + '\\' : this.Input;
-            var full = Path.TrimEndingDirectorySeparator(this.BasePath == null ? Path.GetFullPath(path) : Path.GetFullPath(path, this.BasePath));
-            if (full.StartsWith(@"\\", StringComparison.Ordinal))
-            {
-                var separator = full.IndexOf('\\', 2);
-                if (separator <= 2 || separator == full.Length - 1)
-                    throw new DirectoryNotFoundException("Specify a network share.");
-            }
-
-            return full;
         }
     }
 

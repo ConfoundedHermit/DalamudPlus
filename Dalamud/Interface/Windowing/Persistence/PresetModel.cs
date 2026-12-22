@@ -63,12 +63,6 @@ internal class PresetModel
         public float? BlurFactorOverride { get; set; }
 
         /// <summary>
-        /// Gets or sets a value indicating whether a stored entry may still reference this instance.
-        /// </summary>
-        [JsonIgnore]
-        internal bool MayBeStored { get; set; }
-
-        /// <summary>
         /// Gets a value indicating whether this preset is in the default state.
         /// </summary>
         [JsonIgnore]
@@ -76,5 +70,11 @@ internal class PresetModel
             !this.IsPinned &&
             !this.IsClickThrough &&
             !this.Alpha.HasValue;
+
+        /// <summary>
+        /// Gets or sets a value indicating whether a stored entry may still reference this instance.
+        /// </summary>
+        [JsonIgnore]
+        internal bool MayBeStored { get; set; }
     }
 }

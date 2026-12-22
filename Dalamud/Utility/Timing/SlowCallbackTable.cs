@@ -7,18 +7,43 @@ namespace Dalamud.Utility.Timing;
 /// <summary>Local review labels. These stages have no collector codes.</summary>
 internal enum CallbackPhase : byte
 {
+    /// <summary>A plugin's full Draw dispatch, including any suppressed attempt.</summary>
     PluginDraw,
+
+    /// <summary>Invoking one subscribed Draw handler.</summary>
     PluginDrawHandler,
+
+    /// <summary>Invoking one plugin Update handler.</summary>
     PluginUpdateHandler,
+
+    /// <summary>Invoking one handler to open the plugin's main UI.</summary>
     OpenMain,
+
+    /// <summary>Invoking one handler to open the plugin's configuration UI.</summary>
     OpenConfig,
+
+    /// <summary>Updating a window on its first attempt to open.</summary>
     WindowUpdate,
+
+    /// <summary>Checking draw conditions on the first attempt to open a window.</summary>
     WindowConditions,
+
+    /// <summary>Invoking OnOpen when the window opens.</summary>
     WindowOnOpen,
+
+    /// <summary>Running PreDraw on the opening frame.</summary>
     WindowPreDraw,
+
+    /// <summary>Drawing window contents for the first time after opening.</summary>
     WindowFirstDraw,
+
+    /// <summary>Running PostDraw on the opening frame.</summary>
     WindowPostDraw,
+
+    /// <summary>Updating the framework configuration.</summary>
     Configuration,
+
+    /// <summary>Running scheduled work on the framework thread.</summary>
     Scheduler,
 }
 
@@ -29,6 +54,9 @@ internal readonly record struct SlowCallbackRecord(
     int Ordinal, CallbackPhase Phase, DetailResult Result)
 {
     /// <summary>Orders longer spans first, breaking ties by earlier entry and then invocation.</summary>
+    /// <param name="left">The first completion.</param>
+    /// <param name="right">The second completion.</param>
+    /// <returns>A negative value if the first ranks higher, zero for a tie, or a positive value otherwise.</returns>
     internal static int Compare(in SlowCallbackRecord left, in SlowCallbackRecord right)
     {
         var duration = (right.EndTick - right.StartTick).CompareTo(left.EndTick - left.StartTick);
@@ -62,6 +90,7 @@ internal sealed class SlowCallbackTable(int capacity)
     internal void Start() => Interlocked.Increment(ref this.started);
 
     /// <summary>Offers one completion without waiting for another producer.</summary>
+    /// <param name="row">The completed callback to rank within its group.</param>
     internal void Offer(in SlowCallbackRecord row)
     {
         var group = row.Phase switch
@@ -84,6 +113,9 @@ internal sealed class SlowCallbackTable(int capacity)
     }
 
     /// <summary>Copies only published completions within the measured range.</summary>
+    /// <param name="start">The inclusive start tick.</param>
+    /// <param name="cutoff">The exclusive stop tick.</param>
+    /// <returns>The ranked callbacks and counts of discarded and lost observations.</returns>
     internal SlowCallbackSummary Freeze(long start, long cutoff)
     {
         this.Seal();
@@ -112,6 +144,9 @@ internal sealed class SlowCallbackTable(int capacity)
         private readonly Snapshot[] snapshots = new Snapshot[2];
         private int state;
 
+        /// <summary>Attempts to claim the group's only writer slot.</summary>
+        /// <param name="previous">On success, the published snapshot index to pass to <see cref="Publish"/>.</param>
+        /// <returns>Whether the group was open and the writer slot was acquired.</returns>
         internal bool TryReserve(out int previous)
         {
             previous = Volatile.Read(ref this.state);
@@ -119,6 +154,9 @@ internal sealed class SlowCallbackTable(int capacity)
                    Interlocked.CompareExchange(ref this.state, previous | Writing, previous) == previous;
         }
 
+        /// <summary>Publishes updated rankings and counts unless the group was sealed during the write.</summary>
+        /// <param name="previous">The snapshot index returned by the successful reservation.</param>
+        /// <param name="row">The completed callback to rank.</param>
         internal void Publish(int previous, in SlowCallbackRecord row)
         {
             var current = this.snapshots[previous];
@@ -146,8 +184,14 @@ internal sealed class SlowCallbackTable(int capacity)
             Interlocked.CompareExchange(ref this.state, 1 - previous, previous | Writing);
         }
 
+        /// <summary>Closes the group to further reservations and publications.</summary>
         internal void Seal() => Interlocked.Or(ref this.state, Closed);
 
+        /// <summary>Appends retained completions in the measured range from the sealed group.</summary>
+        /// <param name="rows">The destination for the retained callbacks.</param>
+        /// <param name="start">The inclusive start tick.</param>
+        /// <param name="cutoff">The exclusive stop tick.</param>
+        /// <returns>The count of completions discarded by the group's capacity limit.</returns>
         internal long CopyTo(ImmutableArray<SlowCallbackRecord>.Builder rows, long start, long cutoff)
         {
             var snapshot = this.snapshots[Volatile.Read(ref this.state) & 1];

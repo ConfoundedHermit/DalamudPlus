@@ -141,6 +141,57 @@ internal static class FrameTimingCaptureSummary
                         right.HasCaptureControls));
     }
 
+    /// <summary>Builds intervals only within a single uninterrupted active period and outside known losses.</summary>
+    /// <param name="entries">Time-ordered raw callbacks or matched deliveries.</param>
+    /// <param name="losses">Ordered inclusive bounds on lost entries.</param>
+    /// <param name="uncertainFromTick">The first tick of unresolved cadence.</param>
+    /// <param name="canEstablishAdjacency">Whether the read can establish consecutive entries.</param>
+    /// <param name="cancellationToken">Cancels the scan.</param>
+    /// <param name="periods">Half-open active periods, or a default array for continuous cadence.</param>
+    /// <returns>The confirmed adjacent intervals.</returns>
+    internal static ImmutableArray<FrameTimingInterval> BuildIntervals(
+        ImmutableArray<FrameTimingRecord> entries, ImmutableArray<FrameTimingInterval> losses, long? uncertainFromTick,
+        bool canEstablishAdjacency, CancellationToken cancellationToken, ImmutableArray<FrameTimingInterval> periods = default)
+    {
+        if (!canEstablishAdjacency || entries.Length < 2)
+            return [];
+
+        var intervals = ImmutableArray.CreateBuilder<FrameTimingInterval>(entries.Length - 1);
+        var nextLoss = 0;
+        var period = 0;
+        for (var i = 1; i < entries.Length; i++)
+        {
+            if ((i & CancellationCheckMask) == 0)
+                cancellationToken.ThrowIfCancellationRequested();
+
+            var previousTick = entries.ItemRef(i - 1).StartTick;
+            var currentTick = entries.ItemRef(i).StartTick;
+            if (currentTick >= uncertainFromTick)
+                break;
+
+            if (!periods.IsDefault)
+            {
+                while (period < periods.Length && periods[period].EndTick <= currentTick)
+                    period++;
+                if (period == periods.Length || periods[period].StartTick > previousTick)
+                    continue;
+            }
+
+            while (nextLoss < losses.Length && losses[nextLoss].EndTick < previousTick)
+            {
+                if ((nextLoss & CancellationCheckMask) == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                nextLoss++;
+            }
+
+            if (nextLoss == losses.Length || losses[nextLoss].StartTick > currentTick)
+                intervals.Add(new(previousTick, currentTick));
+        }
+
+        return intervals.DrainToImmutable();
+    }
+
     /// <summary>Builds cadence intervals only for adjacent entries observed in the same read.</summary>
     /// <param name="records">Retained records in chronological order.</param>
     /// <param name="cutoff">The exclusive upper bound for callback entries.</param>
@@ -274,56 +325,5 @@ internal static class FrameTimingCaptureSummary
 
         cancellationToken.ThrowIfCancellationRequested();
         return cadence.MoveToImmutable();
-    }
-
-    /// <summary>Builds intervals only within a single uninterrupted active period and outside known losses.</summary>
-    /// <param name="entries">Time-ordered raw callbacks or matched deliveries.</param>
-    /// <param name="losses">Ordered inclusive bounds on lost entries.</param>
-    /// <param name="uncertainFromTick">The first tick of unresolved cadence.</param>
-    /// <param name="canEstablishAdjacency">Whether the read can establish consecutive entries.</param>
-    /// <param name="cancellationToken">Cancels the scan.</param>
-    /// <param name="periods">Half-open active periods, or a default array for continuous cadence.</param>
-    /// <returns>The confirmed adjacent intervals.</returns>
-    internal static ImmutableArray<FrameTimingInterval> BuildIntervals(
-        ImmutableArray<FrameTimingRecord> entries, ImmutableArray<FrameTimingInterval> losses, long? uncertainFromTick,
-        bool canEstablishAdjacency, CancellationToken cancellationToken, ImmutableArray<FrameTimingInterval> periods = default)
-    {
-        if (!canEstablishAdjacency || entries.Length < 2)
-            return [];
-
-        var intervals = ImmutableArray.CreateBuilder<FrameTimingInterval>(entries.Length - 1);
-        var nextLoss = 0;
-        var period = 0;
-        for (var i = 1; i < entries.Length; i++)
-        {
-            if ((i & CancellationCheckMask) == 0)
-                cancellationToken.ThrowIfCancellationRequested();
-
-            var previousTick = entries.ItemRef(i - 1).StartTick;
-            var currentTick = entries.ItemRef(i).StartTick;
-            if (currentTick >= uncertainFromTick)
-                break;
-
-            if (!periods.IsDefault)
-            {
-                while (period < periods.Length && periods[period].EndTick <= currentTick)
-                    period++;
-                if (period == periods.Length || periods[period].StartTick > previousTick)
-                    continue;
-            }
-
-            while (nextLoss < losses.Length && losses[nextLoss].EndTick < previousTick)
-            {
-                if ((nextLoss & CancellationCheckMask) == 0)
-                    cancellationToken.ThrowIfCancellationRequested();
-
-                nextLoss++;
-            }
-
-            if (nextLoss == losses.Length || losses[nextLoss].StartTick > currentTick)
-                intervals.Add(new(previousTick, currentTick));
-        }
-
-        return intervals.DrainToImmutable();
     }
 }

@@ -16,10 +16,13 @@ internal sealed class ConsoleLogHistory(int size) : IReadOnlyList<LogEntry>
     private readonly List<LogEntry[]> pages = [];
     private int first;
 
+    /// <inheritdoc/>
     public int Count { get; private set; }
 
+    /// <summary>Gets the maximum number of rows retained.</summary>
     internal int Size { get; private set; } = size;
 
+    /// <inheritdoc/>
     public LogEntry this[int index]
     {
         get
@@ -30,14 +33,18 @@ internal sealed class ConsoleLogHistory(int size) : IReadOnlyList<LogEntry>
         }
     }
 
+    /// <inheritdoc/>
     public IEnumerator<LogEntry> GetEnumerator()
     {
         for (var i = 0; i < this.Count; i++)
             yield return this[i];
     }
 
+    /// <inheritdoc/>
     IEnumerator IEnumerable.GetEnumerator() => this.GetEnumerator();
 
+    /// <summary>Appends a row, replacing the oldest row when full.</summary>
+    /// <param name="entry">The new row.</param>
     internal void Add(LogEntry entry)
     {
         var slot = this.Count;
@@ -56,6 +63,7 @@ internal sealed class ConsoleLogHistory(int size) : IReadOnlyList<LogEntry>
         this.pages[slot / PageSize][slot % PageSize] = entry;
     }
 
+    /// <summary>Releases all pages while keeping the row limit.</summary>
     internal void Clear()
     {
         this.pages.Clear();
@@ -63,6 +71,9 @@ internal sealed class ConsoleLogHistory(int size) : IReadOnlyList<LogEntry>
         this.Count = 0;
     }
 
+    /// <summary>Retains the newest rows that fit the new limit.</summary>
+    /// <param name="limit">The new row capacity.</param>
+    /// <returns>This history if it can be resized in place, otherwise a replacement.</returns>
     internal ConsoleLogHistory Resize(int limit)
     {
         if (this.first == 0 && this.Count <= limit)

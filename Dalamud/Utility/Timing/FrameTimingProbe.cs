@@ -59,6 +59,10 @@ internal readonly ref struct FrameTimingProbe
     /// <summary>Gets the optional GPU evidence for the capture that admitted this operation.</summary>
     internal FrameTimingGpuBuffer? Gpu => this.detail.Cursor.Buffer?.Gpu;
 
+    /// <summary>Gets the source and role associated with the active renderer invocation.</summary>
+    internal (FrameTimingSource Source, FrameTimingRole Role) ReplayAttribution =>
+        this.IsActive && this.source >= FrameTimingSource.DxgiPresent ? (this.source, this.role) : default;
+
     private bool IsActive => this.session is not null &&
                              this.admission.Session == this.session && this.admission.OperationId == this.operationId;
 
@@ -85,10 +89,6 @@ internal readonly ref struct FrameTimingProbe
     /// <param name="owner">The session recording the entry.</param>
     /// <returns>The operation ID, or zero if the probe is inactive or belongs to another session.</returns>
     internal long OperationIdFor(FrameTimingSession owner) => this.IsActive && this.session == owner ? this.operationId : 0;
-
-    /// <summary>Gets the source and role associated with the active renderer invocation.</summary>
-    internal (FrameTimingSource Source, FrameTimingRole Role) ReplayAttribution =>
-        this.IsActive && this.source >= FrameTimingSource.DxgiPresent ? (this.source, this.role) : default;
 
     /// <summary>Completes the independent capture point even when the renderer had no live parent.</summary>
     /// <param name="entry">The captured entry for this invocation, or the default value if none was recorded.</param>

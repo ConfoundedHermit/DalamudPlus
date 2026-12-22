@@ -252,7 +252,7 @@ public sealed class FrameTimingPluginTests : IDisposable
             tick();
             managed.End();
             update.End();
-        }, TestContext.Current.CancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default).WaitAsync(Limit);
+        }, TestContext.Current.CancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default).WaitAsync(Limit, CancellationToken.None);
 
         Assert.True(ranBeforeUpdate);
         var frozen = Stop();

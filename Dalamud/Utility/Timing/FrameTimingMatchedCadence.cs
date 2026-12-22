@@ -103,6 +103,7 @@ internal sealed class FrameTimingMatchedCadence
 
             entries = filtered.MoveToImmutable();
         }
+
         var attributionLosses = missing?.DrainToImmutable() ?? [];
         if (!attributionLosses.IsEmpty)
         {

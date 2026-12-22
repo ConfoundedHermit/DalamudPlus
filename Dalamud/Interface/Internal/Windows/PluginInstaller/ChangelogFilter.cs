@@ -20,20 +20,33 @@ internal sealed class ChangelogFilter(Func<Action, Task>? run = null) : IDisposa
     private CancellationTokenSource? cancellation;
     private bool disposed;
 
+    /// <summary>Readiness of the changelog view for the current selection.</summary>
     internal enum State
     {
+        /// <summary>The source list is unavailable or still loading.</summary>
         Loading,
+
+        /// <summary>The reload failed or was canceled.</summary>
         Failed,
+
+        /// <summary>The filter is waiting for a worker to finish.</summary>
         Searching,
+
+        /// <summary>The selected entries are ready to draw.</summary>
         Ready,
     }
 
+    /// <summary>Gets the task occupying the filter worker slot, if any.</summary>
     internal Task? Pending => this.pending;
 
+    /// <summary>Gets the number of visible entries when the view is ready.</summary>
     internal int Count => this.positions?.Count ?? this.source?.Count ?? 0;
 
+    /// <summary>Gets an entry from the ready view.</summary>
+    /// <param name="index">The zero-based position in display order.</param>
     internal IChangelogEntry this[int index] => this.source![this.positions?[index] ?? index];
 
+    /// <inheritdoc/>
     public void Dispose()
     {
         this.disposed = true;
@@ -41,6 +54,7 @@ internal sealed class ChangelogFilter(Func<Action, Task>? run = null) : IDisposa
         this.pending = null;
     }
 
+    /// <summary>Cancels filtering and releases the source list and cached titles.</summary>
     internal void Close()
     {
         this.Invalidate();
@@ -49,6 +63,7 @@ internal sealed class ChangelogFilter(Func<Action, Task>? run = null) : IDisposa
         this.plugins.Clear();
     }
 
+    /// <summary>Discards the current selection and its results while keeping the source list.</summary>
     internal void Invalidate()
     {
         if (this.selection == null)
@@ -66,6 +81,12 @@ internal sealed class ChangelogFilter(Func<Action, Task>? run = null) : IDisposa
     }
 
     /// <summary>Polls the download and worker on the owner. Only a ready view can be drawn.</summary>
+    /// <param name="source">The published changelog entries, if available.</param>
+    /// <param name="reload">The task refreshing the source list, if any.</param>
+    /// <param name="query">The title search text.</param>
+    /// <param name="displayDalamud">Whether to include Dalamud releases.</param>
+    /// <param name="displayPlugins">Whether to include plugin releases.</param>
+    /// <returns>The state of the requested view.</returns>
     internal State Refresh(
         IReadOnlyList<IChangelogEntry>? source, Task? reload, string query, bool displayDalamud, bool displayPlugins)
     {

@@ -13,9 +13,16 @@ namespace Dalamud.Interface.Internal.Windows;
 /// <summary>Owns console history on the framework thread. Only one batch can be outstanding.</summary>
 internal sealed class ConsoleLogProcessor : IDisposable
 {
+    /// <summary>The maximum number of events taken from the queue per batch.</summary>
     internal const int MaxEvents = 128;
+
+    /// <summary>The character budget per batch, allowing one oversized event to make progress.</summary>
     internal const int MaxCharacters = (256 * 1024) / sizeof(char);
+
+    /// <summary>The maximum number of new rows prepared per batch.</summary>
     internal const int MaxRows = 256;
+
+    /// <summary>The maximum number of history rows in one rebuild batch.</summary>
     internal const int HistoryChunk = 1024;
 
     private readonly InputQueue input;
@@ -31,6 +38,11 @@ internal sealed class ConsoleLogProcessor : IDisposable
     private CancellationTokenSource? cancellation;
     private bool disposed;
 
+    /// <summary>Initializes a new instance of the <see cref="ConsoleLogProcessor"/> class.</summary>
+    /// <param name="limit">The row capacity of each history.</param>
+    /// <param name="input">The queue of incoming log events.</param>
+    /// <param name="filter">The initial console filters.</param>
+    /// <param name="run">An optional scheduler for batch work.</param>
     internal ConsoleLogProcessor(int limit, InputQueue input, Filter filter, Func<Action, Task>? run = null)
     {
         this.input = input;
@@ -40,16 +52,22 @@ internal sealed class ConsoleLogProcessor : IDisposable
         this.Filtered = new(limit);
     }
 
+    /// <summary>Gets the retained rows before filtering.</summary>
     internal ConsoleLogHistory Raw { get; private set; }
 
+    /// <summary>Gets the visible history, kept in place until a rebuild finishes.</summary>
     internal ConsoleLogHistory Filtered { get; private set; }
 
+    /// <summary>Gets the number of filtered rows that scrolled out of the view published by the latest update.</summary>
     internal int NewRolledLines { get; private set; }
 
+    /// <summary>Gets the expression that timed out and suspended filtering, if any.</summary>
     internal string? TimedOutPattern { get; private set; }
 
+    /// <summary>Gets the outstanding batch task, if any.</summary>
     internal Task? Pending => this.pending;
 
+    /// <inheritdoc/>
     public void Dispose()
     {
         this.disposed = true;
@@ -57,12 +75,15 @@ internal sealed class ConsoleLogProcessor : IDisposable
         this.pending = null;
     }
 
+    /// <summary>Discards history and queued events and invalidates any outstanding batch.</summary>
     internal void Clear()
     {
         this.Reset();
         this.input.Clear();
     }
 
+    /// <summary>Resizes both histories and restarts any active rebuild at its original cutoff.</summary>
+    /// <param name="limit">The new row capacity of each history.</param>
     internal void Resize(int limit)
     {
         if (this.Raw.Size == limit)
@@ -77,6 +98,9 @@ internal sealed class ConsoleLogProcessor : IDisposable
         }
     }
 
+    /// <summary>Changes the filter for incoming rows.</summary>
+    /// <param name="filter">The new filter revision.</param>
+    /// <param name="refilter">Whether to rebuild the visible history with the new filter.</param>
     internal void SetFilter(Filter filter, bool refilter = true)
     {
         this.CancelMatching();
@@ -88,6 +112,7 @@ internal sealed class ConsoleLogProcessor : IDisposable
             this.StartRebuild(filter, this.Raw.Count == 0 ? default : this.Raw[^1].Data.Id);
     }
 
+    /// <summary>Applies completed work and schedules the next batch without waiting for the worker.</summary>
     internal void Update()
     {
         this.NewRolledLines = 0;
@@ -288,7 +313,7 @@ internal sealed class ConsoleLogProcessor : IDisposable
             for (var i = 0; i < result.History.Length; i++)
             {
                 var entry = this.Raw[scan.Next++];
-                Debug.Assert(entry.Data.Id == result.History[i].Id);
+                Debug.Assert(entry.Data.Id == result.History[i].Id, "The history row changed while the worker was filtering it.");
                 if (result.Matches[i])
                     scan.Matches.Add(entry);
             }
@@ -345,16 +370,20 @@ internal sealed class ConsoleLogProcessor : IDisposable
         }
     }
 
+    private readonly record struct Cursor(int Event, int Offset);
+
     private sealed class Rebuild(Filter filter, (long Sequence, int Offset) through, int limit)
     {
-        public readonly Filter Filter = filter;
-        public readonly (long Sequence, int Offset) Through = through;
-        public readonly ConsoleLogHistory Matches = new(limit);
-        public int Next;
-        public int Rolled;
-    }
+        public Filter Filter { get; } = filter;
 
-    private readonly record struct Cursor(int Event, int Offset);
+        public (long Sequence, int Offset) Through { get; } = through;
+
+        public ConsoleLogHistory Matches { get; } = new(limit);
+
+        public int Next { get; set; }
+
+        public int Rolled { get; set; }
+    }
 
     private sealed record Prepared(List<Line> Rows, Cursor Next);
 

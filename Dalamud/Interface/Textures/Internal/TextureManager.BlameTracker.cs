@@ -39,7 +39,7 @@ internal sealed partial class TextureManager
         /// <summary>Gets the raw image specification.</summary>
         RawImageSpecification RawSpecs { get; }
 
-        /// <summary>Gets whether the resource has released its tag.</summary>
+        /// <summary>Gets a value indicating whether the resource has released its tag.</summary>
         bool IsReleased { get; }
 
         /// <summary>Gets or sets the texture window's row position, independent of sweep compaction.</summary>
@@ -148,7 +148,7 @@ internal sealed partial class TextureManager
         /// <summary>Gets the tracked entries. Read only while holding <see cref="BlameTrackerLock"/>.</summary>
         internal IReadOnlyList<IBlameableDalamudTextureWrap> Entries => this.entries;
 
-        /// <summary>Gets whether the tracker has stopped accepting entries and previews.</summary>
+        /// <summary>Gets a value indicating whether the tracker has stopped accepting entries and previews.</summary>
         internal bool Closed { get; private set; }
 
         /// <summary>Registers a new tag for the next sweep.</summary>

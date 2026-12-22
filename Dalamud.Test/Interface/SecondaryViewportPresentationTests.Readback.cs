@@ -61,7 +61,7 @@ public partial class SecondaryViewportPresentationTests
     [InlineData(StagedReadResult.MapFailed)]
     [InlineData(StagedReadResult.CanceledDuringMap)]
     [InlineData(StagedReadResult.InvalidPitch)]
-    public void QueuedReadStagesOnceAndPollsAtMostOncePerLaterPhase(StagedReadResult outcome)
+    public async Task QueuedReadStagesOnceAndPollsAtMostOncePerLaterPhase(StagedReadResult outcome)
     {
         var manager = CreateReadbackManager(out var renderLock, out var queue);
         var fallback = outcome is StagedReadResult.CapacityExceeded or StagedReadResult.ForeignDevice;
@@ -170,22 +170,24 @@ public partial class SecondaryViewportPresentationTests
                 Drain();
             }
         });
+        // Only cancellation of the read itself can satisfy the cancellation case.
+        var completion = read.WaitAsync(Limit, CancellationToken.None);
         if (outcome is StagedReadResult.CreationFailed or StagedReadResult.MapFailed)
         {
-            var error = Assert.Throws<COMException>(() => read.WaitAsync(Limit).GetAwaiter().GetResult());
+            var error = await Assert.ThrowsAsync<COMException>(() => completion);
             Assert.Equal(unchecked((int)0x80004005), error.HResult);
         }
         else if (outcome == StagedReadResult.CanceledDuringMap)
         {
-            Assert.ThrowsAny<OperationCanceledException>(() => read.WaitAsync(Limit).GetAwaiter().GetResult());
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => completion);
         }
         else if (outcome == StagedReadResult.InvalidPitch)
         {
-            Assert.Throws<OverflowException>(() => read.WaitAsync(Limit).GetAwaiter().GetResult());
+            await Assert.ThrowsAsync<OverflowException>(() => completion);
         }
         else
         {
-            var image = read.WaitAsync(Limit).GetAwaiter().GetResult();
+            var image = await completion;
             Assert.Equal(new RawImageSpecification(2, 1, (int)DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM, 16), image.Specification);
             Assert.Equal(bytes, image.RawData);
             Assert.Single(records, r => r.Phase == DetailPhase.ReadbackCopy);
@@ -583,7 +585,8 @@ public partial class SecondaryViewportPresentationTests
             // Pixels alone cannot distinguish a one-image staging copy from copying the whole array.
             attempts.Clear();
             unmaps.Clear();
-            textures.GetRawImageAsync(source, default, true, token).GetAwaiter().GetResult();
+            var single = textures.GetRawImageAsync(source, default, true, token);
+            Assert.True(single.IsCompletedSuccessfully, single.Exception?.ToString());
             Assert.Equal(0u, Assert.Single(attempts));
             Assert.Equal(attempts, unmaps);
             Assert.Equal((3, 3), (entered, left));
@@ -628,7 +631,7 @@ public partial class SecondaryViewportPresentationTests
             PresentationTestFixture.Drain(queue);
             if (cancel)
             {
-                Assert.ThrowsAny<OperationCanceledException>(() => duplicate.WaitAsync(Limit).GetAwaiter().GetResult());
+                Assert.ThrowsAny<OperationCanceledException>(() => duplicate.WaitAsync(Limit, CancellationToken.None).GetAwaiter().GetResult());
                 bindings.AssertRestored(0);
                 return;
             }

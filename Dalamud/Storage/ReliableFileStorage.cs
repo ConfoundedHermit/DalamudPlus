@@ -400,12 +400,6 @@ internal class ReliableFileStorage : IInternalDisposableService, IInternalAsyncD
         }
     }
 
-    private sealed class FileGate
-    {
-        public readonly ReaderWriterLockSlim Gate = new();
-        public int Users;
-    }
-
     private readonly struct FileLease(ReliableFileStorage owner, string path, FileGate access, bool write) : IDisposable
     {
         public void Dispose()
@@ -416,6 +410,13 @@ internal class ReliableFileStorage : IInternalDisposableService, IInternalAsyncD
                 access.Gate.ExitReadLock();
             owner.ReleaseFile(path, access);
         }
+    }
+
+    private sealed class FileGate
+    {
+        public ReaderWriterLockSlim Gate { get; } = new();
+
+        public int Users { get; set; }
     }
 
     private class DbFile

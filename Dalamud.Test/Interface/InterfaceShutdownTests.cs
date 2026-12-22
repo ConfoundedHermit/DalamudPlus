@@ -294,7 +294,7 @@ public class InterfaceShutdownTests
         Assert.Equal(0, presentation.DescriptorCalls);
         Assert.Equal(0, presentation.GetDeviceCalls);
         Assert.Equal(0, presentation.ConstructorCalls);
-        await fixture.ClearHooks().WaitAsync(WorkerTimeout);
+        await fixture.ClearHooks().WaitAsync(WorkerTimeout, CancellationToken.None);
     }
 
     [Fact]

@@ -25,6 +25,12 @@ public partial class FileDialog
 
     private static Dictionary<string, IconColorItem> iconMap;
 
+    /// <summary>Gets a value indicating whether the listing and selection allow confirmation.</summary>
+    internal bool CanConfirm =>
+        this.State == ScanState.Ready &&
+        !string.IsNullOrEmpty(this.fileNameBuffer) &&
+        (!this.flags.HasFlag(ImGuiFileDialogFlags.SelectOnly) || this.selectedFileNames.Count > 0 || this.IsDirectoryMode());
+
     /// <summary>
     /// Draws the dialog.
     /// </summary>
@@ -725,11 +731,6 @@ public partial class FileDialog
 
         return res;
     }
-
-    internal bool CanConfirm =>
-        this.State == ScanState.Ready &&
-        !string.IsNullOrEmpty(this.fileNameBuffer) &&
-        (!this.flags.HasFlag(ImGuiFileDialogFlags.SelectOnly) || this.selectedFileNames.Count > 0 || this.IsDirectoryMode());
 
     private bool ConfirmOrOpenOverWriteFileDialogIfNeeded(bool lastAction)
     {

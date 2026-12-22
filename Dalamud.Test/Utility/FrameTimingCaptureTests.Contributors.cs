@@ -445,7 +445,7 @@ public partial class FrameTimingCaptureTests
         var details = frozen.Details!;
         var missing = details.Records.Last(row => row.Phase == DetailPhase.OverlayCallback);
         var partial = FrameTimingDetailProjection.Create(
-            details with { Records = details.Records.Remove(missing), Evicted = 1 }, frozen.Summary);
+            details with { Records = details.Records.Remove(missing), Evicted = 1 }, frozen.Summary, TestContext.Current.CancellationToken);
         foreach (var phase in new[] { DetailPhase.FrameworkTry, DetailPhase.FrameworkHold })
         {
             var series = partial.Distributions.Where(row => row.Longest.Phase == phase).ToArray();

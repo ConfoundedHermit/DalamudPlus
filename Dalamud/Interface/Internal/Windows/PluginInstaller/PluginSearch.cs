@@ -24,14 +24,19 @@ internal sealed class PluginSearch(Func<Action, Task>? run = null) : IDisposable
     private CancellationTokenSource? cancellation;
     private bool disposed;
 
+    /// <summary>Gets the query associated with the current scores.</summary>
     internal string AppliedQuery { get; private set; } = string.Empty;
 
+    /// <summary>Gets a value indicating whether the current plugin lists can be displayed.</summary>
     internal bool HasView { get; private set; } = true;
 
+    /// <summary>Gets a value indicating whether a search request is awaiting a result.</summary>
     internal bool IsSearching => this.key != null && this.pending != null;
 
+    /// <summary>Gets the task occupying the search worker slot, if any.</summary>
     internal Task? Pending => this.pending;
 
+    /// <inheritdoc/>
     public void Dispose()
     {
         this.disposed = true;
@@ -40,12 +45,14 @@ internal sealed class PluginSearch(Func<Action, Task>? run = null) : IDisposable
         this.entries.Clear();
     }
 
+    /// <summary>Cancels the search and restores the unfiltered view.</summary>
     internal void Clear()
     {
         this.InvalidateCatalog();
         this.HasView = true;
     }
 
+    /// <summary>Discards captured rows and scores until the replacement catalog is ready.</summary>
     internal void InvalidateCatalog()
     {
         this.InvalidateOrder();
@@ -56,6 +63,7 @@ internal sealed class PluginSearch(Func<Action, Task>? run = null) : IDisposable
         this.installed.Clear();
     }
 
+    /// <summary>Cancels a pending search while retaining the applied scores.</summary>
     internal void InvalidateOrder()
     {
         // The token belongs to exactly one window lifetime, catalog and input order.
@@ -69,6 +77,12 @@ internal sealed class PluginSearch(Func<Action, Task>? run = null) : IDisposable
     }
 
     /// <summary>Polls once after input handling. Only the UI owner may consume a completed result.</summary>
+    /// <param name="text">The requested search text.</param>
+    /// <param name="sort">The requested sort order.</param>
+    /// <param name="remotes">Available manifests in input order.</param>
+    /// <param name="locals">Installed plugins in input order.</param>
+    /// <param name="checkAvailable">Whether to check the available catalog on every poll.</param>
+    /// <returns>The latest result to apply, or null if the view has no new result.</returns>
     internal Result? Refresh(
         string text, PluginInstallerWindow.PluginSortKind sort, List<RemotePluginManifest> remotes, List<LocalPlugin> locals, bool checkAvailable)
     {
@@ -115,6 +129,10 @@ internal sealed class PluginSearch(Func<Action, Task>? run = null) : IDisposable
     }
 
     /// <summary>Records the new input order, rejecting a late reload during publication.</summary>
+    /// <param name="remotes">Available manifests in the new order.</param>
+    /// <param name="locals">Installed plugins in the new order.</param>
+    /// <param name="result">The search result being published, if any.</param>
+    /// <returns>Whether both catalogs could be captured without invalidating the result.</returns>
     internal bool CaptureOrder(List<RemotePluginManifest> remotes, List<LocalPlugin> locals, Result? result = null)
     {
         // After publication we can reuse both buffers. A canceled calculation can
@@ -127,6 +145,9 @@ internal sealed class PluginSearch(Func<Action, Task>? run = null) : IDisposable
         return false;
     }
 
+    /// <summary>Checks a manifest against the applied query using cached scores.</summary>
+    /// <param name="manifest">The manifest to check.</param>
+    /// <returns>Whether the query is blank or the manifest has a positive score.</returns>
     internal bool Matches(IPluginManifest manifest) =>
         string.IsNullOrWhiteSpace(this.AppliedQuery) ||
         (this.entries.TryGetValue(manifest, out var entry) && this.scores!.GetValueOrDefault(entry) > 0);

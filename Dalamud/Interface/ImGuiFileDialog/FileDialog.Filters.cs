@@ -11,6 +11,19 @@ public partial class FileDialog
     private List<FilterStruct> filters = [];
     private FilterStruct selectedFilter;
 
+    /// <summary>Selects a file filter and refreshes the listing if the filter changed.</summary>
+    /// <param name="index">The zero-based index in the filter list.</param>
+    internal void SetFilter(int index)
+    {
+        var filter = this.filters[index];
+        if (filter.CollectionFilters == this.selectedFilter.CollectionFilters)
+            return;
+
+        this.selectedFilter = filter;
+        this.ClearSelection();
+        this.RequestListing();
+    }
+
     [GeneratedRegex(@"[^,{}]+(\{([^{}]*?)\})?", RegexOptions.Compiled)]
     private static partial Regex FilterRegex();
 
@@ -79,17 +92,6 @@ public partial class FileDialog
         {
             this.selectedFilter = this.filters[0];
         }
-    }
-
-    internal void SetFilter(int index)
-    {
-        var filter = this.filters[index];
-        if (filter.CollectionFilters == this.selectedFilter.CollectionFilters)
-            return;
-
-        this.selectedFilter = filter;
-        this.ClearSelection();
-        this.RequestListing();
     }
 
     private void ApplyFilteringOnFileList()

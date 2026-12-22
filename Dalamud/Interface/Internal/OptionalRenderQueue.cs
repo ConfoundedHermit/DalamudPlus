@@ -27,7 +27,10 @@ internal sealed class OptionalRenderQueue
     /// <summary>The only points at which an independent job can run.</summary>
     internal enum Phase
     {
+        /// <summary>Run before the overlay draw.</summary>
         Before,
+
+        /// <summary>Run after the overlay draw.</summary>
         After,
     }
 
@@ -39,6 +42,23 @@ internal sealed class OptionalRenderQueue
         /// <param name="result">The completed result, if ready.</param>
         /// <returns>False to retry on a later presentation.</returns>
         bool TryExecute(out T result);
+    }
+
+    /// <summary>Exposes the work needed to schedule jobs of any result type.</summary>
+    private interface IEntry
+    {
+        /// <summary>Gets the resources charged for this job.</summary>
+        Cost Cost { get; }
+
+        /// <summary>Gets the position assigned on the most recent enqueue.</summary>
+        long Order { get; }
+
+        /// <summary>Runs one attempt and requeues the job if it needs another presentation.</summary>
+        void Execute();
+
+        /// <summary>Releases the job and completes its task.</summary>
+        /// <param name="error">The failure or cancellation that stopped the job, if any.</param>
+        void Finish(Exception? error);
     }
 
     /// <summary>Gets the completion of all owned work after intake closes.</summary>
@@ -138,11 +158,6 @@ internal sealed class OptionalRenderQueue
         }
     }
 
-    /// <summary>Shared reservations and the work allowed before and after a draw.</summary>
-    internal sealed record Limits(
-        int MaxJobs = 8, long MaxBytes = 128L << 20, int JobsPerPhase = 4,
-        long BytesPerPhase = 64L << 20, int OperationsPerPhase = 4, int PollsPerPhase = 2);
-
     /// <summary>Bytes held until disposal and the worst-case cost of each attempt, including busy polls.</summary>
     internal readonly record struct Cost(long RetainedBytes, long Bytes, int Operations = 1, bool Poll = false);
 
@@ -189,16 +204,10 @@ internal sealed class OptionalRenderQueue
         }
     }
 
-    private interface IEntry
-    {
-        Cost Cost { get; }
-
-        long Order { get; }
-
-        void Execute();
-
-        void Finish(Exception? error);
-    }
+    /// <summary>Shared reservations and the work allowed before and after a draw.</summary>
+    internal sealed record Limits(
+        int MaxJobs = 8, long MaxBytes = 128L << 20, int JobsPerPhase = 4,
+        long BytesPerPhase = 64L << 20, int OperationsPerPhase = 4, int PollsPerPhase = 2);
 
     // List membership under the gate is the single claim shared by cancellation, shutdown and execution.
     // Unlink on cancellation so even a long pause cannot accumulate shells for the next presentation.

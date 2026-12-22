@@ -344,7 +344,7 @@ public sealed class FrameTimingSanitizedDetailTests : IDisposable
         };
         var ready = Row(400, DetailPhase.ReadbackTexture) with { Link = submission.Id, StartTick = 1300, EndTick = 1320 };
         var capture = Capture(DetailGroup.Readback, [submission, busy, ready], []);
-        var frozen = FrameTimingDetailProjection.Create(capture.Details!, capture.Summary);
+        var frozen = FrameTimingDetailProjection.Create(capture.Details!, capture.Summary, TestContext.Current.CancellationToken);
         Assert.Equal(0, frozen.MissingLinks);
         var observed = Assert.Single(frozen.Distributions, row => row.Measurement == DetailMeasurement.ReadbackLatency);
         Assert.Equal(220, observed.Statistics.Max);

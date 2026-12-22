@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 
 namespace Dalamud.Interface.Textures.TextureWraps.Internal;
 
+/// <summary>Owns a texture containing a copy of an ImGui viewport's back buffer.</summary>
 internal sealed partial class ViewportTextureWrap
 {
     /// <summary>Shares one framework tick across a texture manager's recurring viewport copies.</summary>

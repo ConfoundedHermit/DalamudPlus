@@ -176,7 +176,7 @@ public class TexturePresentationDispatchTests
             {
                 actionCalls++;
                 actionThreadId = Environment.CurrentManagedThreadId;
-            });
+            }, CancellationToken.None);
             functionTask = fixture.Run(() =>
             {
                 functionCalls++;
@@ -323,23 +323,25 @@ public class TexturePresentationDispatchTests
     [Fact]
     public async Task HandoffKeepsCapacityUntilTheLoaderReleasesItsInput()
     {
+        var token = TestContext.Current.CancellationToken;
         var queue = new OptionalRenderQueue(new(MaxJobs: 2, MaxBytes: 8));
         const OptionalRenderQueue.Phase phase = OptionalRenderQueue.Phase.Before;
         var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Assert.True(queue.TryEnqueue<int>(
-            phase, new(8, 4), () => new TestJob(() => 1), out var task, retainUntil: released.Task));
+            phase, new(8, 4), () => new TestJob(() => 1), out var task, token, retainUntil: released.Task));
         Assert.True(queue.BeginPhase(phase).TryRunNext());
         Assert.Equal(1, await task);
-        Assert.False(queue.TryEnqueue<int>(phase, new(1, 1), () => throw new DispatchException(), out _));
+        Assert.False(queue.TryEnqueue<int>(phase, new(1, 1), () => throw new DispatchException(), out _, token));
         queue.Close();
         Assert.False(queue.Drained.IsCompleted);
-        released.SetCanceled();
-        await queue.Drained.WaitAsync(WorkerTimeout, TestContext.Current.CancellationToken);
+        released.SetCanceled(CancellationToken.None);
+        await queue.Drained.WaitAsync(WorkerTimeout, token);
     }
 
     [Fact]
-    public void OptionalAdmissionChargesPreparationAndExecutionAcrossBothPhases()
+    public async Task OptionalAdmissionChargesPreparationAndExecutionAcrossBothPhases()
     {
+        var token = TestContext.Current.CancellationToken;
         var queue = new OptionalRenderQueue(new(MaxJobs: 2, MaxBytes: long.MaxValue, BytesPerPhase: 8, OperationsPerPhase: 2));
         const OptionalRenderQueue.Phase before = OptionalRenderQueue.Phase.Before;
         const OptionalRenderQueue.Phase after = OptionalRenderQueue.Phase.After;
@@ -356,16 +358,16 @@ public class TexturePresentationDispatchTests
                 Reject(new(1, 1));
                 return 42;
             }, () => released++);
-        }, out var first));
+        }, out var first, token));
         Reject(new(2, 1));
-        Assert.True(queue.TryEnqueue<int>(after, new(1, 1), Prepare, out var second));
+        Assert.True(queue.TryEnqueue<int>(after, new(1, 1), Prepare, out var second, token));
         Reject(new(0, 1));
         Assert.Equal(0, released);
         Assert.True(queue.BeginPhase(before).TryRunNext());
-        Assert.Equal(42, first.GetAwaiter().GetResult());
+        Assert.Equal(42, await first);
         Assert.False(second.IsCompleted);
         Assert.Equal(1, released);
-        Assert.True(queue.TryEnqueue<int>(after, new(long.MaxValue - 1, 1), Prepare, out var third));
+        Assert.True(queue.TryEnqueue<int>(after, new(long.MaxValue - 1, 1), Prepare, out var third, token));
         queue.Close();
         Assert.True(second.IsCanceled && third.IsCanceled);
         Assert.Equal(3, released);
@@ -382,7 +384,7 @@ public class TexturePresentationDispatchTests
         void Reject(OptionalRenderQueue.Cost cost)
         {
             var previous = prepared;
-            Assert.False(queue.TryEnqueue<int>(after, cost, Prepare, out var rejected));
+            Assert.False(queue.TryEnqueue<int>(after, cost, Prepare, out var rejected, token));
             Assert.Null(rejected);
             Assert.Equal(previous, prepared);
         }
@@ -469,7 +471,7 @@ public class TexturePresentationDispatchTests
         using var caller = new CancellationTokenSource();
         Assert.True(queue.TryEnqueue<int>(
             phase, new(1, 1), () => new TestJob(() => throw new DispatchException()), out var canceled, caller.Token));
-        Assert.True(queue.TryEnqueue<int>(phase, new(1, 1), () => new TestJob(() => 1), out var next));
+        Assert.True(queue.TryEnqueue<int>(phase, new(1, 1), () => new TestJob(() => 1), out var next, TestContext.Current.CancellationToken));
         // The newer registration runs first, before the queue gets a chance to unlink the canceled job.
         using var registration = caller.Token.Register(() =>
         {
@@ -485,7 +487,7 @@ public class TexturePresentationDispatchTests
     }
 
     [Fact]
-    public void OptionalTerminalFailureKeepsPendingCleanupOnTheWorkerWhenCancellationFollows()
+    public async Task OptionalTerminalFailureKeepsPendingCleanupOnTheWorkerWhenCancellationFollows()
     {
         var queue = new OptionalRenderQueue();
         const OptionalRenderQueue.Phase phase = OptionalRenderQueue.Phase.Before;
@@ -498,13 +500,13 @@ public class TexturePresentationDispatchTests
         {
             started.Set();
             resume.Wait(WorkerTimeout);
-        }), out var first));
+        }), out var first, CancellationToken.None));
         Assert.True(queue.TryEnqueue<int>(
             phase, new(1, 1), () => new TestJob(() => 2, () => releases++), out var second, caller.Token));
         queue.Close(failure);
         try
         {
-            Assert.True(started.Wait(WorkerTimeout));
+            Assert.True(started.Wait(WorkerTimeout, TestContext.Current.CancellationToken));
             caller.Cancel();
             Assert.False(second.IsCompleted);
             Assert.Equal(0, releases);
@@ -512,7 +514,7 @@ public class TexturePresentationDispatchTests
         finally
         {
             resume.Set();
-            queue.Drained.WaitAsync(WorkerTimeout).GetAwaiter().GetResult();
+            await queue.Drained.WaitAsync(WorkerTimeout, CancellationToken.None);
         }
 
         Assert.Same(failure, first.Exception!.InnerException);
@@ -534,27 +536,28 @@ public class TexturePresentationDispatchTests
                 if (!queue.Drained.IsCompleted)
                     releases++;
             });
-        }, out var job));
+        }, out var job, CancellationToken.None));
         Assert.True(job.IsCanceled);
         Assert.Equal(1, releases);
         Assert.True(queue.Drained.IsCompletedSuccessfully);
     }
 
     [Fact]
-    public void OptionalFailuresReleaseCapacityAndPreserveTheOriginalError()
+    public async Task OptionalFailuresReleaseCapacityAndPreserveTheOriginalError()
     {
+        var token = TestContext.Current.CancellationToken;
         var queue = new OptionalRenderQueue(new(MaxJobs: 1));
         const OptionalRenderQueue.Phase phase = OptionalRenderQueue.Phase.Before;
         var error = new DispatchException();
-        Assert.True(queue.TryEnqueue<int>(phase, new(1, 1), () => throw error, out var preparation));
+        Assert.True(queue.TryEnqueue<int>(phase, new(1, 1), () => throw error, out var preparation, token));
         Assert.Same(error, preparation.Exception!.InnerException);
         Assert.True(queue.TryEnqueue<int>(
-            phase, new(1, 1), () => new TestJob(() => throw error, () => throw new InvalidOperationException()), out var execution));
+            phase, new(1, 1), () => new TestJob(() => throw error, () => throw new InvalidOperationException()), out var execution, token));
         Assert.True(queue.BeginPhase(phase).TryRunNext());
         Assert.Same(error, execution.Exception!.InnerException);
-        Assert.True(queue.TryEnqueue<int>(phase, new(1, 1), () => new TestJob(() => 3), out var success));
+        Assert.True(queue.TryEnqueue<int>(phase, new(1, 1), () => new TestJob(() => 3), out var success, token));
         Assert.True(queue.BeginPhase(phase).TryRunNext());
-        Assert.Equal(3, success.GetAwaiter().GetResult());
+        Assert.Equal(3, await success);
     }
 
     private sealed class TestJob(Func<int?> execute, Action? release = null) : OptionalRenderQueue.IJob<int>

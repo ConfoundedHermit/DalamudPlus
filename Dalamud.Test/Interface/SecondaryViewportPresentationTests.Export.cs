@@ -154,7 +154,7 @@ public partial class SecondaryViewportPresentationTests
             fixture.Route.Manager.CloseRenderQueues();
             cache.Manager.ScheduleEmptyTextureAsync().WaitAsync(Limit).GetAwaiter().GetResult();
             var load = cache.Wraps[(int)DalamudAsset.Empty4X4]!;
-            var error = Assert.ThrowsAny<OperationCanceledException>(() => load.WaitAsync(Limit).GetAwaiter().GetResult());
+            var error = Assert.ThrowsAny<OperationCanceledException>(() => load.WaitAsync(Limit, CancellationToken.None).GetAwaiter().GetResult());
             Assert.Same(error, Assert.Throws<AggregateException>(() => cache.Manager.Empty4X4).InnerException);
             Assert.Same(load, cache.Manager.GetDalamudTextureWrapAsync(DalamudAsset.Empty4X4));
         });

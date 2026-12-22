@@ -52,26 +52,26 @@ public class PluginCreationTests
         Task<object> result;
         try
         {
-            result = await start.WaitAsync(Limit);
+            result = await start.WaitAsync(Limit, token);
             Assert.False(result.IsCompleted);
             service.SetResult(expected);
-            await Task.WhenAny(result, posted.Task).WaitAsync(Limit);
+            await Task.WhenAny(result, posted.Task).WaitAsync(Limit, token);
             Assert.Equal(awaitInPlugin ? 1 : 0, posts);
             if (awaitInPlugin)
                 Assert.False(result.IsCompleted);
             else
-                Assert.Same(expected, await result.WaitAsync(Limit));
+                Assert.Same(expected, await result.WaitAsync(Limit, token));
         }
         finally
         {
             // Also unblock the first drain if creation waited before returning its task.
             service.TrySetResult(expected);
             nextTick.Set();
-            await owner.WaitAsync(Limit);
+            await owner.WaitAsync(Limit, CancellationToken.None);
         }
 
         if (awaitInPlugin)
-            Assert.Same(expected, await result.WaitAsync(Limit));
+            Assert.Same(expected, await result.WaitAsync(Limit, token));
 
         async Task<object> AwaitInPlugin()
         {
@@ -108,7 +108,7 @@ public class PluginCreationTests
         Assert.True(owner.Join(Limit));
         Assert.True(waiting);
         Assert.Equal(0, posts);
-        Assert.Same(expected, await call.WaitAsync(Limit));
+        Assert.Same(expected, await call.WaitAsync(Limit, TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -126,7 +126,7 @@ public class PluginCreationTests
     {
         var api = CreateInterface(new CreationScope(Task.FromResult(new object())));
         var result = api.CreateAsync<string>();
-        await Assert.ThrowsAsync<InvalidCastException>(() => result.WaitAsync(Limit));
+        await Assert.ThrowsAsync<InvalidCastException>(() => result.WaitAsync(Limit, TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -134,11 +134,12 @@ public class PluginCreationTests
     {
         var api = CreateInterface(new CreationScope());
         var failure = new InvalidOperationException();
-        var error = await Assert.ThrowsAsync<AggregateException>(() => api.CreateAsync<FailingService>(failure).WaitAsync(Limit));
+        var token = TestContext.Current.CancellationToken;
+        var error = await Assert.ThrowsAsync<AggregateException>(() => api.CreateAsync<FailingService>(failure).WaitAsync(Limit, token));
         Assert.Same(failure, Assert.IsType<TargetInvocationException>(error.InnerException).InnerException);
 
-        var call = Task.Run(() => api.Create<FailingService>(failure), TestContext.Current.CancellationToken);
-        var waitError = await Assert.ThrowsAsync<AggregateException>(() => call.WaitAsync(Limit));
+        var call = Task.Run(() => api.Create<FailingService>(failure), token);
+        var waitError = await Assert.ThrowsAsync<AggregateException>(() => call.WaitAsync(Limit, token));
         var constructorError = Assert.IsType<AggregateException>(waitError.InnerException);
         Assert.Same(failure, Assert.IsType<TargetInvocationException>(constructorError.InnerException).InnerException);
     }

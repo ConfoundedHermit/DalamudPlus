@@ -160,6 +160,10 @@ internal sealed class DetailBuffer(
     }
 
     /// <summary>Captures ancestry at entry without reserving or evicting a contributor slot.</summary>
+    /// <param name="phase">The callback stage about to start.</param>
+    /// <param name="owner">The plugin load, inherited from the enclosing callback for window stages.</param>
+    /// <param name="ordinal">The handler's position in the invocation list, or -1 if absent.</param>
+    /// <returns>The admitted stage, or an inactive stage if no entry was recorded.</returns>
     internal CallbackStage BeginStage(CallbackPhase phase, DetailOwner owner, int ordinal)
     {
         if (Volatile.Read(ref this.callbacks) is not { } table)
@@ -209,6 +213,8 @@ internal sealed class DetailBuffer(
     }
 
     /// <summary>Observes the return only in the buffer that admitted this stage.</summary>
+    /// <param name="row">The stage's entry and ancestry.</param>
+    /// <param name="result">The observed outcome.</param>
     internal void EndStage(in SlowCallbackRecord row, DetailResult result)
     {
         if (Volatile.Read(ref this.callbacks) is not { } table || !this.Enabled(DetailGroup.Plugins))
@@ -291,6 +297,9 @@ internal sealed class DetailBuffer(
     }
 
     /// <summary>Detaches local evidence independently of the surviving contributor window.</summary>
+    /// <param name="startTick">The inclusive start of the measured range.</param>
+    /// <param name="cutoff">The exclusive stop tick.</param>
+    /// <returns>The ranked callbacks and coverage counts, or null if no table remains.</returns>
     internal SlowCallbackSummary? FreezeSlowCallbacks(long startTick, long cutoff) =>
         Interlocked.Exchange(ref this.callbacks, null)?.Freeze(startTick, cutoff);
 
@@ -538,6 +547,8 @@ internal sealed class DetailBuffer(
         private readonly int[] cache = new int[MaxOwners];
 
         /// <summary>Copies an already resolved load or its explicit attribution status.</summary>
+        /// <param name="owner">The one-based owner ID or a nonpositive attribution status.</param>
+        /// <returns>The stored plugin identity or an unlabeled status.</returns>
         internal DetailOwner Get(int owner) => owner > 0
             ? new(this.labels[owner - 1]!, this.generations[owner - 1])
             : new(string.Empty, owner);

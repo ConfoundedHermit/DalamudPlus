@@ -14,6 +14,9 @@ internal sealed record PluginSearchRequest(
     string Query, PluginInstallerWindow.PluginSortKind Sort, CultureInfo Culture, PluginSearchRequest.Fields[] Available,
     PluginSearchRequest.Fields[] Installed, IReadOnlyDictionary<PluginSearchRequest.Fields, int>? PreviousScores)
 {
+    /// <summary>Scores both catalogs and selects the matching rows.</summary>
+    /// <param name="token">Cancellation for a superseded search.</param>
+    /// <returns>The scores and row positions for both catalogs.</returns>
     internal Result Calculate(CancellationToken token)
     {
         var matcher = new FuzzyMatcher(this.Query.ToLowerInvariant(), MatchMode.FuzzyParts);
@@ -57,10 +60,13 @@ internal sealed record PluginSearchRequest(
         return new(order, matches);
     }
 
+    /// <summary>Both catalog views and their shared manifest scores.</summary>
     internal sealed record Result(Rows Available, Rows Installed, Dictionary<Fields, int> Scores);
 
+    /// <summary>An optional permutation of input rows and matching positions in the resulting order.</summary>
     internal sealed record Rows(int[]? Order, List<int> Matches);
 
+    /// <summary>Searchable manifest values copied and normalized for scoring off the UI thread.</summary>
     internal sealed class Fields
     {
         private readonly string internalName;
@@ -73,6 +79,8 @@ internal sealed record PluginSearchRequest(
         private readonly string normalizedPunchline;
         private readonly string[] normalizedTags;
 
+        /// <summary>Initializes a new instance of the <see cref="Fields"/> class.</summary>
+        /// <param name="manifest">The manifest to copy.</param>
         internal Fields(IPluginManifest manifest)
         {
             this.Name = manifest.Name;
@@ -87,13 +95,20 @@ internal sealed record PluginSearchRequest(
             this.normalizedTags = Array.ConvertAll(this.tags, Normalize);
         }
 
+        /// <summary>Gets the original display name used to break score ties.</summary>
         internal string Name { get; }
 
+        /// <summary>Checks the copied values against a live manifest.</summary>
+        /// <param name="current">The manifest to compare.</param>
+        /// <returns>Whether all searchable fields and tags still match.</returns>
         internal bool IsCurrent(IPluginManifest current) =>
             this.Name == current.Name && this.internalName == current.InternalName &&
             this.author == current.Author && this.punchline == current.Punchline &&
             CollectionsMarshal.AsSpan(current.Tags).SequenceEqual(this.tags);
 
+        /// <summary>Scores the normalized fields and tags for one query.</summary>
+        /// <param name="matcher">The matcher for the current query.</param>
+        /// <returns>The highest weighted match score, or zero for a miss.</returns>
         internal int Score(FuzzyMatcher matcher)
         {
             var score = Math.Max(0, matcher.Matches(this.normalizedName) * 110);

@@ -40,9 +40,10 @@ public partial class ReliableFileStorageTests
         var scope = fixture.CreateScope();
         File.WriteAllText(fixture.Path, TestFileContent1);
         var owner = new ThreadBoundTaskScheduler(Thread.CurrentThread);
+        var token = TestContext.Current.CancellationToken;
         var call = Task.Factory.StartNew<Task>(
             () => text ? scope.ReadAllTextAsync(fixture.Path) : scope.ReadAllBytesAsync(fixture.Path),
-            TestContext.Current.CancellationToken,
+            token,
             TaskCreationOptions.None,
             owner);
         Task read;
@@ -51,7 +52,7 @@ public partial class ReliableFileStorageTests
             owner.Run();
             Assert.True(call.IsCompletedSuccessfully);
             read = await call;
-            Assert.True(entered.Wait(Limit));
+            Assert.True(entered.Wait(Limit, token));
             Assert.NotSame(Thread.CurrentThread, worker);
             Assert.Same(TaskScheduler.Default, workerScheduler);
             Assert.False(read.IsCompleted);
@@ -59,15 +60,15 @@ public partial class ReliableFileStorageTests
             // A disk read must not retain the database lock or block an unrelated file.
             var writer = fixture.CreateScope();
             var other = fixture.Path + ".other";
-            await writer.WriteAllTextAsync(other, TestFileContent2).WaitAsync(Limit);
-            Assert.Equal(TestFileContent2, await writer.ReadAllTextAsync(other, forceBackup: true).WaitAsync(Limit));
+            await writer.WriteAllTextAsync(other, TestFileContent2).WaitAsync(Limit, token);
+            Assert.Equal(TestFileContent2, await writer.ReadAllTextAsync(other, forceBackup: true).WaitAsync(Limit, token));
         }
         finally
         {
             release.Set();
         }
 
-        await read.WaitAsync(Limit);
+        await read.WaitAsync(Limit, token);
         if (text)
             Assert.Equal(TestFileContent1, await (Task<string>)read);
         else
@@ -96,31 +97,32 @@ public partial class ReliableFileStorageTests
         var writer = fixture.CreateScope(workers);
         await reader.WriteAllTextAsync(fixture.Path, TestFileContent1);
         var read = reader.ReadAllTextAsync(fixture.Path);
+        var token = TestContext.Current.CancellationToken;
         Task write;
         Task pump;
         try
         {
-            Assert.True(opened.Wait(Limit));
+            Assert.True(opened.Wait(Limit, token));
             var alias = Path.Combine(Path.GetDirectoryName(fixture.Path)!, ".", TestFileName);
             write = writer.WriteAllTextAsync(alias, TestFileContent2);
             pump = Task.Run(() =>
             {
                 workers.BoundThread = Thread.CurrentThread;
                 workers.Run();
-            }, TestContext.Current.CancellationToken);
+            }, token);
 
             Assert.True(SpinWait.SpinUntil(
                 () => pump.IsCompleted || workers.BoundThread is { } thread && (thread.ThreadState & ThreadState.WaitSleepJoin) != 0,
                 Limit));
             Assert.False(write.IsCompleted);
-            Assert.Equal(TestFileContent1, await reader.ReadAllTextAsync(fixture.Path, forceBackup: true).WaitAsync(Limit));
+            Assert.Equal(TestFileContent1, await reader.ReadAllTextAsync(fixture.Path, forceBackup: true).WaitAsync(Limit, token));
         }
         finally
         {
             release.Set();
         }
 
-        await Task.WhenAll(pump, write).WaitAsync(Limit);
+        await Task.WhenAll(pump, write).WaitAsync(Limit, token);
         Assert.Equal(TestFileContent1, await read);
         Assert.Equal(TestFileContent2, await reader.ReadAllTextAsync(fixture.Path));
     }
@@ -146,10 +148,11 @@ public partial class ReliableFileStorageTests
         // Existence checks happen on the worker. The file was missing at admission.
         File.WriteAllText(fixture.Path, TestFileContent1);
         workers.Run();
-        await Task.WhenAll(active).WaitAsync(Limit);
+        // The queued read needs the second pump before the fixture can drain.
+        await Task.WhenAll(active).WaitAsync(Limit, CancellationToken.None);
         Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref submissions) == active.Length + 1, Limit));
         workers.Run();
-        await drain.WaitAsync(Limit);
+        await drain.WaitAsync(Limit, TestContext.Current.CancellationToken);
         Assert.True(waiting.IsCompletedSuccessfully);
         Assert.Equal(TestFileContent1, await waiting);
         Assert.Equal(ReliableFileStorage.MaxConcurrentReads, fixture.Storage.ReadSlots.CurrentCount);
@@ -178,7 +181,7 @@ public partial class ReliableFileStorageTests
         Task synchronousDispose;
         try
         {
-            Assert.True(entered.Wait(Limit));
+            Assert.True(entered.Wait(Limit, TestContext.Current.CancellationToken));
             drain = Close(scope);
             Assert.Same(drain, Close(scope));
             synchronousDispose = Task.Run(scope.DisposeService, TestContext.Current.CancellationToken);
@@ -193,7 +196,7 @@ public partial class ReliableFileStorageTests
             release.Set();
         }
 
-        await Task.WhenAll(drain, synchronousDispose, closeStorage).WaitAsync(Limit);
+        await Task.WhenAll(drain, synchronousDispose, closeStorage).WaitAsync(Limit, CancellationToken.None);
         Assert.True(read.IsCompletedSuccessfully);
         Assert.Equal(TestFileContent1, await read);
         Assert.Same(drain, Close(scope));
@@ -224,7 +227,7 @@ public partial class ReliableFileStorageTests
         Assert.False(File.Exists(fixture.Path));
 
         workers.Run();
-        await drain.WaitAsync(Limit);
+        await drain.WaitAsync(Limit, TestContext.Current.CancellationToken);
         Assert.True(write.IsCompletedSuccessfully);
         Assert.Equal(TestFileContent1, File.ReadAllText(fixture.Path));
         scope.DisposeService();
@@ -237,13 +240,13 @@ public partial class ReliableFileStorageTests
         var rejected = fixture.CreateScope(new RejectingScheduler());
         await Assert.ThrowsAsync<TaskSchedulerException>(() => rejected.ReadAllBytesAsync(fixture.Path));
         await Assert.ThrowsAsync<TaskSchedulerException>(() => rejected.WriteAllBytesAsync(fixture.Path, [1]));
-        await Close(rejected).WaitAsync(Limit);
+        await Close(rejected).WaitAsync(Limit, TestContext.Current.CancellationToken);
         Assert.False(File.Exists(fixture.Path));
 
         var scope = fixture.CreateScope();
         var missing = scope.ReadAllBytesAsync(fixture.Path);
         var forced = scope.ReadAllTextAsync(fixture.Path, forceBackup: true);
-        await Close(scope).WaitAsync(Limit);
+        await Close(scope).WaitAsync(Limit, TestContext.Current.CancellationToken);
         await Assert.ThrowsAsync<FileNotFoundException>(() => missing);
         await Assert.ThrowsAsync<FileNotFoundException>(() => forced);
         Assert.Equal(ReliableFileStorage.MaxConcurrentReads, fixture.Storage.ReadSlots.CurrentCount);

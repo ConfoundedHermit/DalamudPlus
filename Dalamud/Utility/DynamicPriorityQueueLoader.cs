@@ -17,12 +17,12 @@ internal class DynamicPriorityQueueLoader : IDisposable
     private readonly Task adderTask;
     private readonly Task[] workerTasks;
     private readonly TaskCompletionSource handoffsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private int outstandingHandoffs = 1; // Keep registration open until the last worker exits.
 
     private readonly Channel<WorkItem> newItemChannel;
     private readonly Channel<object?> workTokenChannel;
     private readonly Lock workItemPendingLock = new();
 
+    private int outstandingHandoffs = 1; // Keep registration open until the last worker exits.
     private List<WorkItem> workItemPending = [];
     private bool disposing;
 

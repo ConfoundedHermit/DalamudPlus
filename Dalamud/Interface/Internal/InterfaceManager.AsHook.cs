@@ -180,7 +180,9 @@ internal unsafe partial class InterfaceManager
 
             var overlayOutcome = FrameTimingOutcome.Shutdown;
             if (!callback.CanUseBackend)
+            {
                 timing.RecordPoint(FrameTimingSpan.MainRejected);
+            }
             else
             {
                 try

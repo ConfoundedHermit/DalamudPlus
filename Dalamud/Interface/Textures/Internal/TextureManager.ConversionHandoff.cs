@@ -9,6 +9,7 @@ using TerraFX.Interop.Windows;
 
 namespace Dalamud.Interface.Textures.Internal;
 
+/// <summary>Service responsible for loading and disposing ImGui texture wraps.</summary>
 internal sealed partial class TextureManager
 {
     private unsafe Task<ComPtr<ID3D11Texture2D>>? TryTransferConversion(

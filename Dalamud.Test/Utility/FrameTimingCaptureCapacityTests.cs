@@ -142,7 +142,7 @@ public class FrameTimingCaptureCapacityTests
         Assert.True(frozen.Summary.Capacity > frozen.Summary.Records.Count);
         Assert.True(frozen.Summary.CoverageComplete);
         Assert.Empty(frozen.Recovery.Operations);
-        var range = FrameTimingRange.Create(frozen.Summary, status.StartTick, status.DeadlineTick.Value, cyclesPerSecond);
+        var range = FrameTimingRange.Create(frozen.Summary, status.StartTick, status.DeadlineTick.Value, cyclesPerSecond, null, TestContext.Current.CancellationToken);
         Assert.Equal(cycles, range.Presentation.Deliveries);
         Assert.Equal(cycles, range.Presentation.Admissions);
         Assert.Equal((RouteReason.Disabled, cycles), Assert.Single(range.Presentation.Fallbacks));

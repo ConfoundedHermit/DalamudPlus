@@ -50,6 +50,7 @@ internal static partial class FrameTimingCaptureFile
         MaxDepth = 16,
         Converters = { new DeclaredEnumNameConverterFactory() },
     };
+
     private static readonly JsonSerializerOptions LegacyRecordOptions = CreateLegacyOptions();
 
     /// <summary>Returns the version of the selected collector for both frozen and exported captures.</summary>

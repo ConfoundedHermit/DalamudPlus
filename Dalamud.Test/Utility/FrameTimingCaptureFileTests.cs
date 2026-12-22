@@ -2473,7 +2473,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var capture = new FrameTimingFrozenCapture(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, parentInLeadIn ? [parent] : [], true);
         var path = this.PathFor("wrong-source.frametime");
         FrameTimingCaptureFile.Write(path, capture);
-        Assert.Contains("parent operation", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("parent operation", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken)).Message);
         Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Write(this.PathFor("shared.frametime"), capture, sanitize: true));
     }
 

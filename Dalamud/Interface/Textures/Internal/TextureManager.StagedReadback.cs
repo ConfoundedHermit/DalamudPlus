@@ -12,6 +12,7 @@ using ReadbackImage = (Dalamud.Interface.Textures.RawImageSpecification Specific
 
 namespace Dalamud.Interface.Textures.Internal;
 
+/// <summary>Service responsible for loading and disposing ImGui texture wraps.</summary>
 internal sealed partial class TextureManager
 {
     // Charge every retained mip and array slice, including padding estimates for small textures.

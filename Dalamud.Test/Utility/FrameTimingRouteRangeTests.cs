@@ -31,7 +31,7 @@ public sealed class FrameTimingRouteRangeTests
             cadenceLosses: loseEntry ? [new(Late.Source, 115, 115)] : [],
             routes: new([new(100, Late), new(150, Game), new(260, Game with { Reason = RouteReason.NoRuntime }),
                          new(400, Late), new(500, Game)]));
-        var range = FrameTimingRange.Create(summary, 100, 600, 60);
+        var range = FrameTimingRange.Create(summary, 100, 600, 60, null, TestContext.Current.CancellationToken);
         var late = Series(range, Late.Source);
         Assert.Equal(FrameTimingMeasure.Matched, late.Measure);
         Assert.Equal(4, late.EntryCount);
@@ -51,7 +51,7 @@ public sealed class FrameTimingRouteRangeTests
         Assert.Equal(3, Series(range, FrameTimingSource.KernelPresent).Samples.Statistics.Count);
         Assert.Equal(200, Series(range, FrameTimingSource.KernelPresent).Samples.Statistics.Max);
 
-        var selection = FrameTimingRange.Create(summary, 120, 150, 60);
+        var selection = FrameTimingRange.Create(summary, 120, 150, 60, null, TestContext.Current.CancellationToken);
         Assert.Equal(Late.Source, selection.Presentation.Source);
         Assert.False(selection.Presentation.Mixed);
         Assert.Equal(1, selection.Presentation.Deliveries);
@@ -75,7 +75,7 @@ public sealed class FrameTimingRouteRangeTests
             Entry(180, Late), Point(180, Late, FrameTimingSpan.MainDelivery),
             Point(200, Late, FrameTimingSpan.MainReadyAttempt, 180),
         ]);
-        var range = FrameTimingRange.Create(summary, 100, 200, 60);
+        var range = FrameTimingRange.Create(summary, 100, 200, 60, null, TestContext.Current.CancellationToken);
         var late = Series(range, Late.Source);
         Assert.Equal(6, summary.Cadence.Single(item => item.Source == Late.Source).Entries.Length);
         Assert.Equal(3, late.EntryCount);
@@ -120,7 +120,7 @@ public sealed class FrameTimingRouteRangeTests
             .. Delivery(100, Late), Entry(110, Late), .. Delivery(120, Late), .. Delivery(130, Late),
             Kernel(105), Kernel(125), Kernel(165),
         ]);
-        var range = FrameTimingRange.Create(summary, 100, 200, 60);
+        var range = FrameTimingRange.Create(summary, 100, 200, 60, null, TestContext.Current.CancellationToken);
         var late = Series(range, Late.Source);
         Assert.Equal(1, late.UnconfirmedIntervalCount);
         Assert.False(late.CoverageComplete);
@@ -129,7 +129,7 @@ public sealed class FrameTimingRouteRangeTests
         Assert.False(late.TrailingGapIsLowerBound);
         Assert.True(range.Presentation.Uncertain);
         Assert.Null(range.Presentation.End);
-        Assert.False(FrameTimingRange.Create(summary, 120, 160, 60).Presentation.Uncertain);
+        Assert.False(FrameTimingRange.Create(summary, 120, 160, 60, null, TestContext.Current.CancellationToken).Presentation.Uncertain);
 
         var projected = Project(summary);
         var comparison = FrameTimingCaptureComparison.Compare(projected, projected);

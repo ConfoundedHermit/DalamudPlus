@@ -194,7 +194,7 @@ public partial class SecondaryViewportPresentationTests
             Assert.False(backend.HasGameSnapshot);
             Assert.Equal(FrameTimingOutcome.Suspended, backend.Render(default));
             Assert.True(before.IsCanceled && after.IsCanceled);
-            Assert.Throws<InvalidOperationException>(() => optional.WaitAsync(Limit).GetAwaiter().GetResult());
+            Assert.Throws<InvalidOperationException>(() => optional.WaitAsync(Limit, TestContext.Current.CancellationToken).GetAwaiter().GetResult());
             Assert.True(route.Manager.RunAfterImGuiRender(() => queued++).IsCanceled);
             Assert.Equal(0, retired);
             Assert.Equal(1, suppressed);

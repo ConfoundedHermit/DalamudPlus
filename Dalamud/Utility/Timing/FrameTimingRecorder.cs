@@ -30,9 +30,9 @@ internal sealed class FrameTimingRecorder(
     private readonly Lock lifecycle = new();
     private readonly Lock captureLifecycle = new();
     private readonly Lock routeGate = new();
-    private ReShadeRoute? route;
     private readonly CancellationTokenSource captureReviewShutdown = new();
     private readonly FrameTimingSession?[] sessions = new FrameTimingSession?[BufferCount];
+    private ReShadeRoute? route;
     // Null is disabled, a session admits probes, and ShutDown is terminal.
     private object? admission;
     private FrameTimingSession? latest;
@@ -51,28 +51,6 @@ internal sealed class FrameTimingRecorder(
 
     /// <summary>Gets a value indicating whether the recorder currently admits probes.</summary>
     internal bool IsEnabled => Volatile.Read(ref this.admission) is FrameTimingSession;
-
-    /// <summary>Publishes an immutable decision even when live collection is off.</summary>
-    /// <param name="state">Session state shared with Settings and the route log.</param>
-    internal void SetRoute(ReShadeRoute state)
-    {
-        // Serialize only transitions and attachment. Never take a lifecycle lock on the drawing thread.
-        using var held = this.routeGate.EnterScope();
-        if (state == this.route)
-            return;
-
-        this.route = state;
-        if (Volatile.Read(ref this.admission) is FrameTimingSession session)
-        {
-            // Like an entering probe, a transition can finish arming an attached capture.
-            // Resolve that boundary before sampling a decision that could be inside it.
-            var capture = session.Capture;
-            capture?.Arm();
-            var tick = this.CaptureNow;
-            session.Buffer.Routes.Add(tick, state);
-            capture?.RecordRoute(tick, state);
-        }
-    }
 
     /// <summary>Gets the capture accepting contributor entries, independent of the live Summary toggle.</summary>
     internal DetailBuffer? Details => (Volatile.Read(ref this.admission) as FrameTimingSession)?.Capture?.Details;
@@ -106,6 +84,28 @@ internal sealed class FrameTimingRecorder(
 
     /// <summary>Gets a value indicating whether a control change is pending without a capture writer.</summary>
     internal bool HasUnboundControlsChanges => Volatile.Read(ref this.pendingUnboundControlsChanges) != 0;
+
+    /// <summary>Publishes an immutable decision even when live collection is off.</summary>
+    /// <param name="state">Session state shared with Settings and the route log.</param>
+    internal void SetRoute(ReShadeRoute state)
+    {
+        // Serialize only transitions and attachment. Never take a lifecycle lock on the drawing thread.
+        using var held = this.routeGate.EnterScope();
+        if (state == this.route)
+            return;
+
+        this.route = state;
+        if (Volatile.Read(ref this.admission) is FrameTimingSession session)
+        {
+            // Like an entering probe, a transition can finish arming an attached capture.
+            // Resolve that boundary before sampling a decision that could be inside it.
+            var capture = session.Capture;
+            capture?.Arm();
+            var tick = this.CaptureNow;
+            session.Buffer.Routes.Add(tick, state);
+            capture?.RecordRoute(tick, state);
+        }
+    }
 
     /// <summary>Returns the record capacity that Start would allocate for this duration.</summary>
     /// <param name="duration">The measured duration, or null for manual capture.</param>
@@ -325,6 +325,7 @@ internal sealed class FrameTimingRecorder(
                 capture.StartRoutes(this.routeGate, this.route);
                 attached = session.TryAttachCapture(capture);
             }
+
             if (attached)
                 capture.Arm();
 

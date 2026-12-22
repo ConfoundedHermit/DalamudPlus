@@ -49,6 +49,8 @@ internal class PluginCategoryManager
         // order doesn't matter, all tag driven categories should have Id >= FirstTagBasedCategoryId
     ];
 
+    private readonly Dictionary<PluginManifest, CategoryKind[]> mapPluginCategories = new(ReferenceEqualityComparer.Instance);
+
     private GroupInfo[] groupList =
     [
         new(GroupKind.DevTools, () => Locs.Group_DevTools, CategoryKind.DevInstalled, CategoryKind.IconTester),
@@ -63,7 +65,6 @@ internal class PluginCategoryManager
     private CategoryKind currentCategoryKind = CategoryKind.All;
     private bool isContentDirty;
 
-    private readonly Dictionary<PluginManifest, CategoryKind[]> mapPluginCategories = new(ReferenceEqualityComparer.Instance);
     private List<CategoryKind> highlightedCategoryKinds = [];
 
     /// <summary>

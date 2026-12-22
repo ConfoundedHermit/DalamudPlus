@@ -52,9 +52,13 @@ public partial class FileDialog
         DateDescending = 8,
     }
 
+    /// <summary> The kind of entry in a directory listing. </summary>
     internal enum FileStructType
     {
+        /// <summary> A regular file. </summary>
         File,
+
+        /// <summary> A directory, including the parent entry. </summary>
         Directory,
     }
 

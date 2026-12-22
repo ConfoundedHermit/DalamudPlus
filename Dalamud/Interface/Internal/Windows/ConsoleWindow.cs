@@ -1024,22 +1024,31 @@ internal class ConsoleWindow : Window, IDisposable
         ImGui.Dummy(screenPos - ImGui.GetCursorScreenPos());
     }
 
+    /// <summary>One history row with its original filter decision and copy selection.</summary>
     internal sealed class LogEntry(ConsoleLog.Line data, bool matched)
     {
+        /// <summary>Gets the row shared with the filter worker.</summary>
         public ConsoleLog.Line Data { get; } = data;
 
+        /// <summary>Gets a value indicating whether the row passed the filter on arrival.</summary>
         public bool Matched { get; } = matched;
 
+        /// <summary>Gets the message text without the line break.</summary>
         public string Line => this.Data.Text;
 
+        /// <summary>Gets the event's severity.</summary>
         public LogEventLevel Level => this.Data.Level;
 
+        /// <summary>Gets a value indicating whether this row continues a preceding row of the same event.</summary>
         public bool IsMultiline => this.Data.IsMultiline;
 
+        /// <summary>Gets or sets a value indicating whether to include this row when copying.</summary>
         public bool SelectedForCopy { get; set; }
 
+        /// <summary>Gets the event time formatted for the console.</summary>
         public string TimestampString => this.Data.Timestamp.ToString("HH:mm:ss.fff");
 
+        /// <inheritdoc/>
         public override string ToString() =>
             this.IsMultiline
                 ? $"\t{this.Line}"
@@ -1053,8 +1062,10 @@ internal class ConsoleWindow : Window, IDisposable
         private Dictionary<LogEntry, MatchCollection> visible = [];
         private Regex? pattern;
 
+        /// <summary>Gets the expression that timed out and disabled highlighting, if any.</summary>
         internal string? TimedOutPattern { get; private set; }
 
+        /// <summary>Discards both frames' matches and clears the timeout.</summary>
         internal void Clear()
         {
             this.pattern = null;
@@ -1063,6 +1074,8 @@ internal class ConsoleWindow : Window, IDisposable
             this.visible.Clear();
         }
 
+        /// <summary>Retains the previous frame's matches while the expression stays the same.</summary>
+        /// <param name="regex">The current highlight expression, or null to disable highlighting.</param>
         internal void BeginFrame(Regex? regex)
         {
             // Each edit creates a new regex. Its identity is the highlight revision.
@@ -1076,6 +1089,9 @@ internal class ConsoleWindow : Window, IDisposable
             this.visible.Clear();
         }
 
+        /// <summary>Reuses or evaluates the matches for a visible row.</summary>
+        /// <param name="entry">The row being drawn.</param>
+        /// <returns>The matches, or null if highlighting is disabled or timed out.</returns>
         internal MatchCollection? Get(LogEntry entry)
         {
             if (this.pattern == null || this.TimedOutPattern != null)

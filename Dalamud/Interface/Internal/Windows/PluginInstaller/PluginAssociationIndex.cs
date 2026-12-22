@@ -31,12 +31,16 @@ internal sealed class PluginAssociationIndex<TLocal, TRemote, TUpdate>(
     private CancellationTokenSource? cancellation;
     private bool disposed;
 
+    /// <summary>Gets a value indicating whether a catalog is available for lookups.</summary>
     internal bool HasCatalog => this.keys != null;
 
+    /// <summary>Gets the task occupying the index worker slot, if any.</summary>
     internal Task? Pending => this.pending;
 
+    /// <summary>Gets the number of lookup passes made by the active index.</summary>
     internal int LookupPasses => this.tables?.LookupPasses ?? 0;
 
+    /// <inheritdoc/>
     public void Dispose()
     {
         this.disposed = true;
@@ -44,6 +48,7 @@ internal sealed class PluginAssociationIndex<TLocal, TRemote, TUpdate>(
         this.pending = null;
     }
 
+    /// <summary>Cancels indexing and releases the current catalog and its mappings.</summary>
     internal void Close()
     {
         this.cancellation?.Cancel();
@@ -62,6 +67,9 @@ internal sealed class PluginAssociationIndex<TLocal, TRemote, TUpdate>(
     }
 
     /// <summary>Captures a new revision after sorting and pinning, including same-size replacements.</summary>
+    /// <param name="installed">Installed plugins in display order.</param>
+    /// <param name="available">Available manifests in display order.</param>
+    /// <param name="updates">Updates in lookup priority order.</param>
     internal void Replace(IReadOnlyList<TLocal> installed, IReadOnlyList<TRemote> available, IReadOnlyList<TUpdate> updates)
     {
         if (this.disposed)
@@ -121,6 +129,9 @@ internal sealed class PluginAssociationIndex<TLocal, TRemote, TUpdate>(
     }
 
     /// <summary>Pairs selected remote positions with locals, then appends remaining locals in display order.</summary>
+    /// <param name="category">Positions in the available catalog for the selected category.</param>
+    /// <param name="matchingInstalled">Installed search matches to append, or null to consider all installed plugins.</param>
+    /// <returns>The available rows followed by any unpaired installed matches.</returns>
     internal List<(TRemote? RemoteManifest, TLocal? LocalPlugin)> ProjectAvailable(
         IReadOnlyList<int> category, IReadOnlyList<TLocal>? matchingInstalled)
     {
@@ -149,12 +160,19 @@ internal sealed class PluginAssociationIndex<TLocal, TRemote, TUpdate>(
         return rows;
     }
 
+    /// <summary>Looks up a manifest in the current catalog.</summary>
+    /// <param name="internalName">The plugin's internal name.</param>
+    /// <param name="repoUrl">The manifest's repository URL.</param>
+    /// <returns>The first match for both keys, or null.</returns>
     internal TRemote? FindRemote(string? internalName, string? repoUrl)
     {
         var position = this.tables!.FindRemote(internalName, repoUrl);
         return position >= 0 ? this.available[position] : null;
     }
 
+    /// <summary>Looks up an update by installed plugin identity.</summary>
+    /// <param name="plugin">The installed plugin instance.</param>
+    /// <returns>The first matching update, or null.</returns>
     internal TUpdate? FindUpdate(TLocal plugin)
     {
         if (!this.installedIds.TryGetValue(plugin, out var id))
@@ -164,8 +182,14 @@ internal sealed class PluginAssociationIndex<TLocal, TRemote, TUpdate>(
         return position >= 0 ? this.updates[position] : null;
     }
 
+    /// <summary>Checks for a testing release across repositories.</summary>
+    /// <param name="internalName">The plugin's internal name.</param>
+    /// <returns>Whether any matching manifest offers testing.</returns>
     internal bool HasTesting(string? internalName) => this.tables!.HasTesting(internalName);
 
+    /// <summary>Checks feedback support across repositories.</summary>
+    /// <param name="internalName">The plugin's internal name.</param>
+    /// <returns>Whether any matching manifest accepts feedback.</returns>
     internal bool AcceptsFeedback(string? internalName) => this.tables!.AcceptsFeedback(internalName);
 
     private static async Task<PluginAssociationTables?> BuildAsync(Func<Action, Task> execute, Keys keys, CancellationToken token)

@@ -30,10 +30,10 @@ internal sealed class FrameTimingActiveCapture(
     private readonly long? durationTicks = options.Duration is { } duration ? FrameTimingCaptureTicks.FromDuration(duration, clock.TimestampFrequency) : null;
     private readonly TimeProvider clock = clock;
     private readonly FrameTimingRouteHistory routes = new();
-    private ReShadeRoute? armedRoute;
     private readonly DetailBuffer? details = options.Details == DetailGroup.None ? null :
         new(options.Details, id, sessionId, clock, Math.Min(DetailBuffer.Capacity, capacity * 3), owners, options.GpuTiming, slowCallbackCapacity);
 
+    private ReShadeRoute? armedRoute;
     private Storage? storage = new(capacity);
     private StopRequest? stop;
     private ArmBoundary? arm;
@@ -160,6 +160,8 @@ internal sealed class FrameTimingActiveCapture(
     }
 
     /// <summary>Samples a stop after closing local callback publication.</summary>
+    /// <param name="reason">The event that requested the stop.</param>
+    /// <returns>True if this call established the stop boundary.</returns>
     internal bool RequestStop(FrameTimingCaptureStopReason reason) => this.RequestStop(this.SampleCutoff(), reason);
 
     /// <summary>Accepts a cutoff or keeps the existing stop. A due deadline takes precedence over a later request.</summary>

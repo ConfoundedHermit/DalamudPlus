@@ -15,6 +15,7 @@ using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Interface.Textures.Internal.SharedImmediateTextures;
 using Dalamud.Interface.Textures.TextureWraps;
+using Dalamud.Plugin.Internal.Types;
 using Dalamud.Plugin.Services;
 using Dalamud.Storage.Assets;
 using Dalamud.Utility;
@@ -244,6 +245,160 @@ public partial class SecondaryViewportPresentationTests
             Assert.Empty(pending);
             Assert.Equal(1, shared.RefCountForDebug);
             Assert.Equal(0, shared.ReleaseSelfReference(true));
+        });
+    }
+
+    [Fact]
+    public void SharedTextureOwnersRegisterOnceAndSkipTheLockOnRepeatedLookups()
+    {
+        RunOnOwner(() =>
+        {
+            using var backend = new BackendFixture();
+            using var fixture = new InterfaceShutdownTests.ShutdownFixture();
+            using var textures = new ViewportTextureFixture(ReadComPointer(backend.Backend.Renderer, "device"), fixture.Manager);
+            using var loader = new DynamicPriorityQueueLoader(1);
+            var manager = textures.Textures;
+            var config = new DalamudConfiguration { UseTexturePluginTracking = false };
+            SetField(manager, "dynamicPriorityTextureLoader", loader);
+            SetField(manager, "dalamudConfiguration", config);
+            var source = textures.CreateSource();
+            var shared = new ControlledSharedTexture();
+            var first = CreateTextureOwner();
+            var second = CreateTextureOwner();
+            var late = CreateTextureOwner();
+            using var start = new Barrier(2);
+            Task.WhenAll(Task.Run(Register), Task.Run(Register)).WaitAsync(Limit).GetAwaiter().GetResult();
+
+            // A hit must finish even while another thread holds the registration lock.
+            using (shared.OwnerLock.EnterScope())
+            {
+                var bytes = Task.Run(() =>
+                {
+                    shared.PublicUseInstance.AddOwnerPlugin(first);
+                    var before = GC.GetAllocatedBytesForCurrentThread();
+                    for (var i = 0; i < 1024; i++)
+                        shared.PublicUseInstance.AddOwnerPlugin(first);
+                    return GC.GetAllocatedBytesForCurrentThread() - before;
+                }).WaitAsync(Limit).GetAwaiter().GetResult();
+                Assert.Equal(0, bytes);
+            }
+
+            var load = shared.BeginLoad();
+            shared.AddOwnerPlugin(second);
+            config.UseTexturePluginTracking = true;
+            load.SetResult(source);
+            shared.WaitForAttribution();
+            var tag = Assert.Single(manager.BlameTracker.Entries);
+            Assert.Equal([first, second], tag.OwnerPlugins);
+
+            config.UseTexturePluginTracking = false;
+            shared.AddOwnerPlugin(CreateTextureOwner());
+            shared.WaitForAttribution();
+            config.UseTexturePluginTracking = true;
+            shared.AddOwnerPlugin(first);
+            shared.AddOwnerPlugin(late);
+            shared.WaitForAttribution();
+            Assert.Equal([first, second, late], tag.OwnerPlugins);
+            Assert.Equal(0, shared.Release());
+            Assert.True(SpinWait.SpinUntil(() => tag.IsReleased, Limit));
+
+            void Register()
+            {
+                Assert.True(start.SignalAndWait(Limit));
+                shared.PublicUseInstance.AddOwnerPlugin(first);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharedTextureOwnersSurviveFailedAndCanceledLoads(bool cancel)
+    {
+        RunOnOwner(() =>
+        {
+            using var loader = new DynamicPriorityQueueLoader(1);
+            using var service = UseTextureLoader(loader);
+            SetField(Service<TextureManager>.Get(), "dalamudConfiguration", new DalamudConfiguration { UseTexturePluginTracking = true });
+            var shared = new ControlledSharedTexture();
+            shared.AddOwnerPlugin(CreateTextureOwner());
+            var load = shared.BeginLoad();
+            shared.AddOwnerPlugin(CreateTextureOwner());
+            if (cancel)
+                load.SetCanceled();
+            else
+                load.SetException(new IOException());
+            shared.WaitForAttribution();
+            Assert.True(cancel ? shared.UnderlyingWrap!.IsCanceled : shared.UnderlyingWrap!.IsFaulted);
+            Assert.Equal(0, shared.Release());
+
+            var next = new LoadedTextureWrap(2);
+            shared.BeginLoad().SetResult(next);
+            shared.WaitForAttribution();
+            Assert.Equal(2, next.HandleReads);
+            Assert.Equal(0, shared.Release());
+            next.Released.Task.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Equal(1, next.Disposals);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharedTextureReleaseAndRevivalDoNotRedirectAttribution(bool releaseDuringTracking)
+    {
+        RunOnOwner(() =>
+        {
+            using var loader = new DynamicPriorityQueueLoader(2);
+            using var service = UseTextureLoader(loader);
+            SetField(Service<TextureManager>.Get(), "dalamudConfiguration", new DalamudConfiguration { UseTexturePluginTracking = true });
+            using var entered = new ManualResetEventSlim();
+            using var resume = new ManualResetEventSlim();
+            var resumed = false;
+            var original = new LoadedTextureWrap(1)
+            {
+                OnHandle = () =>
+                {
+                    entered.Set();
+                    resumed = resume.Wait(Limit);
+                },
+            };
+            var replacement = new LoadedTextureWrap(2);
+            var shared = new ControlledSharedTexture();
+            shared.AddOwnerPlugin(CreateTextureOwner());
+            var load = shared.BeginLoad();
+            try
+            {
+                if (releaseDuringTracking)
+                {
+                    load.SetResult(original);
+                    Assert.True(entered.Wait(Limit));
+                }
+
+                // Both registration and final release must progress while Blame is inside Handle.
+                shared.AddOwnerPlugin(CreateTextureOwner());
+                Assert.Equal(0, shared.Release());
+                Assert.Null(shared.UnderlyingWrap);
+                shared.BeginLoad().SetResult(replacement);
+                shared.WaitForAttribution();
+                Assert.Equal(2, replacement.HandleReads);
+                Assert.Equal(0, original.Disposals);
+            }
+            finally
+            {
+                resume.Set();
+                load.TrySetResult(original);
+            }
+
+            original.Released.Task.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Equal(releaseDuringTracking, resumed);
+            Assert.Equal(releaseDuringTracking ? 1 : 0, original.HandleReads);
+            Assert.Equal(1, original.Disposals);
+            Assert.Equal(2, replacement.HandleReads);
+            Assert.Equal(0, replacement.Disposals);
+            Assert.Equal(0, shared.Release());
+            replacement.Released.Task.WaitAsync(Limit).GetAwaiter().GetResult();
+            Assert.Equal(1, replacement.Disposals);
         });
     }
 
@@ -890,6 +1045,42 @@ public partial class SecondaryViewportPresentationTests
         return new SceneService<TextureManager>(manager);
     }
 
+    private static LocalPlugin CreateTextureOwner() => (LocalPlugin)RuntimeHelpers.GetUninitializedObject(typeof(LocalPlugin));
+
+    private sealed class ControlledSharedTexture() : SharedImmediateTexture("controlled")
+    {
+        private TaskCompletionSource started = null!;
+        private TaskCompletionSource<IDalamudTextureWrap> pending = null!;
+
+        public Lock OwnerLock => (Lock)typeof(SharedImmediateTexture).GetField("ownerPluginsLock", PrivateInstance)!.GetValue(this)!;
+
+        public TaskCompletionSource<IDalamudTextureWrap> BeginLoad()
+        {
+            this.started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            this.pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            this.AddRef();
+            Assert.Equal(1, this.RefCountForDebug);
+            this.started.Task.WaitAsync(Limit).GetAwaiter().GetResult();
+            return this.pending;
+        }
+
+        public void WaitForAttribution()
+        {
+            Task? attribution;
+            using (this.OwnerLock.EnterScope())
+                attribution = (Task?)typeof(SharedImmediateTexture).GetField("ownerAttribution", PrivateInstance)!.GetValue(this);
+            attribution?.WaitAsync(Limit).GetAwaiter().GetResult();
+        }
+
+        protected override Task<IDalamudTextureWrap> CreateTextureAsync(CancellationToken cancellationToken)
+        {
+            // A claimed loader operation may still succeed after its last caller releases it.
+            var result = this.pending.Task;
+            this.started.SetResult();
+            return result.WaitAsync(Limit);
+        }
+    }
+
     private sealed class PreviewSource(IDalamudTextureWrap initial) : ForwardingTextureWrap
     {
         public IDalamudTextureWrap Current { get; set; } = initial;
@@ -931,14 +1122,35 @@ public partial class SecondaryViewportPresentationTests
 
     private sealed class LoadedTextureWrap(int width) : IDalamudTextureWrap
     {
+        private int disposals;
+        private int handleReads;
+
         public TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public ImTextureID Handle => default;
+        public Action? OnHandle { get; init; }
+
+        public int Disposals => Volatile.Read(ref this.disposals);
+
+        public int HandleReads => Volatile.Read(ref this.handleReads);
+
+        public ImTextureID Handle
+        {
+            get
+            {
+                Interlocked.Increment(ref this.handleReads);
+                this.OnHandle?.Invoke();
+                return default;
+            }
+        }
 
         public int Width => width;
 
         public int Height => 1;
 
-        public void Dispose() => this.Released.SetResult();
+        public void Dispose()
+        {
+            Interlocked.Increment(ref this.disposals);
+            this.Released.SetResult();
+        }
     }
 }

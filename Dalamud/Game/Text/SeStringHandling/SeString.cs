@@ -97,6 +97,9 @@ public class SeString
     {
         get
         {
+            if (this.Payloads is [ITextProvider provider])
+                return provider.Text ?? string.Empty;
+
             return this.Payloads
                        .Where(p => p is ITextProvider)
                        .Cast<ITextProvider>()
@@ -141,13 +144,16 @@ public class SeString
     /// </summary>
     /// <param name="data">Binary message payload data in SE's internal format.</param>
     /// <returns>An SeString containing parsed Payload objects for each payload in the data.</returns>
-    public static unsafe SeString Parse(ReadOnlySpan<byte> data)
+    public static SeString Parse(ReadOnlySpan<byte> data)
     {
-        fixed (byte* ptr = data)
-        {
-            var len = data.IndexOf((byte)0);
-            return Parse(ptr, len == -1 ? data.Length : len);
-        }
+        var terminator = data.IndexOf((byte)0);
+        if (terminator >= 0)
+            data = data[..terminator];
+
+        if (Payload.TryDecodePlainText(data) is { } text)
+            return new SeString(new List<Payload>(1) { text });
+
+        return ParsePayloads(data);
     }
 
     /// <summary>
@@ -478,6 +484,17 @@ public class SeString
     public override string ToString()
     {
         return this.TextValue;
+    }
+
+    /// <summary>
+    /// Parses the entire span with the general payload decoder, including any embedded NULs.
+    /// </summary>
+    /// <param name="data">The exact bytes to parse.</param>
+    /// <returns>The decoded payloads in their original order.</returns>
+    internal static unsafe SeString ParsePayloads(ReadOnlySpan<byte> data)
+    {
+        fixed (byte* ptr = data)
+            return Parse(ptr, data.Length);
     }
 
     private static string GetMapLinkNameString(string placeName, int? instance, string coordinateString)

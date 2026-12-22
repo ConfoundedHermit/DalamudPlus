@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.Text;
 
 using Dalamud.Game.Text.SeStringHandling.Payloads;
 
@@ -87,6 +88,25 @@ public abstract partial class Payload
         }
 
         return this.encodedData;
+    }
+
+    /// <summary>
+    /// Decodes a single text payload, or returns null for empty or structured input.
+    /// </summary>
+    /// <param name="data">The message up to the first NUL.</param>
+    /// <returns>The decoded text payload if the whole message is plain text.</returns>
+    internal static TextPayload? TryDecodePlainText(ReadOnlySpan<byte> data)
+    {
+        if (data.IsEmpty || data.Contains(START_BYTE))
+            return null;
+
+        // Decode from the owned bytes so even malformed UTF-8 round-trips until edited.
+        var bytes = data.ToArray();
+        return new TextPayload(Encoding.UTF8.GetString(bytes))
+        {
+            encodedData = bytes,
+            Dirty = false,
+        };
     }
 
     /// <summary>

@@ -67,6 +67,7 @@ internal class PluginInstallerWindow : Window, IDisposable
     private readonly ChangelogFilter changelogFilter = new();
 
     private readonly ProfileManagerWidget profileManagerWidget;
+    private ProfileRemoval? profileRemoval;
 
     private readonly Stopwatch tooltipFadeInStopwatch = new();
     private readonly InOutCubic tooltipFadeEasing = new(TimeSpan.FromSeconds(0.2f))
@@ -277,6 +278,7 @@ internal class PluginInstallerWindow : Window, IDisposable
         var pluginManager = Service<PluginManager>.GetNullable();
         using var scope = this.listLock.EnterScope();
         this.disposed = true;
+        this.profileRemoval = null;
         this.associations.Dispose();
         if (pluginManager != null)
         {
@@ -375,20 +377,35 @@ internal class PluginInstallerWindow : Window, IDisposable
     /// <inheritdoc/>
     public override void Draw()
     {
-        using var scope = this.listLock.EnterScope();
-        if (this.disposed)
-            return;
+        try
+        {
+            using var scope = this.listLock.EnterScope();
+            if (this.disposed)
+                return;
 
-        this.DrawHeader();
-        this.RefreshVisiblePlugins();
-        this.DrawPluginCategories();
-        this.DrawFooter();
-        this.DrawErrorModal();
-        this.DrawUpdateModal();
-        this.DrawTestingWarningModal();
-        this.DrawDeletePluginConfigWarningModal();
-        this.DrawFeedbackModal();
-        this.DrawProgressOverlay();
+            // Even disabled rows read profile membership under the manager's locks.
+            if (!this.RefreshProfileRemoval())
+            {
+                this.DrawProgressOverlay(removingFromProfiles: true);
+                return;
+            }
+
+            this.DrawHeader();
+            this.RefreshVisiblePlugins();
+            this.DrawPluginCategories();
+            this.DrawFooter();
+            this.DrawErrorModal();
+            this.DrawUpdateModal();
+            this.DrawTestingWarningModal();
+            this.DrawDeletePluginConfigWarningModal();
+            this.DrawFeedbackModal();
+            this.DrawProgressOverlay(this.profileRemoval != null);
+        }
+        finally
+        {
+            if (this.profileRemoval is { Completion: null } request)
+                request.Start();
+        }
     }
 
     /// <summary>
@@ -618,19 +635,70 @@ internal class PluginInstallerWindow : Window, IDisposable
         }
     }
 
-    private void DrawProgressOverlay()
+    private bool TryRemoveFromAllProfiles(ProfileManager manager, LocalPlugin plugin)
+    {
+        if (this.disposed || this.profileRemoval != null || this.AnyOperationInProgress || manager.IsBusy)
+            return false;
+
+        this.profileRemoval = new(manager, plugin);
+        return true;
+    }
+
+    private bool RefreshProfileRemoval()
+    {
+        if (Service<ProfileManager>.Get().IsRemovingFromProfiles)
+            return false;
+
+        if (this.profileRemoval is not { } request)
+            return true;
+        if (request.Completion is not { IsCompletedSuccessfully: true } completed)
+            return false;
+
+        this.profileRemoval = null;
+        if (!request.IsCurrent(this.pluginListInstalled))
+            return true;
+
+        // Only the selected plugin moved to the default group, which sorts last.
+        // Keep other rows in order and reapply pins without scanning profiles in Draw.
+        if (this.sortKind == PluginSortKind.ProfileOrNot &&
+            completed.Result is ProfileRemoval.Result.Success or ProfileRemoval.Result.Partial or ProfileRemoval.Result.ApplyFailed)
+        {
+            this.search.InvalidateOrder();
+            this.pluginListInstalled.Remove(request.Plugin);
+            this.pluginListInstalled.Add(request.Plugin);
+            this.RefreshSortedPlugins();
+        }
+
+        switch (completed.Result)
+        {
+            case ProfileRemoval.Result.Busy:
+                this.ShowErrorModal(Locs.Profiles_Busy);
+                break;
+            case ProfileRemoval.Result.EditFailed:
+            case ProfileRemoval.Result.Partial:
+                this.ShowErrorModal(Locs.Profiles_RemoveAllFailed);
+                break;
+            case ProfileRemoval.Result.ApplyFailed:
+                this.ShowErrorModal(Locs.ErrorModal_ProfileApplyFail);
+                break;
+        }
+
+        return true;
+    }
+
+    private void DrawProgressOverlay(bool removingFromProfiles)
     {
         var pluginManager = Service<PluginManager>.Get();
         var profileManager = Service<ProfileManager>.Get();
 
         var isWaitingManager = !pluginManager.PluginsReady ||
                                !pluginManager.ReposReady;
-        var isWaitingProfiles = profileManager.IsBusy;
+        var isWaitingProfiles = removingFromProfiles || profileManager.IsBusy;
 
         var isLoading = this.AnyOperationInProgress ||
                         isWaitingManager || isWaitingProfiles;
 
-        if (isWaitingManager)
+        if (isWaitingManager && !removingFromProfiles)
             this.loadingIndicatorKind = LoadingIndicatorKind.Manager;
         else if (isWaitingProfiles)
             this.loadingIndicatorKind = LoadingIndicatorKind.ProfilesLoading;
@@ -3310,8 +3378,10 @@ internal class PluginInstallerWindow : Window, IDisposable
         // StyleModelV1.DalamudStandard.Push();
 
         var profileChooserPopupName = $"###pluginProfileChooser{plugin.Manifest.InternalName}";
+        var disableProfileControls = profileManager.IsBusy || this.AnyOperationInProgress || this.profileRemoval != null;
         if (ImGui.BeginPopup(profileChooserPopupName))
         {
+            ImGui.BeginDisabled(disableProfileControls);
             var didAny = false;
 
             foreach (var profile in profileManager.Profiles.Where(x => !x.IsDefaultProfile))
@@ -3343,24 +3413,15 @@ internal class PluginInstallerWindow : Window, IDisposable
 
             ImGui.Separator();
 
-            if (ImGuiComponents.IconButton(FontAwesomeIcon.Times))
+            if (ImGuiComponents.IconButton(FontAwesomeIcon.Times) && this.TryRemoveFromAllProfiles(profileManager, plugin))
             {
-                // TODO: Work this out
-                Task.Run(() => profileManager.DefaultProfile.AddOrUpdateAsync(plugin.EffectiveWorkingPluginId, plugin.Manifest.InternalName, plugin.IsLoaded, false))
-                    .GetAwaiter().GetResult();
-                foreach (var profile in profileManager.Profiles.Where(x => !x.IsDefaultProfile && x.Plugins.Any(y => y.InternalName == plugin.Manifest.InternalName)))
-                {
-                    Task.Run(() => profile.RemoveAsync(plugin.EffectiveWorkingPluginId, false))
-                        .GetAwaiter().GetResult();
-                }
-
-                Task.Run(() => profileManager.ApplyAllWantStatesAsync("Remove from profile"))
-                    .ContinueWith(this.DisplayErrorContinuation, Locs.ErrorModal_ProfileApplyFail);
+                disabled = disableProfileControls = true;
+                ImGui.CloseCurrentPopup();
             }
 
             ImGui.SameLine();
             ImGui.Text(Locs.Profiles_RemoveFromAll);
-
+            ImGui.EndDisabled();
             ImGui.EndPopup();
         }
 
@@ -3503,6 +3564,7 @@ internal class PluginInstallerWindow : Window, IDisposable
         if (applicableForProfiles && config.ProfilesEnabled)
         {
             ImGui.SameLine();
+            using var disabledPicker = ImRaii.Disabled(disableProfileControls);
             if (ImGuiComponents.IconButton(FontAwesomeIcon.Toolbox))
             {
                 ImGui.OpenPopup(profileChooserPopupName);
@@ -4235,6 +4297,11 @@ internal class PluginInstallerWindow : Window, IDisposable
                 throw new InvalidEnumArgumentException("Unknown plugin sort type.");
         }
 
+        this.RefreshSortedPlugins();
+    }
+
+    private void RefreshSortedPlugins()
+    {
         this.matchingInstalled = null;
         this.SortPluginsByPinnedStatus();
         if (!this.search.HasView)
@@ -4862,6 +4929,12 @@ internal class PluginInstallerWindow : Window, IDisposable
 
         public static string Profiles_RemoveFromAll =>
             Loc.Localize("InstallerProfilesRemoveFromAll", "Remove from all collections");
+
+        public static string Profiles_Busy =>
+            Loc.Localize("InstallerProfilesBusy", "Collections are being applied. Try again when they finish.");
+
+        public static string Profiles_RemoveAllFailed =>
+            Loc.Localize("InstallerProfilesRemoveAllFailed", "Could not finish removing the plugin from all collections. Some changes may have been saved. Check its collections before trying again.");
 
         #endregion
 

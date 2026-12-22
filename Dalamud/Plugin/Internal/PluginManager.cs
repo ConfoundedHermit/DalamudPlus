@@ -831,7 +831,7 @@ internal class PluginManager : IInternalDisposableService
             throw new InvalidPluginOperationException($"Unable to remove {plugin.Name}, not unloaded and had loaded before");
 
         using (this.pluginListLock.EnterScope())
-            this.installedPluginsList.Remove(plugin);
+            this.RemoveInstalledPlugin(plugin);
 
         this.NotifyInstalledPluginsChanged();
         this.NotifyAvailablePluginsChanged();
@@ -1627,7 +1627,7 @@ internal class PluginManager : IInternalDisposableService
                 if (pluginToReplace.IsLoaded)
                     throw new InvalidOperationException("Plugin must be unloaded before it can be replaced");
 
-                if (!this.installedPluginsList.Remove(pluginToReplace))
+                if (!this.RemoveInstalledPlugin(pluginToReplace))
                     throw new InvalidOperationException("Failed to remove plugin that is being replaced");
 
                 Log.Verbose("Removed plugin {Name} v{Version} from loaded plugins list", pluginToReplace.InternalName, pluginToReplace.EffectiveVersion);
@@ -1887,6 +1887,13 @@ internal class PluginManager : IInternalDisposableService
         this.DetectAvailablePluginUpdates();
 
         this.OnAvailablePluginsChanged?.InvokeSafely();
+    }
+
+    private bool RemoveInstalledPlugin(LocalPlugin plugin)
+    {
+        // Invalidate pending edits before a replacement can inherit this plugin's working ID.
+        this.profileManager.InvalidateRemoval(plugin);
+        return this.installedPluginsList.Remove(plugin);
     }
 
     private void NotifyInstalledPluginsChanged()

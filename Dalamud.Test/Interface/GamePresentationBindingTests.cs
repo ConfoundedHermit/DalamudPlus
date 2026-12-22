@@ -38,32 +38,38 @@ public class GamePresentationBindingTests
         hooks.SetField("getGameTarget", (Func<(nint, nint, nint)>)Current);
         using var dxgi = new BackendConstructionTests.NativeComObject(18);
         var tick = hooks.BindDetour<Func<ComPtr<IDXGISwapChain>>>("TryStartGameSetup");
+
+        // Some compilers require an unsafe context for nameof on pointer fields.
+        var swapChainOffset = (int)Marshal.OffsetOf<Device>("SwapChain");
+        var dxgiSwapChainOffset = (int)Marshal.OffsetOf<SwapChain>("DXGISwapChain");
+        var backBufferOffset = (int)Marshal.OffsetOf<SwapChain>("BackBuffer");
+        var textureOffset = (int)Marshal.OffsetOf<Texture>("D3D11Texture2D");
         var device = Marshal.AllocHGlobal(Marshal.SizeOf<Device>());
         var chain = Marshal.AllocHGlobal(Marshal.SizeOf<SwapChain>());
         var buffer = Marshal.AllocHGlobal(Marshal.SizeOf<Texture>());
         try
         {
-            Marshal.WriteIntPtr(device, (int)Marshal.OffsetOf<Device>(nameof(Device.SwapChain)), 0);
-            Marshal.WriteIntPtr(chain, (int)Marshal.OffsetOf<SwapChain>(nameof(SwapChain.DXGISwapChain)), 0);
-            Marshal.WriteIntPtr(chain, (int)Marshal.OffsetOf<SwapChain>(nameof(SwapChain.BackBuffer)), 0);
-            Marshal.WriteIntPtr(buffer, (int)Marshal.OffsetOf<Texture>(nameof(Texture.D3D11Texture2D)), 0);
+            Marshal.WriteIntPtr(device, swapChainOffset, 0);
+            Marshal.WriteIntPtr(chain, dxgiSwapChainOffset, 0);
+            Marshal.WriteIntPtr(chain, backBufferOffset, 0);
+            Marshal.WriteIntPtr(buffer, textureOffset, 0);
             Assert.True(tick().IsEmpty());
             live = device;
             Assert.True(tick().IsEmpty());
-            Marshal.WriteIntPtr(device, (int)Marshal.OffsetOf<Device>(nameof(Device.SwapChain)), chain);
+            Marshal.WriteIntPtr(device, swapChainOffset, chain);
             Assert.True(tick().IsEmpty());
-            Marshal.WriteIntPtr(chain, (int)Marshal.OffsetOf<SwapChain>(nameof(SwapChain.DXGISwapChain)), dxgi.Address);
+            Marshal.WriteIntPtr(chain, dxgiSwapChainOffset, dxgi.Address);
             // Standalone resize still needs the chain identity after the game drops its texture.
             Assert.Equal((chain, dxgi.Address, (nint)0), ((nint, nint, nint))sample.Invoke(null, [live])!);
             Assert.True(tick().IsEmpty());
-            Marshal.WriteIntPtr(chain, (int)Marshal.OffsetOf<SwapChain>(nameof(SwapChain.BackBuffer)), buffer);
+            Marshal.WriteIntPtr(chain, backBufferOffset, buffer);
             Assert.Equal((chain, dxgi.Address, (nint)0), ((nint, nint, nint))sample.Invoke(null, [live])!);
             Assert.True(tick().IsEmpty());
             Assert.Equal(5, calls);
             if (unload)
                 await hooks.ClearHooks();
 
-            Marshal.WriteIntPtr(buffer, (int)Marshal.OffsetOf<Texture>(nameof(Texture.D3D11Texture2D)), 2);
+            Marshal.WriteIntPtr(buffer, textureOffset, 2);
             using (var retained = tick())
             {
                 live = 0; // The game can lose or replace the chain during font setup.

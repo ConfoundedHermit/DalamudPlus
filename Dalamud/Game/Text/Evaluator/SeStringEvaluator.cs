@@ -531,7 +531,7 @@ internal class SeStringEvaluator : IServiceType, ISeStringEvaluator
         if (!payload.TryGetExpression(out var eColor))
             return false;
 
-        if (eColor.TryGetPlaceholderExpression(out var ph) && ph == (int)ExpressionType.StackColor)
+        if (eColor.TryGetPlaceholderExpression(out var ph) && ph == ExpressionType.StackColor)
             context.Builder.PopColor();
         else if (this.TryResolveUInt(in context, eColor, out var eColorVal))
             context.Builder.PushColorBgra(eColorVal);
@@ -544,7 +544,7 @@ internal class SeStringEvaluator : IServiceType, ISeStringEvaluator
         if (!payload.TryGetExpression(out var eColor))
             return false;
 
-        if (eColor.TryGetPlaceholderExpression(out var ph) && ph == (int)ExpressionType.StackColor)
+        if (eColor.TryGetPlaceholderExpression(out var ph) && ph == ExpressionType.StackColor)
             context.Builder.PopEdgeColor();
         else if (this.TryResolveUInt(in context, eColor, out var eColorVal))
             context.Builder.PushEdgeColorBgra(eColorVal);
@@ -557,7 +557,7 @@ internal class SeStringEvaluator : IServiceType, ISeStringEvaluator
         if (!payload.TryGetExpression(out var eColor))
             return false;
 
-        if (eColor.TryGetPlaceholderExpression(out var ph) && ph == (int)ExpressionType.StackColor)
+        if (eColor.TryGetPlaceholderExpression(out var ph) && ph == ExpressionType.StackColor)
             context.Builder.PopShadowColor();
         else if (this.TryResolveUInt(in context, eColor, out var eColorVal))
             context.Builder.PushShadowColorBgra(eColorVal);

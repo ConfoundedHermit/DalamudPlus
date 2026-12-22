@@ -15,7 +15,7 @@ public class FrameTimingRangeTests
     public void KnownCadenceUsesNearestRankAndKeepsTrailingGapSeparate()
     {
         var summary = ReadTimeline(new(32));
-        var range = FrameTimingRange.Create(summary, At(0), At(120), targetRate: 60);
+        var range = CreateRange(summary, At(0), At(120), targetRate: 60);
         var cadence = Source(range, FrameTimingSource.FrameworkUpdate);
 
         Assert.Equal(5, cadence.EntryCount);
@@ -34,7 +34,7 @@ public class FrameTimingRangeTests
         Assert.Equal(default, empty.Samples.Statistics);
         Assert.Null(empty.TrailingGapMilliseconds);
 
-        var exactBudget = Source(FrameTimingRange.Create(summary, At(0), At(120), targetRate: 50), FrameTimingSource.FrameworkUpdate);
+        var exactBudget = Source(CreateRange(summary, At(0), At(120), targetRate: 50), FrameTimingSource.FrameworkUpdate);
         Assert.Equal(1, exactBudget.Samples.Statistics.OverBudget);
     }
 
@@ -102,7 +102,7 @@ public class FrameTimingRangeTests
             Replay(90, 95, 0, 90),
         };
         var summary = FrameTimingCaptureSummary.Create(1, At(0), At(110), Stopwatch.Frequency, 16, 0, 0, true, records);
-        var range = FrameTimingRange.Create(summary, At(10), At(100), 60, plotBuckets: ageBuckets is { } buckets ? (2, 2, buckets) : null);
+        var range = CreateRange(summary, At(10), At(100), 60, plotBuckets: ageBuckets is { } buckets ? (2, 2, buckets) : null);
         var age = range.MainUiAge;
         Assert.Equal(new FrameTimingStatistics(6, 35, 90, 90, 90, 0), age.Statistics);
         Assert.Equal(6, range.CompletedReplays);
@@ -117,7 +117,7 @@ public class FrameTimingRangeTests
         Assert.Equal((At(30), At(35)), (first.StartTick, first.EndTick));
         Assert.Contains(records[1], range.GetHitch(first));
 
-        var onlyClipped = FrameTimingRange.Create(summary, At(11), At(19), 60, plotBuckets: (1, 1, 1));
+        var onlyClipped = CreateRange(summary, At(11), At(19), 60, plotBuckets: (1, 1, 1));
         Assert.Empty(onlyClipped.MainUiAge.Seconds);
         Assert.Empty(onlyClipped.MainUiAge.SampleTicks);
         Assert.Empty(onlyClipped.MainUiAge.Hitches);
@@ -150,8 +150,8 @@ public class FrameTimingRangeTests
             replay with { OperationId = 5, StartTick = At(80), EndTick = At(80), SnapshotAgeTicks = Ticks(60) },
         ];
         var summary = FrameTimingCaptureSummary.Create(1, At(0), At(100), Stopwatch.Frequency, 16, 0, 0, true, records);
-        var full = FrameTimingRange.Create(summary, At(0), At(100), 60).MainUiAge;
-        var bounded = FrameTimingRange.Create(summary, At(0), At(100), 60, plotBuckets: (2, 2, 2)).MainUiAge;
+        var full = CreateRange(summary, At(0), At(100), 60).MainUiAge;
+        var bounded = CreateRange(summary, At(0), At(100), 60, plotBuckets: (2, 2, 2)).MainUiAge;
         Assert.Equal<long>([At(15), At(35), At(50), At(60), At(80)], full.SampleTicks);
         Assert.Equal<long>([At(15), At(35), At(50), At(80)], bounded.SampleTicks);
         Assert.Equal(full.Statistics, bounded.Statistics);
@@ -171,7 +171,7 @@ public class FrameTimingRangeTests
         Assert.Equal(0, summary.UnreadRecords);
         Assert.Equal(0, summary.EvictedRecords);
 
-        var range = FrameTimingRange.Create(summary, At(0), At(120), targetRate: 60);
+        var range = CreateRange(summary, At(0), At(120), targetRate: 60);
         var cadence = Source(range, FrameTimingSource.FrameworkUpdate);
         Assert.Equal(5, cadence.EntryCount);
         Assert.False(range.CoverageComplete);
@@ -183,7 +183,7 @@ public class FrameTimingRangeTests
         Assert.Equal(trailingCoverageComplete, cadence.TrailingGapIsLowerBound);
         Assert.Null(cadence.UnfinishedEntry);
 
-        var beforeLoss = FrameTimingRange.Create(summary, At(0), At(lostMilliseconds), targetRate: 60);
+        var beforeLoss = CreateRange(summary, At(0), At(lostMilliseconds), targetRate: 60);
         Assert.True(beforeLoss.CoverageComplete);
         var beforeLossCadence = Source(beforeLoss, FrameTimingSource.FrameworkUpdate);
         Assert.True(beforeLossCadence.CoverageComplete);
@@ -199,9 +199,9 @@ public class FrameTimingRangeTests
         Assert.False(summary.CoverageComplete);
         Assert.Equal(1, summary.DroppedRecords);
         Assert.Equal(0, summary.UnreadRecords);
-        Assert.False(FrameTimingRange.Create(summary, At(10), At(120), targetRate: 60).CoverageComplete);
+        Assert.False(CreateRange(summary, At(10), At(120), targetRate: 60).CoverageComplete);
 
-        var range = FrameTimingRange.Create(summary, At(50), At(120), targetRate: 60);
+        var range = CreateRange(summary, At(50), At(120), targetRate: 60);
         var cadence = Source(range, FrameTimingSource.FrameworkUpdate);
         Assert.True(cadence.CoverageComplete);
         Assert.True(cadence.TrailingGapIsLowerBound);
@@ -222,7 +222,7 @@ public class FrameTimingRangeTests
         Assert.Equal(1, summary.DroppedRecords);
         Assert.Equal(0, summary.UnreadRecords);
 
-        var range = FrameTimingRange.Create(summary, At(start), At(end), targetRate: 60);
+        var range = CreateRange(summary, At(start), At(end), targetRate: 60);
         Assert.True(Source(range, FrameTimingSource.FrameworkUpdate).CoverageComplete);
         Assert.Equal(complete, range.CoverageComplete);
     }
@@ -254,8 +254,8 @@ public class FrameTimingRangeTests
         var summary = buffer.Read(1, At(0), () => (false, At(80), At(120)));
 
         Assert.False(summary.CoverageComplete);
-        Assert.True(FrameTimingRange.Create(summary, At(10), At(80), targetRate: 60).CoverageComplete);
-        Assert.False(FrameTimingRange.Create(summary, At(10), At(81), targetRate: 60).CoverageComplete);
+        Assert.True(CreateRange(summary, At(10), At(80), targetRate: 60).CoverageComplete);
+        Assert.False(CreateRange(summary, At(10), At(81), targetRate: 60).CoverageComplete);
     }
 
     [Fact]
@@ -353,7 +353,7 @@ public class FrameTimingRangeTests
         Write(buffer, resumedUpdate);
 
         var summary = buffer.Read(1, At(0), At(1050));
-        var range = FrameTimingRange.Create(summary, At(0), At(1050), 60);
+        var range = CreateRange(summary, At(0), At(1050), 60);
         var cadence = Source(range, FrameTimingSource.FrameworkUpdate);
         var selected = Assert.Single(cadence.Samples.Hitches);
         var records = range.GetHitch(selected);
@@ -411,7 +411,7 @@ public class FrameTimingRangeTests
         Write(buffer, Entry(2, intervalEnd));
         Write(buffer, Elapsed(2, intervalEnd, intervalEnd + 1, 1, FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate));
 
-        var range = FrameTimingRange.Create(buffer.Read(1, At(0), At(2020)), At(0), At(2020), 60);
+        var range = CreateRange(buffer.Read(1, At(0), At(2020)), At(0), At(2020), 60);
         var cadence = Source(range, FrameTimingSource.FrameworkUpdate);
         var selected = Assert.Single(cadence.Samples.Hitches);
         var records = range.GetHitch(selected);
@@ -438,7 +438,7 @@ public class FrameTimingRangeTests
         Write(buffer, Elapsed(4, 40, 50, 1, FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate));
 
         var summary = buffer.Read(sessionId: 1, startedTick: At(5), closedTick: At(80));
-        var range = FrameTimingRange.Create(summary, At(20), At(50), targetRate: 50);
+        var range = CreateRange(summary, At(20), At(50), targetRate: 50);
         var cadence = Source(range, FrameTimingSource.FrameworkUpdate);
         Assert.Equal<double>([0, 20], cadence.Samples.Milliseconds);
         Assert.Equal(new FrameTimingStatistics(2, 0, 20, 20, 20, 0), cadence.Samples.Statistics);
@@ -446,7 +446,7 @@ public class FrameTimingRangeTests
         Assert.Equal(At(40), cadence.UnfinishedEntry?.StartTick);
         Assert.Equal<double>([0, 2], Assert.Single(range.Phases).Samples.Milliseconds.Order());
 
-        var clamped = FrameTimingRange.Create(summary, At(0), At(100), targetRate: 50);
+        var clamped = CreateRange(summary, At(0), At(100), targetRate: 50);
         Assert.Equal(At(5), clamped.StartTick);
         Assert.Equal(At(80), clamped.EndTick);
     }
@@ -468,9 +468,9 @@ public class FrameTimingRangeTests
         Write(buffer, Present(9, 35, 50, reset));
 
         var summary = buffer.Read(1, At(0), At(60));
-        var range = FrameTimingRange.Create(summary, At(10), At(50), 60);
+        var range = CreateRange(summary, At(10), At(50), 60);
         Assert.Equal(new FrameTimingDisplayPresentFailures(2, removed, 0.010), range.DisplayPresentFailures);
-        Assert.Null(FrameTimingRange.Create(summary, At(10), At(20), 60).DisplayPresentFailures);
+        Assert.Null(CreateRange(summary, At(10), At(20), 60).DisplayPresentFailures);
 
         static FrameTimingRecord Present(int id, int start, int end, int? status) =>
             Elapsed(id, start, end, id, FrameTimingSource.DxgiPresent, FrameTimingSpan.DxgiNativePresent,
@@ -532,6 +532,10 @@ public class FrameTimingRangeTests
             [new(FrameTimingSource.DxgiPresent, FrameTimingOutcome.Failed, 1),
              new(FrameTimingSource.DxgiPresent, FrameTimingOutcome.Test, 1)], range.OverlayOutcomes);
     }
+
+    private static FrameTimingRange CreateRange(
+        FrameTimingSummary summary, long startTick, long endTick, double targetRate, (int Cadence, int Phase, int Age)? plotBuckets = null) =>
+        FrameTimingRange.Create(summary, startTick, endTick, targetRate, plotBuckets, TestContext.Current.CancellationToken);
 
     private static FrameTimingSummary ReadTimeline(FrameTimingBuffer buffer, Action? beforeRead = null)
     {

@@ -29,7 +29,7 @@ public class TexturePresentationDispatchTests
     private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(5);
 
     [Fact]
-    public void SynchronousTexCreationDuringDrawDoesNotWaitForPresentationBoundLoaderWork()
+    public async Task SynchronousTexCreationDuringDrawDoesNotWaitForPresentationBoundLoaderWork()
     {
         using var fixture = new DispatchFixture();
         using var device = new ResourceCreationFixture(fixture.Textures);
@@ -46,7 +46,7 @@ public class TexturePresentationDispatchTests
                 await fixture.Run(() => { Interlocked.Increment(ref conversionCalls); }).WaitAsync(conversionCancellation.Token);
                 return 42;
             },
-            default);
+            CancellationToken.None);
         var file = new TexFile
         {
             Header = new()
@@ -56,7 +56,7 @@ public class TexturePresentationDispatchTests
                 Width = 1,
                 Height = 1,
                 Depth = 1,
-                MipLevelsCount = 1,
+                MipCount = 1,
             },
             TextureBuffer = new B8G8R8A8TextureBuffer(TexFile.Attribute.TextureType2D, 1, 1, 1, [4], [0, 0, 255, 255]),
         };
@@ -110,7 +110,7 @@ public class TexturePresentationDispatchTests
                 Assert.True(draw.Join(WorkerTimeout), "The Draw caller did not finish after recovery.");
             try
             {
-                conversion.WaitAsync(WorkerTimeout).GetAwaiter().GetResult();
+                await conversion.WaitAsync(WorkerTimeout, CancellationToken.None);
             }
             catch (OperationCanceledException)
             {
@@ -118,7 +118,7 @@ public class TexturePresentationDispatchTests
             }
         }
 
-        Assert.Equal(42, conversion.GetAwaiter().GetResult());
+        Assert.Equal(42, await conversion);
         Assert.Equal(1, conversionCalls);
         Assert.Empty(fixture.BeforeRender);
     }
@@ -126,8 +126,9 @@ public class TexturePresentationDispatchTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void NonOwnerQueuesBothOverloadsUntilPresentationOwnerDrains(bool presentationActive)
+    public async Task NonOwnerQueuesBothOverloadsUntilPresentationOwnerDrains(bool presentationActive)
     {
+        var token = TestContext.Current.CancellationToken;
         using var fixture = new DispatchFixture();
         using var ownerReady = new ManualResetEventSlim();
         using var drainRequested = new ManualResetEventSlim();
@@ -169,7 +170,7 @@ public class TexturePresentationDispatchTests
         owner.Start();
         try
         {
-            Assert.True(ownerReady.Wait(WorkerTimeout));
+            Assert.True(ownerReady.Wait(WorkerTimeout, token));
             Assert.False(ThreadSafety.NativeFrameworkRenderSyncRoot.IsHeldByCurrentThread);
             Assert.False(fixture.RenderLock.IsHeldByCurrentThread);
             actionTask = fixture.Run(() =>
@@ -198,9 +199,8 @@ public class TexturePresentationDispatchTests
         }
 
         Assert.Null(ownerFailure);
-        Assert.True(actionTask!.Wait(WorkerTimeout));
-        Assert.True(functionTask!.Wait(WorkerTimeout));
-        Assert.Equal(42, functionTask.Result);
+        await actionTask!.WaitAsync(WorkerTimeout, token);
+        Assert.Equal(42, await functionTask!.WaitAsync(WorkerTimeout, token));
         Assert.Equal(1, actionCalls);
         Assert.Equal(1, functionCalls);
         Assert.Equal(ownerThreadId, actionThreadId);
@@ -282,6 +282,7 @@ public class TexturePresentationDispatchTests
     [InlineData(true)]
     public void BothOverloadsPropagateFailuresAndAllowFollowingWork(bool inline)
     {
+        var token = TestContext.Current.CancellationToken;
         using var fixture = new DispatchFixture();
         RunOnWorker(() =>
         {
@@ -309,8 +310,8 @@ public class TexturePresentationDispatchTests
                 fixture.Present(fixture.DrainBeforeRender);
             }
 
-            Assert.Same(actionFailure, Assert.Throws<DispatchException>(() => actionTask!.WaitAsync(WorkerTimeout).GetAwaiter().GetResult()));
-            Assert.Same(functionFailure, Assert.Throws<DispatchException>(() => functionTask!.WaitAsync(WorkerTimeout).GetAwaiter().GetResult()));
+            Assert.Same(actionFailure, Assert.Throws<DispatchException>(() => actionTask!.WaitAsync(WorkerTimeout, token).GetAwaiter().GetResult()));
+            Assert.Same(functionFailure, Assert.Throws<DispatchException>(() => functionTask!.WaitAsync(WorkerTimeout, token).GetAwaiter().GetResult()));
             Assert.True(actionTask!.IsFaulted);
             Assert.True(functionTask!.IsFaulted);
             Assert.Equal(31, followingTask!.WaitAsync(WorkerTimeout).GetAwaiter().GetResult());

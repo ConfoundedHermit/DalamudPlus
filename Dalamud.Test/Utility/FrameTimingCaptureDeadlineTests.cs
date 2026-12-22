@@ -32,7 +32,7 @@ public class FrameTimingCaptureDeadlineTests
         if (timed)
         {
             clock.SetTimestamp(deadline + 1);
-            var frozen = await capture.FinalizeAsync().WaitAsync(WaitLimit);
+            var frozen = await capture.FinalizeAsync().WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             Assert.Equal(deadline, frozen.Summary.CutoffTick);
             Assert.True(frozen.Summary.ReadValidated);
             if (endOffset < 0)
@@ -64,18 +64,18 @@ public class FrameTimingCaptureDeadlineTests
 
         try
         {
-            await sampled.Task.WaitAsync(WaitLimit);
+            await sampled.Task.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             // The same pre-clock reservation must protect both readers while sampling stalls.
             Assert.True(capture.ElapsedWrites.HasPending);
             Assert.False(session.Buffer.LiveWrites.HasPending);
             Assert.False(session.Buffer.Read(session.Id, session.StartedTick, 0).ReadValidated);
             clock.FireTimerAt(deadline + 20);
-            var frozen = await finalizing.WaitAsync(WaitLimit);
+            var frozen = await finalizing.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             Assert.Equal(deadline, frozen.Summary.CutoffTick);
             AssertIncompleteRecordsWithValidCadence(frozen.Summary);
 
             resume.Set();
-            Assert.Equal(expectedEnd, await completing.WaitAsync(WaitLimit));
+            Assert.Equal(expectedEnd, await completing.WaitAsync(WaitLimit, TestContext.Current.CancellationToken));
             AssertIncompleteRecordsWithValidCadence(frozen.Summary);
 
             var directory = Directory.CreateTempSubdirectory("frametime-cadence-");
@@ -83,7 +83,7 @@ public class FrameTimingCaptureDeadlineTests
             try
             {
                 FrameTimingCaptureFile.Write(path, frozen);
-                var read = FrameTimingCaptureFile.Read(path).Capture;
+                var read = FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken).Capture;
                 AssertIncompleteRecordsWithValidCadence(read.Summary);
             }
             finally
@@ -95,7 +95,7 @@ public class FrameTimingCaptureDeadlineTests
         finally
         {
             resume.Set();
-            await completing.WaitAsync(WaitLimit);
+            await completing.WaitAsync(WaitLimit, CancellationToken.None);
         }
     }
 
@@ -116,7 +116,7 @@ public class FrameTimingCaptureDeadlineTests
             Assert.Same(capture, target.Capture);
             Assert.False(capture.HasWriters);
             Assert.True(capture.RequestStop(clock.GetTimestamp(), FrameTimingCaptureStopReason.Manual));
-            Assert.True((await capture.FinalizeAsync().WaitAsync(WaitLimit)).Summary.CoverageComplete);
+            Assert.True((await capture.FinalizeAsync().WaitAsync(WaitLimit, TestContext.Current.CancellationToken)).Summary.CoverageComplete);
             capture = CreateTimedCapture(clock, session, attach: true);
         }
         else
@@ -142,19 +142,19 @@ public class FrameTimingCaptureDeadlineTests
 
         try
         {
-            await sampled.Task.WaitAsync(WaitLimit);
+            await sampled.Task.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             Assert.True(session.Buffer.LiveWrites.HasPending);
             Assert.False(capture.HasWriters);
             Assert.False(session.Buffer.Read(session.Id, session.StartedTick, 0).ReadValidated);
             Assert.True(capture.RequestStop(clock.GetTimestamp(), FrameTimingCaptureStopReason.Manual));
-            var frozen = await capture.FinalizeAsync().WaitAsync(WaitLimit);
+            var frozen = await capture.FinalizeAsync().WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             Assert.True(frozen.Summary.CoverageComplete);
             Assert.Empty(frozen.Summary.Records);
         }
         finally
         {
             resume.Set();
-            await completing.WaitAsync(WaitLimit);
+            await completing.WaitAsync(WaitLimit, CancellationToken.None);
         }
 
         var live = session.Buffer.Read(session.Id, session.StartedTick, 0);
@@ -184,7 +184,7 @@ public class FrameTimingCaptureDeadlineTests
             Assert.Equal(deadline + endOffset, end);
             Assert.False(finalizing.IsCompleted);
             clock.FireTimerAt(deadline + 20);
-            var frozen = await finalizing.WaitAsync(WaitLimit);
+            var frozen = await finalizing.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             Assert.Equal(deadline, frozen.Summary.CutoffTick);
             Assert.Equal(0, frozen.Summary.DroppedRecords);
             Assert.Equal(0, frozen.Summary.UnreadRecords);
@@ -249,7 +249,7 @@ public class FrameTimingCaptureDeadlineTests
 
             // Freeze before the caller records or disposes the sampled observation.
             clock.FireTimerAt(deadline + 20);
-            var frozen = await finalizing.WaitAsync(WaitLimit);
+            var frozen = await finalizing.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             var excluded = sampled < start || sampled >= deadline;
             Assert.Equal(!excluded, observation.IsActive);
             Assert.Equal(excluded, frozen.Summary.CoverageComplete);
@@ -295,7 +295,7 @@ public class FrameTimingCaptureDeadlineTests
             Assert.False(finalizing.IsCompleted);
 
             clock.FireTimerAt(deadline + 20);
-            var frozen = await finalizing.WaitAsync(WaitLimit);
+            var frozen = await finalizing.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             Assert.Equal(!canPublish, frozen.Summary.CoverageComplete);
             var cadence = Assert.Single(frozen.Summary.Cadence, series => series.Source == FrameTimingSource.DxgiPresent);
             Assert.Equal(2, cadence.Entries.Length);
@@ -331,7 +331,7 @@ public class FrameTimingCaptureDeadlineTests
             const int stopOffset = 30;
             clock.SetTimestamp(start + stopOffset - 1);
             Assert.True(capture.RequestStop(clock.GetTimestamp(), FrameTimingCaptureStopReason.Manual));
-            var frozen = await finalizing.WaitAsync(WaitLimit);
+            var frozen = await finalizing.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
 
             var excluded = startOffset < 0;
             Assert.Equal(!excluded, writer.IsActive);
@@ -341,7 +341,7 @@ public class FrameTimingCaptureDeadlineTests
             Assert.Equal(2, cadence.Entries.Length);
             Assert.Equal(excluded ? 1 : 0, cadence.Intervals.Length);
             Assert.Equal(excluded ? null : start, cadence.UncertainFromTick);
-            var view = FrameTimingRange.Create(frozen.Summary, start, start + stopOffset, 60);
+            var view = FrameTimingRange.Create(frozen.Summary, start, start + stopOffset, 60, null, TestContext.Current.CancellationToken);
             Assert.Equal(excluded, Assert.Single(view.Cadence, series => series.Source == FrameTimingSource.DxgiPresent).TrailingGapIsLowerBound);
         }
         finally
@@ -397,7 +397,7 @@ public class FrameTimingCaptureDeadlineTests
 
         try
         {
-            await sampling.Task.WaitAsync(WaitLimit);
+            await sampling.Task.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             // Both framework entries can be retained even if they follow the unresolved DXGI preflight.
             var framework = capture.BeginWrite(observedPointTick: deadline - 2);
             try
@@ -411,7 +411,7 @@ public class FrameTimingCaptureDeadlineTests
             }
 
             clock.FireTimerAt(deadline + 20);
-            var frozen = await finalizing.WaitAsync(WaitLimit);
+            var frozen = await finalizing.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             AssertOnlyConfirmedPrefix(frozen.Summary);
             Assert.False(publisher.IsCompleted);
             AssertRoundTrip(frozen, AssertOnlyConfirmedPrefix);
@@ -419,7 +419,7 @@ public class FrameTimingCaptureDeadlineTests
         finally
         {
             resume.Set();
-            await publisher.WaitAsync(WaitLimit);
+            await publisher.WaitAsync(WaitLimit, CancellationToken.None);
         }
 
         void AssertOnlyConfirmedPrefix(FrameTimingSummary summary)
@@ -487,16 +487,16 @@ public class FrameTimingCaptureDeadlineTests
 
         try
         {
-            await reserved.Task.WaitAsync(WaitLimit);
+            await reserved.Task.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             Assert.True(capture.RequestStop(clock.GetTimestamp(), FrameTimingCaptureStopReason.Manual));
-            var frozen = await finalizing.WaitAsync(WaitLimit);
+            var frozen = await finalizing.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             AssertConfirmedBeforeUnread(frozen.Summary);
             AssertRoundTrip(frozen, AssertConfirmedBeforeUnread);
         }
         finally
         {
             resume.Set();
-            await publisher.WaitAsync(WaitLimit);
+            await publisher.WaitAsync(WaitLimit, CancellationToken.None);
         }
 
         void AssertConfirmedBeforeUnread(FrameTimingSummary summary)
@@ -551,16 +551,16 @@ public class FrameTimingCaptureDeadlineTests
 
         try
         {
-            await reserved.Task.WaitAsync(WaitLimit);
+            await reserved.Task.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             Assert.True(active.RequestStop(clock.GetTimestamp(), FrameTimingCaptureStopReason.Manual));
-            var frozen = await finalizing.WaitAsync(WaitLimit);
+            var frozen = await finalizing.WaitAsync(WaitLimit, TestContext.Current.CancellationToken);
             AssertTypedUnread(frozen.Summary);
             AssertRoundTrip(frozen, AssertTypedUnread);
         }
         finally
         {
             resume.Set();
-            await publisher.WaitAsync(WaitLimit);
+            await publisher.WaitAsync(WaitLimit, CancellationToken.None);
         }
 
         void AssertTypedUnread(FrameTimingSummary summary)
@@ -597,7 +597,7 @@ public class FrameTimingCaptureDeadlineTests
         {
             Assert.Equal(stop + 1, end);
             Assert.False(writer.IsActive);
-            Assert.Empty((await capture.FinalizeAsync().WaitAsync(WaitLimit)).Summary.Records);
+            Assert.Empty((await capture.FinalizeAsync().WaitAsync(WaitLimit, TestContext.Current.CancellationToken)).Summary.Records);
         }
         finally
         {
@@ -665,7 +665,7 @@ public class FrameTimingCaptureDeadlineTests
         }
 
         clock.FireTimerAt(deadline + 3000);
-        var frozen = await finalizing.WaitAsync(TimeSpan.FromSeconds(10));
+        var frozen = await finalizing.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
         Assert.Equal(FrameTimingCaptureStopReason.Deadline, frozen.StopReason);
         Assert.Equal(deadline, frozen.Summary.CutoffTick);
         Assert.Equal(deadline - 1, Assert.Single(frozen.Summary.Records).StartTick);
@@ -694,7 +694,7 @@ public class FrameTimingCaptureDeadlineTests
             // The timer has not accepted the stop yet. Hold the possible publication through freeze.
             Assert.False(finalizing.IsCompleted);
             clock.FireTimerAt(deadline + 20);
-            var frozen = await finalizing.WaitAsync(TimeSpan.FromSeconds(10));
+            var frozen = await finalizing.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
             Assert.Equal(deadline, frozen.Summary.CutoffTick);
             Assert.Equal(0, frozen.Summary.DroppedRecords);
             Assert.Equal(0, frozen.Summary.UnreadRecords);

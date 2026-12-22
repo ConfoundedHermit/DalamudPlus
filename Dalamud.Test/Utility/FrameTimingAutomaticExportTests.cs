@@ -50,7 +50,7 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
         var frozen = Assert.IsType<FrameTimingFrozenCapture>(recorder.FrozenCapture);
         Assert.Equal(frozen.Identity, armed.CaptureId);
         Assert.Equal(armed with { IsCompleted = true }, recorder.AutomaticExport);
-        Assert.Equal(Timed, FrameTimingCaptureFile.Read(this.Destination).Capture.Options);
+        Assert.Equal(Timed, FrameTimingCaptureFile.Read(this.Destination, TestContext.Current.CancellationToken).Capture.Options);
         var contents = File.ReadAllText(this.Destination);
         Assert.DoesNotContain("automatic.frametime", contents);
         Assert.DoesNotContain(this.directory.Name, contents);
@@ -174,7 +174,8 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
                 // Even competing stops that beat the timer worker must use the nominal deadline.
                 this.clock.SetTick(expectedCutoff + 10);
                 var token = TestContext.Current.CancellationToken;
-                await Task.WhenAll(Task.Run(recorder.StopCapture, token), Task.Run(() => recorder.SetEnabled(false), token)).WaitAsync(Timeout);
+                await Task.WhenAll(Task.Run(recorder.StopCapture, token), Task.Run(() => recorder.SetEnabled(false), token))
+                    .WaitAsync(Timeout, CancellationToken.None);
                 break;
         }
 
@@ -220,6 +221,7 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
     [InlineData(true, true)]
     public async Task ShutdownBeforeOrAfterLeaseNeverWaitsForTheWriterOrReopensReview(bool stopFirst, bool sanitize)
     {
+        var token = TestContext.Current.CancellationToken;
         var leased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var resume = new ManualResetEventSlim(false);
         var writes = 0;
@@ -237,7 +239,7 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
             if (stopFirst)
             {
                 Assert.True(recorder.StopCapture());
-                await leased.Task.WaitAsync(Timeout);
+                await leased.Task.WaitAsync(Timeout, token);
                 Assert.Null(recorder.CaptureStatus);
                 var frozen = Assert.IsType<FrameTimingFrozenCapture>(recorder.FrozenCapture);
                 Assert.True(recorder.IsExportingCapture);
@@ -250,8 +252,9 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
                 this.clock.SetTick(90000);
             }
 
-            await Task.Run(recorder.Shutdown, TestContext.Current.CancellationToken).WaitAsync(Timeout);
-            await leased.Task.WaitAsync(Timeout);
+            // Shutdown must still stop the active capture if the test stops waiting.
+            await Task.Run(recorder.Shutdown, CancellationToken.None).WaitAsync(Timeout, token);
+            await leased.Task.WaitAsync(Timeout, token);
             Assert.True(recorder.IsExportingCapture);
             Assert.True(recorder.IsCaptureReviewClosed);
             Assert.True(recorder.CaptureReviewShutdown.IsCancellationRequested);

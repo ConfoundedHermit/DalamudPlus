@@ -95,7 +95,7 @@ public class NativePresentationScopeTests
         owner.Start();
         try
         {
-            Assert.True(ownerAcquired.Wait(WorkerTimeout));
+            Assert.True(ownerAcquired.Wait(WorkerTimeout, TestContext.Current.CancellationToken));
             Assert.False(syncRoot.IsHeldByCurrentThread);
             Assert.False(CanWorkerAcquireLock());
 

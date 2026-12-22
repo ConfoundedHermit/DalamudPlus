@@ -69,7 +69,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var notes = new FrameTimingCaptureNotes("Fixed route\nWarmup 5 min", "GPU, driver and host", true);
         var output = this.PathFor("capture.frametime");
         FrameTimingCaptureFile.Write(output, capture, notes);
-        var loaded = FrameTimingCaptureFile.Read(output);
+        var loaded = ReadCapture(output);
         var offline = Analyze(loaded.Capture);
         var originalUpdate = original.Cadence.Single(item => item.Source == FrameTimingSource.FrameworkUpdate);
         var offlineUpdate = offline.Cadence.Single(item => item.Source == FrameTimingSource.FrameworkUpdate);
@@ -92,7 +92,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         Assert.Equal(originalUpdate.UnfinishedEntry, offlineUpdate.UnfinishedEntry);
         Assert.Equal(1, Assert.Single(offline.Phases).Samples.Statistics.Count);
 
-        var frozen = FrameTimingCaptureComparison.Analyze(capture, notes);
+        var frozen = Project(capture, notes);
         var exported = FrameTimingCaptureComparison.Read(output, TestContext.Current.CancellationToken);
         Assert.Equal(frozen.Metadata, exported.Metadata);
         Assert.Equal(notes, exported.Metadata.Notes);
@@ -135,7 +135,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var header = File.ReadLines(path).Skip(1).First();
         Assert.Contains("\"cadenceUncertainFromTick\":1120", header);
         Assert.DoesNotContain("\"cadenceUncertainty\"", header);
-        var loaded = FrameTimingCaptureFile.Read(path).Capture.Summary;
+        var loaded = ReadCapture(path).Capture.Summary;
         Assert.False(loaded.ReadValidated);
         Assert.All(loaded.Recovery.Operations, operation => Assert.True(operation.CompletionUnknown));
         Assert.All(loaded.Cadence, series =>
@@ -172,7 +172,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var summary = FrameTimingCaptureSummary.Create(2, Start, Cutoff, 1000, 16, 0, 0, true, records);
         var path = this.PathFor("replay-entry-parent-bounds.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
-        Assert.Contains(replay, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+        Assert.Contains(replay, ReadCapture(path).Capture.Summary.Records);
 
         var lines = File.ReadAllLines(path);
         var index = Array.FindIndex(lines, line => line.Contains("\"snapshotAgeSampleTick\":1150", StringComparison.Ordinal));
@@ -185,11 +185,11 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         if (error is null)
         {
             Assert.Contains(replay with { SnapshotAgeSampleTick = entryTick, SnapshotAgeTicks = entryTick - finalized },
-                            FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+                            ReadCapture(path).Capture.Summary.Records);
         }
         else
         {
-            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
         }
     }
 
@@ -211,7 +211,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
 
         var rows = File.ReadAllLines(path);
         Assert.DoesNotContain("snapshotAgeSampleTick", Assert.Single(rows, row => row.Contains("\"operationId\":1,", StringComparison.Ordinal)));
-        var loaded = FrameTimingCaptureFile.Read(path).Capture;
+        var loaded = ReadCapture(path).Capture;
         Assert.Equal<FrameTimingRecord>([legacyReplay, entry, elapsed], loaded.Summary.Records);
         var analysis = Analyze(loaded);
         Assert.Equal(2, analysis.CompletedReplays);
@@ -223,14 +223,14 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         Assert.True(elapsedRow > 0);
         rows[elapsedRow] = rows[elapsedRow].Replace("\"snapshotAgeSampleTick\":1150", "\"snapshotAgeSampleTick\":1201", StringComparison.Ordinal);
         File.WriteAllLines(path, rows);
-        Assert.Contains("replay age sample tick", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("replay age sample tick", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Fact]
     public void ComparisonFlagsMismatchedSettingsAndCoverageAndIncludesDeltas()
     {
-        var baseline = FrameTimingCaptureComparison.Analyze(MakeCapture(false));
-        var candidate = FrameTimingCaptureComparison.Analyze(MakeCapture(true, targetRate: 100));
+        var baseline = Project(MakeCapture(false));
+        var candidate = Project(MakeCapture(true, targetRate: 100));
         var comparison = FrameTimingCaptureComparison.Compare(baseline, candidate);
         var update = Assert.Single(comparison.Cadence, item => item.Source == FrameTimingSource.FrameworkUpdate);
 
@@ -295,8 +295,8 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
     [Fact]
     public void ComparisonDistinguishesMissingSamplesFromZeroMeasurementsAndCounts()
     {
-        var baseline = FrameTimingCaptureComparison.Analyze(MakeComparisonCapture(1000, 0, null, 0, 60));
-        var candidate = FrameTimingCaptureComparison.Analyze(MakeComparisonCapture(1000, 12, 4, 6, 60, FrameTimingSource.ReShadeOverlay));
+        var baseline = Project(MakeComparisonCapture(1000, 0, null, 0, 60));
+        var candidate = Project(MakeComparisonCapture(1000, 12, 4, 6, 60, FrameTimingSource.ReShadeOverlay));
         var comparison = FrameTimingCaptureComparison.Compare(baseline, candidate);
         Assert.Contains(FrameTimingComparisonLimit.PresentationSourcesDiffer, comparison.Limits);
 
@@ -396,7 +396,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var fixture = MakeCapture(false);
         var capture = new FrameTimingFrozenCapture(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true);
         var full = Analyze(capture);
-        var projected = FrameTimingCaptureComparison.Analyze(capture);
+        var projected = Project(capture);
         var fullUpdate = Assert.Single(full.Cadence, series => series.Source == FrameTimingSource.FrameworkUpdate);
         var projectedUpdate = Assert.Single(projected.Cadence, series => series.Source == FrameTimingSource.FrameworkUpdate);
         var fullReplay = Assert.Single(full.Phases, phase => phase.Span == FrameTimingSpan.MainReplay);
@@ -430,7 +430,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var settings = baseline.Options.Settings with { FrameworkTrackingEnabled = differentArmTimeSamples };
         var candidate = baseline with { Options = baseline.Options with { Settings = settings } };
         var comparison = FrameTimingCaptureComparison.Compare(
-            FrameTimingCaptureComparison.Analyze(baseline), FrameTimingCaptureComparison.Analyze(candidate));
+            Project(baseline), Project(candidate));
 
         Assert.False(comparison.Baseline.Settings.DrawTrackingEnabled);
         Assert.False(comparison.Baseline.Settings.FrameworkTrackingEnabled);
@@ -456,7 +456,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var notes = new FrameTimingCaptureNotes("Fixed route\nWarmup 5 min", "GPU, driver and host", true);
         var next = this.PathFor("new.frametime");
         FrameTimingCaptureFile.Write(next, capture, notes);
-        var loaded = FrameTimingCaptureFile.Read(next).Capture;
+        var loaded = ReadCapture(next).Capture;
         Assert.Equal(notes, loaded.Options.Notes);
         Assert.False(capture.Options.Notes.ConfirmClosedControls);
         Assert.Equal(capture.Qualification, loaded.Qualification);
@@ -498,7 +498,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         });
 
         Assert.Equal(2, attempts);
-        Assert.Equal(capture.Qualification, FrameTimingCaptureFile.Read(result).Capture.Qualification);
+        Assert.Equal(capture.Qualification, ReadCapture(result).Capture.Qualification);
     }
 
     [Theory]
@@ -546,7 +546,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         lines[1] = lines[1].Replace(valid, invalid, StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
 
-        Assert.Contains(error, Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(error, Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Theory]
@@ -571,7 +571,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
 
         if (error is null)
         {
-            var loaded = FrameTimingCaptureFile.Read(path).Capture;
+            var loaded = ReadCapture(path).Capture;
             Assert.Equal(FrameTimingCaptureStopReason.Manual, loaded.StopReason);
             Assert.Equal(start, loaded.Summary.RetainedFromTick);
             Assert.Equal(cutoff, loaded.Summary.CutoffTick);
@@ -579,7 +579,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         }
         else
         {
-            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message, StringComparison.OrdinalIgnoreCase);
         }
     }
 
@@ -594,7 +594,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("rounded-deadline.frametime");
         FrameTimingCaptureFile.Write(path, new(options, FrameTimingCaptureStopReason.Deadline, summary, armedTick, [], true));
 
-        var loaded = FrameTimingCaptureFile.Read(path).Capture;
+        var loaded = ReadCapture(path).Capture;
         Assert.Equal(startTick, loaded.Summary.RetainedFromTick);
         Assert.Equal(cutoffTick, loaded.Summary.CutoffTick);
         Assert.Equal(FrameTimingCaptureStopReason.Deadline, loaded.StopReason);
@@ -609,7 +609,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("stopped-in-lead-in.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, FrameTimingCaptureStopReason.Manual, summary, fixture.ArmedTick, [], true));
 
-        var loaded = FrameTimingCaptureFile.Read(path).Capture;
+        var loaded = ReadCapture(path).Capture;
         Assert.Equal(FrameTimingCaptureStopReason.Manual, loaded.StopReason);
         Assert.Equal(cutoff, loaded.Summary.RetainedFromTick);
         Assert.Equal(cutoff, loaded.Summary.CutoffTick);
@@ -635,7 +635,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("closed.frametime");
         FrameTimingCaptureFile.Write(path, capture);
 
-        var loaded = FrameTimingCaptureFile.Read(path).Capture;
+        var loaded = ReadCapture(path).Capture;
         Assert.Equal(FrameTimingCaptureQualificationStatus.Qualified, loaded.Qualification.Status);
         Assert.Equal(650, loaded.Qualification.ObservedCloseTick);
         Assert.Equal(7, loaded.Qualification.VerifiedSnapshotId);
@@ -664,7 +664,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("conflicting-visibility-generation.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [visible, publication], true));
 
-        var baseline = FrameTimingCaptureFile.Read(path).Capture;
+        var baseline = ReadCapture(path).Capture;
         Assert.True(baseline.Summary.CoverageComplete);
         Assert.Equal(FrameTimingCaptureQualificationStatus.Qualified, baseline.Qualification.Status);
 
@@ -674,7 +674,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         lines[2] = lines[2].Replace("\"controlsGeneration\":16", "\"controlsGeneration\":24", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
 
-        Assert.Contains("qualification does not match", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("qualification does not match", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -700,7 +700,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("hidden-build-closure-order.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [publication, close], true));
 
-        var loaded = FrameTimingCaptureFile.Read(path).Capture;
+        var loaded = ReadCapture(path).Capture;
         Assert.True(loaded.Summary.CoverageComplete);
         Assert.Equal(700, loaded.Qualification.ObservedCloseTick);
         Assert.Equal(qualifies ? FrameTimingCaptureQualificationStatus.Qualified : FrameTimingCaptureQualificationStatus.Unknown,
@@ -716,7 +716,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
                                .Replace("\"publicationTick\":null", $"\"publicationTick\":{publicationTick}", StringComparison.Ordinal);
             File.WriteAllLines(path, lines);
 
-            Assert.Contains("qualification does not match", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("qualification does not match", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
         }
     }
 
@@ -737,7 +737,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("contradictory-publication.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [publication], true));
 
-        var baseline = FrameTimingCaptureFile.Read(path).Capture;
+        var baseline = ReadCapture(path).Capture;
         Assert.True(baseline.Summary.CoverageComplete);
         Assert.Equal(FrameTimingCaptureQualificationStatus.Qualified, baseline.Qualification.Status);
 
@@ -747,7 +747,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         lines[2] = lines[2].Replace(original, replacement, StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
 
-        Assert.Contains(error, Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains(error, Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -770,7 +770,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("hidden-build.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [close, publication], true));
 
-        var baseline = FrameTimingCaptureFile.Read(path).Capture;
+        var baseline = ReadCapture(path).Capture;
         Assert.True(baseline.Summary.CoverageComplete);
         Assert.Equal(FrameTimingCaptureQualificationStatus.Qualified, baseline.Qualification.Status);
 
@@ -782,9 +782,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         File.WriteAllLines(path, lines);
 
         if (canRead)
-            Assert.Equal(FrameTimingCaptureQualificationStatus.Qualified, FrameTimingCaptureFile.Read(path).Capture.Qualification.Status);
+            Assert.Equal(FrameTimingCaptureQualificationStatus.Qualified, ReadCapture(path).Capture.Qualification.Status);
         else
-            Assert.Contains("hidden build observation follows snapshot finalization", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("hidden build observation follows snapshot finalization", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -826,7 +826,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var summary = FrameTimingCaptureSummary.Create(2, Start, Cutoff, 1000, count, 0, 0, true, records);
         var path = this.PathFor("bounded.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
-        var loaded = FrameTimingCaptureFile.Read(path).Capture;
+        var loaded = ReadCapture(path).Capture;
         Assert.Equal(count, loaded.Summary.Records.Count);
         Assert.True(loaded.Recovery.Truncated);
         Assert.Equal(FrameTimingRecovery.MaximumOperations, loaded.Recovery.Operations.Length);
@@ -843,13 +843,13 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var summary = FrameTimingCaptureSummary.Create(2, Start, Cutoff, 1000, 32, 0, 0, true,
                                                         [Entry(1, Start), replay with { ReplayParentId = 1 }]);
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
-        Assert.Contains("parent operation", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("parent operation", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
 
         var legacy = this.PathFor("legacy.frametime");
         summary = FrameTimingCaptureSummary.Create(2, Start, Cutoff, 1000, 32, 0, 0, true, [replay]);
         FrameTimingCaptureFile.Write(legacy, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
         RewriteCollectorVersion(legacy, 3);
-        var loaded = FrameTimingCaptureFile.Read(legacy).Capture;
+        var loaded = ReadCapture(legacy).Capture;
         Assert.False(loaded.Recovery.HasReplayEvidence);
         Assert.Empty(loaded.Recovery.Operations);
     }
@@ -862,11 +862,11 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var lines = File.ReadAllLines(path);
 
         File.WriteAllLines(path, lines[..^1]);
-        Assert.Contains("truncated", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("truncated", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
 
         lines[1] = lines[1].Replace("\"metricVersion\":1", "\"metricVersion\":2", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
-        Assert.Contains("Incompatible metric definitions", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("Incompatible metric definitions", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -883,7 +883,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         lines[1] = lines[1].Replace(original, $"\"{countProperty}\":{invalidCount}", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
 
-        Assert.Contains("Invalid frame timing capture metadata", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("Invalid frame timing capture metadata", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -905,7 +905,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         lines[recordIndex] = lines[recordIndex].Replace(source, $"\"source\":{invalidSource}", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
 
-        Assert.Contains("Malformed frame timing capture data", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("Malformed frame timing capture data", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -924,7 +924,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         lines[recordIndex] = lines[recordIndex].Replace(original, $"\"{field}\":\"{invalidValue}\"", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
 
-        Assert.Contains("Invalid timing record kind, span, or source", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("Invalid timing record kind, span, or source", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -939,7 +939,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         lines[^1] = lines[^1][..^1] + $",\"kind\":\"{duplicateKind}\"}}";
         File.WriteAllLines(path, lines);
 
-        Assert.Contains("Malformed frame timing capture data", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("Malformed frame timing capture data", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -955,7 +955,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         lines[^1] = lines[^1].Replace(original, $"\"kind\":\"{kind}\",\"outcome\":\"{outcome}\"", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
 
-        Assert.Contains("Invalid timing record outcome for its kind", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("Invalid timing record outcome for its kind", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Fact]
@@ -969,7 +969,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         lines[^1] = lines[^1].Replace(original, "\"kind\":\"Elapsed\",\"outcome\":\"Completed\"", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
 
-        Assert.Contains("missing its cadence entry", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("missing its cadence entry", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -985,7 +985,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
                                                 line.Contains($"\"kind\":\"{kind}\"", StringComparison.Ordinal));
         File.WriteAllLines(path, lines);
 
-        Assert.Contains("Duplicate callback", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("Duplicate callback", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Fact]
@@ -1003,7 +1003,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("native-update-baseline.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
 
-        var baseline = FrameTimingCaptureFile.Read(path).Capture;
+        var baseline = ReadCapture(path).Capture;
         Assert.True(baseline.Summary.CoverageComplete);
         var phase = Analyze(baseline).Phases.Single(item => item.Span == FrameTimingSpan.FrameworkNativeUpdate);
         Assert.Equal(16d, phase.Samples.Statistics.P95);
@@ -1017,7 +1017,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var candidate = this.PathFor("native-update-candidate.frametime");
         File.WriteAllLines(candidate, lines);
 
-        Assert.Contains("Duplicate elapsed span FrameworkNativeUpdate", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(candidate)).Message);
+        Assert.Contains("Duplicate elapsed span FrameworkNativeUpdate", Assert.Throws<InvalidDataException>(() => ReadCapture(candidate)).Message);
     }
 
     [Theory]
@@ -1041,7 +1041,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("duplicate-main-render.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
 
-        var loaded = FrameTimingCaptureFile.Read(path).Capture.Summary;
+        var loaded = ReadCapture(path).Capture.Summary;
         Assert.True(loaded.CoverageComplete);
         Assert.Equal<FrameTimingRecord>(summary.Records, loaded.Records);
 
@@ -1055,7 +1055,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         File.WriteAllLines(path, lines);
 
         var expected = isReplay ? "Duplicate main replay" : "Duplicate main ready attempt";
-        Assert.Contains(expected, Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains(expected, Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1074,7 +1074,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var fixture = MakeCapture(false);
         var path = this.PathFor("operation-source.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
-        Assert.True(FrameTimingCaptureFile.Read(path).Capture.Summary.CoverageComplete);
+        Assert.True(ReadCapture(path).Capture.Summary.CoverageComplete);
 
         var lines = File.ReadAllLines(path);
         var replayRow = Array.FindIndex(lines, line => line.Contains("\"span\":\"MainReplay\"", StringComparison.Ordinal));
@@ -1082,7 +1082,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         lines[replayRow] = lines[replayRow].Replace("\"source\":\"DxgiPresent\"", "\"source\":\"ReShadeOverlay\"", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
 
-        Assert.Contains("disagree on their source", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("disagree on their source", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1107,7 +1107,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var fixture = MakeCapture(false);
         var path = this.PathFor("replay-callback-bounds.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
-        Assert.True(FrameTimingCaptureFile.Read(path).Capture.Summary.CoverageComplete);
+        Assert.True(ReadCapture(path).Capture.Summary.CoverageComplete);
 
         var lines = File.ReadAllLines(path);
         var replayRow = Array.FindIndex(lines, line => line.Contains("\"span\":\"MainReplay\"", StringComparison.Ordinal));
@@ -1122,13 +1122,13 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
 
         if (canRead)
         {
-            var loaded = FrameTimingCaptureFile.Read(path).Capture.Summary;
+            var loaded = ReadCapture(path).Capture.Summary;
             Assert.True(loaded.CoverageComplete);
             Assert.Contains(changeStart ? replay with { StartTick = replacementTick } : replay with { EndTick = replacementTick }, loaded.Records);
         }
         else
         {
-            Assert.Contains("outside its callback", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("outside its callback", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
         }
     }
 
@@ -1150,7 +1150,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var fixture = MakeCapture(false);
         var path = this.PathFor("nested-replay-bounds.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
-        Assert.True(FrameTimingCaptureFile.Read(path).Capture.Summary.CoverageComplete);
+        Assert.True(ReadCapture(path).Capture.Summary.CoverageComplete);
 
         var lines = File.ReadAllLines(path);
         var row = Array.FindIndex(lines, line => line.Contains("\"span\":\"MainReplay\"", StringComparison.Ordinal));
@@ -1163,9 +1163,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
 
         if (canRead)
             Assert.Contains(changeStart ? replay with { StartTick = replacement } : replay with { EndTick = replacement },
-                            FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+                            ReadCapture(path).Capture.Summary.Records);
         else
-            Assert.Contains("outside its retained MainRender parent", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("outside its retained MainRender parent", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1182,7 +1182,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("retained-ancestor.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
 
-        Assert.Contains($"outside its retained {parent} parent", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains($"outside its retained {parent} parent", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1211,7 +1211,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("snapshot-age.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [hidden], true));
 
-        var loaded = FrameTimingCaptureFile.Read(path).Capture;
+        var loaded = ReadCapture(path).Capture;
         Assert.True(loaded.Summary.CoverageComplete);
         Assert.Equal(FrameTimingCaptureQualificationStatus.Qualified, loaded.Qualification.Status);
         Assert.Contains(publication, loaded.Summary.Records);
@@ -1224,7 +1224,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         lines[row] = lines[row].Replace(original, $"\"snapshotAgeTicks\":{inconsistentAge},", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
 
-        Assert.Contains("disagree on the finalization tick", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("disagree on the finalization tick", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1271,9 +1271,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         FrameTimingCaptureFile.Write(path, capture);
 
         if (error is null)
-            Assert.Contains(replay, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+            Assert.Contains(replay, ReadCapture(path).Capture.Summary.Records);
         else
-            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1318,9 +1318,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         FrameTimingCaptureFile.Write(path, capture);
 
         if (canRead)
-            Assert.Contains(replay, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+            Assert.Contains(replay, ReadCapture(path).Capture.Summary.Records);
         else
-            Assert.Contains("retained UiFinalize end tick", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("retained UiFinalize end tick", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1368,9 +1368,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         FrameTimingCaptureFile.Write(path, capture);
 
         if (canRead)
-            Assert.Contains(replay, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+            Assert.Contains(replay, ReadCapture(path).Capture.Summary.Records);
         else
-            Assert.Contains("before its snapshot was published", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("before its snapshot was published", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1413,9 +1413,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         FrameTimingCaptureFile.Write(path, capture);
 
         if (canRead)
-            Assert.Contains(last, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+            Assert.Contains(last, ReadCapture(path).Capture.Summary.Records);
         else
-            Assert.Contains("newer snapshot", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("newer snapshot", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1460,9 +1460,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         FrameTimingCaptureFile.Write(path, capture);
 
         if (canRead)
-            Assert.Equal<FrameTimingRecord>(summary.Records, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+            Assert.Equal<FrameTimingRecord>(summary.Records, ReadCapture(path).Capture.Summary.Records);
         else
-            Assert.Contains("publication order", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("publication order", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1488,9 +1488,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         FrameTimingCaptureFile.Write(path, capture);
 
         if (canRead)
-            Assert.Equal<FrameTimingRecord>(summary.Records, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+            Assert.Equal<FrameTimingRecord>(summary.Records, ReadCapture(path).Capture.Summary.Records);
         else
-            Assert.Contains("published after a newer snapshot was finalized", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("published after a newer snapshot was finalized", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Fact]
@@ -1506,7 +1506,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("publication-before-retained-finalize.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
 
-        Assert.Contains("published after a newer snapshot was finalized", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("published after a newer snapshot was finalized", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1553,7 +1553,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("replay-replacement-cutoff.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [hidden], true));
 
-        var baseline = FrameTimingCaptureFile.Read(path).Capture;
+        var baseline = ReadCapture(path).Capture;
         Assert.True(baseline.Summary.CoverageComplete);
         // A replacement elapsed replay independently limits the older replay, but is missing its own entry point.
         Assert.Equal(replacementSpan == nameof(FrameTimingSpan.MainReplay)
@@ -1568,9 +1568,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         File.WriteAllLines(path, lines);
 
         if (error is null)
-            Assert.Contains(replay with { EndTick = endTick }, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+            Assert.Contains(replay with { EndTick = endTick }, ReadCapture(path).Capture.Summary.Records);
         else
-            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1600,7 +1600,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("same-snapshot-replays.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [hidden], true));
 
-        var baseline = FrameTimingCaptureFile.Read(path).Capture;
+        var baseline = ReadCapture(path).Capture;
         Assert.True(baseline.Summary.CoverageComplete);
         Assert.Equal(FrameTimingCaptureQualificationStatus.Qualified, baseline.Qualification.Status);
 
@@ -1613,9 +1613,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         File.WriteAllLines(path, lines);
 
         if (canRead)
-            Assert.Contains(first with { EndTick = endTick }, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+            Assert.Contains(first with { EndTick = endTick }, ReadCapture(path).Capture.Summary.Records);
         else
-            Assert.Contains("replays of the same snapshot overlap", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("replays of the same snapshot overlap", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1635,7 +1635,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var summary = FrameTimingCaptureSummary.Create(2, Start, Cutoff, 1000, 16, 0, 0, true, [first, second]);
         var path = this.PathFor("unidentified-replay-serialization.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
-        Assert.True(FrameTimingCaptureFile.Read(path).Capture.Summary.CoverageComplete);
+        Assert.True(ReadCapture(path).Capture.Summary.CoverageComplete);
 
         var lines = File.ReadAllLines(path);
         var row = Array.FindIndex(lines, static line => line.Contains("\"operationId\":2,", StringComparison.Ordinal));
@@ -1646,9 +1646,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         File.WriteAllLines(path, lines);
 
         if (canRead)
-            Assert.Contains(second with { StartTick = nextStart, EndTick = nextEnd }, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+            Assert.Contains(second with { StartTick = nextStart, EndTick = nextEnd }, ReadCapture(path).Capture.Summary.Records);
         else
-            Assert.Contains("Elapsed main replays overlap", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("Elapsed main replays overlap", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1682,7 +1682,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var summary = FrameTimingCaptureSummary.Create(2, Start, Cutoff, 1000, 16, 0, 0, true, [firstEntry, firstReplay, laterEntry]);
         var path = this.PathFor("entry-between-replay-bounds.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
-        Assert.True(FrameTimingCaptureFile.Read(path).Capture.Summary.CoverageComplete);
+        Assert.True(ReadCapture(path).Capture.Summary.CoverageComplete);
 
         var lines = File.ReadAllLines(path);
         var replayRow = Array.FindIndex(lines, line => line.Contains("\"span\":\"MainReplay\"", StringComparison.Ordinal));
@@ -1697,9 +1697,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         File.WriteAllLines(path, lines);
 
         if (canRead)
-            Assert.Contains(firstReplay with { EndTick = replayEndTick }, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+            Assert.Contains(firstReplay with { EndTick = replayEndTick }, ReadCapture(path).Capture.Summary.Records);
         else
-            Assert.Contains("A renderer entry falls inside an elapsed main replay", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("A renderer entry falls inside an elapsed main replay", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -1731,11 +1731,11 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
 
         if (!canRead)
         {
-            Assert.Contains("A renderer entry falls inside an elapsed main replay", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("A renderer entry falls inside an elapsed main replay", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
             return;
         }
 
-        var loaded = FrameTimingCaptureFile.Read(path);
+        var loaded = ReadCapture(path);
         Assert.Equal(1, loaded.CollectorVersion);
         Assert.False(loaded.HasReducedCollectorValidation);
         Assert.Equal<FrameTimingRecord>(records, loaded.Capture.Summary.Records);
@@ -1768,7 +1768,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         FrameTimingCaptureFile.Write(path, capture);
         RewriteCollectorVersion(path, 1);
 
-        var loaded = FrameTimingCaptureFile.Read(path).Capture;
+        var loaded = ReadCapture(path).Capture;
         Assert.True(loaded.Summary.CoverageComplete);
         Assert.Equal(capture.Qualification.ReplayEntries, loaded.Qualification.ReplayEntries);
         Assert.Equal(qualifies ? FrameTimingCaptureQualificationStatus.Qualified : FrameTimingCaptureQualificationStatus.Unknown,
@@ -1808,7 +1808,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         FrameTimingCaptureFile.Write(path, capture);
         RewriteCollectorVersion(path, collectorVersion);
 
-        var loaded = FrameTimingCaptureFile.Read(path).Capture;
+        var loaded = ReadCapture(path).Capture;
         Assert.True(loaded.Summary.CoverageComplete);
         Assert.Equal(capture.Qualification.ReplayEntries, loaded.Qualification.ReplayEntries);
         Assert.Equal(qualifies ? FrameTimingCaptureQualificationStatus.Qualified : FrameTimingCaptureQualificationStatus.Unknown,
@@ -1835,9 +1835,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         RewriteCollectorVersion(path, collectorVersion);
 
         if (error is not null)
-            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
         else
-            Assert.Contains(completion, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+            Assert.Contains(completion, ReadCapture(path).Capture.Summary.Records);
     }
 
     [Theory]
@@ -1870,11 +1870,11 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
 
         if (error is not null)
         {
-            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
             return;
         }
 
-        var loaded = FrameTimingCaptureFile.Read(path);
+        var loaded = ReadCapture(path);
         Assert.Equal(3, loaded.CollectorVersion);
         Assert.False(loaded.HasReducedCollectorValidation);
         Assert.True(loaded.Capture.Summary.CoverageComplete);
@@ -1919,7 +1919,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         Array.Reverse(lines, 3, lines.Length - 3);
         File.WriteAllLines(path, lines);
 
-        var loaded = FrameTimingCaptureFile.Read(path).Capture;
+        var loaded = ReadCapture(path).Capture;
         Assert.True(loaded.Summary.CoverageComplete);
         Assert.Equal(1, loaded.Qualification.ReplayEntries);
         Assert.Equal(1, Analyze(loaded).UnknownReplayAges);
@@ -1965,7 +1965,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
             var unknownEntry = knownEntry with { OperationId = 4, StartTick = 1200, EndTick = 1200, SnapshotId = null, SnapshotAgeTicks = null };
             var withEntryPath = this.PathFor("unknown-replay-with-entry.frametime");
             FrameTimingCaptureFile.Write(withEntryPath, MakeDocument([..records, unknownEntry]));
-            var withEntry = FrameTimingCaptureFile.Read(withEntryPath).Capture;
+            var withEntry = ReadCapture(withEntryPath).Capture;
             Assert.Equal(FrameTimingCaptureQualificationStatus.Unknown, withEntry.Qualification.Status);
             Assert.Equal(2, withEntry.Qualification.ReplayEntries);
         }
@@ -1976,7 +1976,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("unknown-replay-without-entry.frametime");
         FrameTimingCaptureFile.Write(path, old);
 
-        var loaded = FrameTimingCaptureFile.Read(path).Capture;
+        var loaded = ReadCapture(path).Capture;
         Assert.Equal(unknown ? FrameTimingCaptureQualificationStatus.Unknown : FrameTimingCaptureQualificationStatus.Qualified,
                      loaded.Qualification.Status);
         Assert.True(loaded.Summary.CoverageComplete);
@@ -1987,12 +1987,12 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         {
             var correctedPath = this.PathFor("corrected-replay-qualification.frametime");
             FrameTimingCaptureFile.Write(correctedPath, loaded);
-            Assert.Equal(loaded.Qualification, FrameTimingCaptureFile.Read(correctedPath).Capture.Qualification);
+            Assert.Equal(loaded.Qualification, ReadCapture(correctedPath).Capture.Qualification);
 
             var lines = File.ReadAllLines(path);
             lines[1] = lines[1].Replace("\"replayEntries\":1", "\"replayEntries\":2", StringComparison.Ordinal);
             File.WriteAllLines(path, lines);
-            Assert.Contains("qualification does not match", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("qualification does not match", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
         }
 
         FrameTimingFrozenCapture MakeDocument(FrameTimingRecord[] retained)
@@ -2033,16 +2033,16 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [active, hidden], true));
         RewriteCollectorVersion(path, 1);
 
-        var current = FrameTimingCaptureFile.Read(path).Capture.Qualification;
+        var current = ReadCapture(path).Capture.Qualification;
         Assert.Equal(FrameTimingCaptureQualificationStatus.Qualified, current.Status);
         var lines = File.ReadAllLines(path);
         lines[1] = lines[1].Replace("\"status\":\"Qualified\"", "\"status\":\"Affected\"", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
-        Assert.Equal(current, FrameTimingCaptureFile.Read(path).Capture.Qualification);
+        Assert.Equal(current, ReadCapture(path).Capture.Qualification);
 
         lines[1] = lines[1].Replace("\"replayEntries\":1", "\"replayEntries\":2", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
-        Assert.Contains("qualification does not match", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("qualification does not match", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -2063,11 +2063,11 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
 
         var mixedPath = this.PathFor("renderer-entry-with-unknown.frametime");
         WriteCapture(mixedPath, second with { SnapshotId = null, SnapshotAgeTicks = null });
-        Assert.Equal(FrameTimingCaptureQualificationStatus.Unknown, FrameTimingCaptureFile.Read(mixedPath).Capture.Qualification.Status);
+        Assert.Equal(FrameTimingCaptureQualificationStatus.Unknown, ReadCapture(mixedPath).Capture.Qualification.Status);
 
         var path = this.PathFor("renderer-entry-duplicate-id.frametime");
         WriteCapture(path, second);
-        var valid = FrameTimingCaptureFile.Read(path).Capture;
+        var valid = ReadCapture(path).Capture;
         Assert.Equal(FrameTimingCaptureQualificationStatus.Qualified, valid.Qualification.Status);
         Assert.Equal(2, valid.Qualification.ReplayEntries);
 
@@ -2078,7 +2078,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         Assert.True(index >= 2);
         lines[index] = lines[index].Replace("\"operationId\":3,", "\"operationId\":2,", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
-        Assert.Contains("Duplicate renderer entry", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("Duplicate renderer entry", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
 
         void WriteCapture(string destination, FrameTimingRecord laterEntry)
         {
@@ -2104,9 +2104,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
 
         if (!duplicate)
-            Assert.Equal<FrameTimingRecord>(records, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+            Assert.Equal<FrameTimingRecord>(records, ReadCapture(path).Capture.Summary.Records);
         else
-            Assert.Contains("Duplicate Step publication", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("Duplicate Step publication", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -2126,7 +2126,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var baseline = FrameTimingCaptureSummary.Create(2, Start, Cutoff, 1000, 32, 0, 0, true, [publication, hidden]);
         var baselinePath = this.PathFor("one-publication.frametime");
         FrameTimingCaptureFile.Write(baselinePath, new(fixture.Options, fixture.StopReason, baseline, fixture.ArmedTick, [], true));
-        var loaded = FrameTimingCaptureFile.Read(baselinePath).Capture;
+        var loaded = ReadCapture(baselinePath).Capture;
         Assert.Equal<FrameTimingRecord>(baseline.Records, loaded.Summary.Records);
         Assert.Equal(1, Analyze(loaded).Publications);
 
@@ -2138,7 +2138,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         FrameTimingCaptureFile.Write(candidatePath, new(fixture.Options, fixture.StopReason, candidate, fixture.ArmedTick, [], true));
 
         var error = addPublication ? "Duplicate Step publication for one operation" : "Step publication requires a positive snapshot ID";
-        Assert.Contains(error, Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(candidatePath)).Message);
+        Assert.Contains(error, Assert.Throws<InvalidDataException>(() => ReadCapture(candidatePath)).Message);
     }
 
     [Theory]
@@ -2183,9 +2183,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         FrameTimingCaptureFile.Write(path, capture);
 
         if (error is null)
-            Assert.Equal<FrameTimingRecord>(summary.Records, FrameTimingCaptureFile.Read(path).Capture.Summary.Records);
+            Assert.Equal<FrameTimingRecord>(summary.Records, ReadCapture(path).Capture.Summary.Records);
         else
-            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains(error, Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Fact]
@@ -2202,7 +2202,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var fixture = MakeCapture(false);
         var path = this.PathFor("duplicate-hidden-publication.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [first, next], true));
-        var baseline = FrameTimingCaptureFile.Read(path).Capture;
+        var baseline = ReadCapture(path).Capture;
         Assert.True(baseline.Summary.CoverageComplete);
         Assert.Equal(FrameTimingCaptureQualificationStatus.Qualified, baseline.Qualification.Status);
 
@@ -2211,7 +2211,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         lines[3] = lines[3].Replace("\"operationId\":2,", "\"operationId\":1,", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
 
-        Assert.Contains("Duplicate hidden publication", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("Duplicate hidden publication", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -2239,9 +2239,9 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
 
         if (canRead)
-            Assert.Equal(replay, Assert.Single(FrameTimingCaptureFile.Read(path).Capture.Summary.Records));
+            Assert.Equal(replay, Assert.Single(ReadCapture(path).Capture.Summary.Records));
         else
-            Assert.Contains("snapshot ID and age", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("snapshot ID and age", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Fact]
@@ -2261,14 +2261,14 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var fixture = MakeCapture(false);
         var path = this.PathFor("operation-source-lead-in.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [publication], true));
-        Assert.True(FrameTimingCaptureFile.Read(path).Capture.Summary.CoverageComplete);
+        Assert.True(ReadCapture(path).Capture.Summary.CoverageComplete);
 
         var lines = File.ReadAllLines(path);
         Assert.Contains("\"span\":\"Retirement\"", lines[^1]);
         lines[^1] = lines[^1].Replace("\"source\":\"KernelPresent\"", "\"source\":\"None\"", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
 
-        Assert.Contains("disagree on their source", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("disagree on their source", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -2292,7 +2292,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("repeated-operation.frametime");
         FrameTimingCaptureFile.Write(path, new(fixture.Options, fixture.StopReason, summary, fixture.ArmedTick, [], true));
 
-        Assert.Contains("Duplicate callback", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("Duplicate callback", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -2323,14 +2323,14 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
 
         if (canRead)
         {
-            var loaded = FrameTimingCaptureFile.Read(path).Capture.Summary;
+            var loaded = ReadCapture(path).Capture.Summary;
             Assert.False(loaded.CoverageComplete);
             Assert.Equal(validated, loaded.ReadValidated);
             Assert.Equal<FrameTimingRecord>(summary.Records, loaded.Records);
         }
         else
         {
-            Assert.Contains("missing its cadence entry", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+            Assert.Contains("missing its cadence entry", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
         }
     }
 
@@ -2348,7 +2348,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
                            .Replace("\"readValidated\":true", "\"readValidated\":false", StringComparison.Ordinal);
         File.WriteAllLines(path, lines.Take(2).Concat(Enumerable.Repeat(lines[2], lossCount)).Concat(lines.Skip(3)));
 
-        Assert.Contains("Invalid frame timing capture metadata", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("Invalid frame timing capture metadata", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Fact]
@@ -2362,7 +2362,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         lines[2] = lines[2].Replace(original, $"\"endTick\":{LastEntry + 1001}", StringComparison.Ordinal);
         File.WriteAllLines(path, lines);
 
-        Assert.Contains("single entry tick", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path)).Message);
+        Assert.Contains("single entry tick", Assert.Throws<InvalidDataException>(() => ReadCapture(path)).Message);
     }
 
     [Theory]
@@ -2521,7 +2521,7 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
         var path = this.PathFor("boundaries.frametime");
         FrameTimingCaptureFile.Write(path, capture);
 
-        var loaded = FrameTimingCaptureFile.Read(path).Capture.Summary;
+        var loaded = ReadCapture(path).Capture.Summary;
         Assert.Equal(summary.Capacity, loaded.Capacity);
         Assert.Equal<FrameTimingRecord>(summary.Records, loaded.Records);
         var update = loaded.Cadence.Single(item => item.Source == FrameTimingSource.FrameworkUpdate);
@@ -2536,6 +2536,12 @@ public sealed class FrameTimingCaptureFileTests : IDisposable
             file.Delete();
         this.directory.Delete();
     }
+
+    private static FrameTimingCaptureDocument ReadCapture(string path) =>
+        FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken);
+
+    private static FrameTimingCaptureProjection Project(FrameTimingFrozenCapture capture, FrameTimingCaptureNotes? notes = null) =>
+        FrameTimingCaptureComparison.Analyze(capture, notes, TestContext.Current.CancellationToken);
 
     private static FrameTimingRange Analyze(FrameTimingFrozenCapture capture) =>
         FrameTimingRange.Create(capture.Summary, Start, Cutoff, capture.Options.Settings.TargetRate);

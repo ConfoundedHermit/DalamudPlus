@@ -235,7 +235,8 @@ public class FrameTimingCaptureCapacityTests
         records[0] = Entry(1, 2);
         Assert.Equal(1, copied.Records[0].StartTick);
         var owned = (FrameTimingRecord[])records.Clone();
-        var frozen = FrameTimingCaptureSummary.CreateOwned(1, 1, 10, 1000, owned.Length, 0, 0, true, owned);
+        var frozen = FrameTimingCaptureSummary.CreateOwned(
+            1, 1, 10, 1000, owned.Length, 0, 0, true, owned, cancellationToken: TestContext.Current.CancellationToken);
         Assert.Equal(3, frozen.Records.Blocks.Length);
         Assert.True(frozen.Records.Blocks[0].Equals((ReadOnlyMemory<FrameTimingRecord>)owned.AsMemory(0, 512)));
         Assert.True(frozen.Records.Blocks[2].Equals((ReadOnlyMemory<FrameTimingRecord>)owned.AsMemory(1024, 1)));
@@ -337,7 +338,7 @@ public class FrameTimingCaptureCapacityTests
             Assert.Equal(finalized, elapsed.EndTick);
             if (capturing)
             {
-                var frozen = await capture.FinalizeAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                var frozen = await capture.FinalizeAsync().WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
                 Assert.True(frozen.Summary.CoverageComplete);
                 Assert.Equal(elapsed, Assert.Single(frozen.Summary.Records));
             }
@@ -396,7 +397,7 @@ public class FrameTimingCaptureCapacityTests
             Assert.True(last.Add(Entry(2, lastTick)));
 
             // Freeze at the accepted capacity stop before the final writer scope disposes.
-            var frozen = await capture.FinalizeAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            var frozen = await capture.FinalizeAsync().WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
             Assert.Equal(FrameTimingCaptureStopReason.Capacity, frozen.StopReason);
             Assert.Equal(lastTick + 1, frozen.Summary.CutoffTick);
             Assert.Equal(0, frozen.Summary.DroppedRecords);
@@ -454,12 +455,12 @@ public class FrameTimingCaptureCapacityTests
 
         try
         {
-            await published.Task.WaitAsync(timeout);
+            await published.Task.WaitAsync(timeout, TestContext.Current.CancellationToken);
             Assert.False(finalizing.IsCompleted);
             clock.SetTimestamp(1199);
             var manualAccepted = capture.RequestStop(clock.GetTimestamp(), FrameTimingCaptureStopReason.Manual);
 
-            var frozen = await finalizing.WaitAsync(timeout);
+            var frozen = await finalizing.WaitAsync(timeout, TestContext.Current.CancellationToken);
             Assert.Equal(FrameTimingCaptureStopReason.Capacity, frozen.StopReason);
             Assert.Equal(1061, frozen.Summary.CutoffTick);
             Assert.Equal(2, frozen.Summary.Records.Count);
@@ -472,7 +473,7 @@ public class FrameTimingCaptureCapacityTests
         finally
         {
             resume.Set();
-            await publisher.WaitAsync(timeout);
+            await publisher.WaitAsync(timeout, CancellationToken.None);
         }
     }
 
@@ -517,7 +518,7 @@ public class FrameTimingCaptureCapacityTests
             clock.SetTimestamp(deadline + 20);
             Assert.True(last.Add(Entry(1, deadline - 1)));
 
-            var frozen = await capture.FinalizeAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            var frozen = await capture.FinalizeAsync().WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
             Assert.Equal(FrameTimingCaptureStopReason.Deadline, frozen.StopReason);
             Assert.Equal(deadline, frozen.Summary.CutoffTick);
             Assert.Equal(deadline - 1, Assert.Single(frozen.Summary.Records).EndTick);

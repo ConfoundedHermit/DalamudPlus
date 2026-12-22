@@ -22,6 +22,7 @@ public class FrameTimingMonitorControllerTests
 {
     private static readonly FieldInfo HitchJob =
         typeof(FrameTimingMonitorController).GetField("hitchJob", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    private static readonly PropertyInfo HitchJobResult = HitchJob.FieldType.GetProperty(nameof(Task<int>.Result))!;
     private static readonly FieldInfo ReadoutJob =
         typeof(FrameTimingMonitorController).GetField("readoutJob", BindingFlags.Instance | BindingFlags.NonPublic)!;
 
@@ -188,7 +189,7 @@ public class FrameTimingMonitorControllerTests
             Assert.Null(controller.CaptureExportError);
             Assert.Equal(path, controller.ExportedCapturePath);
             Assert.Same(frozen, controller.FrozenCapture);
-            Assert.Equal(revisedNotes, FrameTimingCaptureFile.Read(path).Capture.Options.Notes);
+            Assert.Equal(revisedNotes, FrameTimingCaptureFile.Read(path, cancellationToken).Capture.Options.Notes);
             Assert.Equal(startNotes, frozen.Options.Notes);
 
             var original = await File.ReadAllBytesAsync(path, cancellationToken);
@@ -244,7 +245,8 @@ public class FrameTimingMonitorControllerTests
         var options = new FrameTimingCaptureOptions(TimeSpan.Zero, null, new(60, FrameTimingSource.DxgiPresent, false, false, "test", null, null),
                                                     new("", "", false));
         var frozen = new FrameTimingFrozenCapture(options, FrameTimingCaptureStopReason.Manual, summary, startTick, [], true);
-        var exact = FrameTimingRange.Create(summary, startTick, cutoffTick, 60);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var exact = FrameTimingRange.Create(summary, startTick, cutoffTick, 60, null, cancellationToken);
         var recorder = new FrameTimingRecorder(capacity: 32);
         var clock = new ManualClock();
         var scheduler = new ThreadBoundTaskScheduler();
@@ -252,7 +254,6 @@ public class FrameTimingMonitorControllerTests
         var narrowBuckets = new FrameTimingPlotBuckets(bucketCount, bucketCount, bucketCount);
         var wideBuckets = new FrameTimingPlotBuckets(sampleCount, sampleCount, sampleCount);
         var timeout = TimeSpan.FromSeconds(10);
-        var cancellationToken = TestContext.Current.CancellationToken;
 
         try
         {
@@ -482,7 +483,7 @@ public class FrameTimingMonitorControllerTests
             controller.StopReadout();
             scheduler.Run();
             Assert.True(queuedJob.IsCompletedSuccessfully);
-            Assert.Null(queuedJob.GetType().GetProperty(nameof(Task<int>.Result))!.GetValue(queuedJob));
+            Assert.Null(HitchJobResult.GetValue(queuedJob));
             Assert.Null(controller.HitchDetail);
 
             controller.RequestReadout(5, 60);

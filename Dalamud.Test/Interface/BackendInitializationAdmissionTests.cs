@@ -62,7 +62,7 @@ public class BackendInitializationAdmissionTests
         first.Start();
         try
         {
-            Assert.True(constructorEntered.Wait(WorkerTimeout), "The first presentation did not enter construction.");
+            Assert.True(constructorEntered.Wait(WorkerTimeout, TestContext.Current.CancellationToken), "The first presentation did not enter construction.");
             var descriptorCalls = fixture.DescriptorCalls;
             fixture.Present();
             Assert.Equal(descriptorCalls, fixture.DescriptorCalls);
@@ -122,7 +122,7 @@ public class BackendInitializationAdmissionTests
             using (ThreadSafety.NativeFrameworkRenderSyncRoot.EnterScope())
             {
                 worker.Start();
-                Assert.True(callbackReturned.Wait(WorkerTimeout), "Presentation waited on framework admission while owning the device gate.");
+                Assert.True(callbackReturned.Wait(WorkerTimeout, TestContext.Current.CancellationToken), "Presentation waited on framework admission while owning the device gate.");
                 Assert.Equal(0, fixture.DescriptorCalls);
                 Assert.Equal(0, fixture.ConstructorCalls);
                 Assert.Equal(0, fixture.Manager.CumulativePresentCalls);

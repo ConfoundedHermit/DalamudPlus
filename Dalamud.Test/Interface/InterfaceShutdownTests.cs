@@ -50,7 +50,7 @@ public class InterfaceShutdownTests
     [InlineData("KernelSwapChainResizeDetour", "kernelSwapChainResizeHook", "kernelSwapChainResizeFallback")]
     [InlineData("KernelDeviceSwapChainPresentDetour", "kernelDeviceSwapchainPresentHook", "kernelDeviceSwapchainPresentFallback")]
     [InlineData("SetCursorDetour", "setCursorHook", "setCursorFallback")]
-    public void ShutdownDisablesHooksWithoutBlockingAndDrainsOriginalContinuation(
+    public async Task ShutdownDisablesHooksWithoutBlockingAndDrainsOriginalContinuation(
         string detourName,
         string hookField,
         string fallbackField)
@@ -99,17 +99,19 @@ public class InterfaceShutdownTests
             }
         }) { IsBackground = true };
 
+        var testToken = TestContext.Current.CancellationToken;
         worker.Start();
         try
         {
-            Assert.True(originalEntered.Wait(WorkerTimeout), "The detour did not reach its original continuation.");
+            Assert.True(originalEntered.Wait(WorkerTimeout, testToken), "The detour did not reach its original continuation.");
             dispatcher.Start();
             dispatcherStarted = true;
-            Assert.True(dispatcherReturned.Wait(WorkerTimeout), "Hook detachment blocked the framework dispatcher.");
+            Assert.True(dispatcherReturned.Wait(WorkerTimeout, testToken), "Hook detachment blocked the framework dispatcher.");
             Assert.Null(dispatcherFailure);
             Assert.NotNull(cleanup);
             Assert.True(hook.DisableCalls > 0);
-            Assert.False(cleanup.Wait(TimeSpan.FromMilliseconds(100)), "Cleanup completed before the original continuation returned.");
+            await Task.Delay(TimeSpan.FromMilliseconds(100), testToken);
+            Assert.False(cleanup.IsCompleted, "Cleanup completed before the original continuation returned.");
             Assert.False(hook.IsDisposed);
             Assert.Same(hook, fixture.GetField(hookField));
         }
@@ -119,10 +121,11 @@ public class InterfaceShutdownTests
             Assert.True(worker.Join(WorkerTimeout), "The callback worker did not finish.");
             if (dispatcherStarted)
                 Assert.True(dispatcher.Join(WorkerTimeout), "The cleanup dispatcher did not finish.");
+            if (cleanup is not null)
+                await cleanup.WaitAsync(WorkerTimeout, CancellationToken.None);
         }
 
         Assert.Null(workerFailure);
-        Assert.True(cleanup!.Wait(WorkerTimeout), "Cleanup did not finish after the callback returned.");
         Assert.True(hook.IsDisposed);
         Assert.Null(fixture.GetField(hookField));
         Assert.Equal(1, originalCalls);
@@ -140,7 +143,7 @@ public class InterfaceShutdownTests
     [InlineData("ReShadeDxgiSwapChainOnPresentDetour", "reShadeDxgiSwapChainPresentHook", "reShadeDxgiSwapChainPresentFallback")]
     [InlineData("KernelSwapChainResizeDetour", "kernelSwapChainResizeHook", "kernelSwapChainResizeFallback")]
     [InlineData("KernelDeviceSwapChainPresentDetour", "kernelDeviceSwapchainPresentHook", "kernelDeviceSwapchainPresentFallback")]
-    public void OriginalFailureReleasesCallbackSoCleanupCanFinish(
+    public async Task OriginalFailureReleasesCallbackSoCleanupCanFinish(
         string detourName,
         string hookField,
         string fallbackField)
@@ -151,7 +154,7 @@ public class InterfaceShutdownTests
         var invoke = fixture.CreateDetourInvoker(detourName);
 
         Assert.Same(failure, Assert.Throws<ContinuationException>(() => invoke(false)));
-        Assert.True(fixture.ClearHooks().Wait(WorkerTimeout), "An exceptional callback kept cleanup blocked.");
+        await fixture.ClearHooks().WaitAsync(WorkerTimeout, CancellationToken.None);
         Assert.True(hook.IsDisposed);
     }
 
@@ -298,7 +301,7 @@ public class InterfaceShutdownTests
     }
 
     [Fact]
-    public void KernelPresentKeepsCadenceAndCallsOriginalOnceAfterStepFails()
+    public async Task KernelPresentKeepsCadenceAndCallsOriginalOnceAfterStepFails()
     {
         using var fixture = new ShutdownFixture();
         fixture.PrepareStepBackend();
@@ -336,7 +339,7 @@ public class InterfaceShutdownTests
             worker.Start();
             try
             {
-                Assert.True(originalEntered.Wait(WorkerTimeout));
+                Assert.True(originalEntered.Wait(WorkerTimeout, TestContext.Current.CancellationToken));
                 var stalled = recorder.ReadSummary()!;
                 Assert.Single(stalled.Records, record => record.Source == FrameTimingSource.KernelPresent && record.Kind == FrameTimingRecordKind.Cadence);
                 var step = Assert.Single(stalled.Records, record => record.Span == FrameTimingSpan.Step);
@@ -364,12 +367,12 @@ public class InterfaceShutdownTests
         finally
         {
             recorder.SetEnabled(false);
-            Assert.True(fixture.ClearHooks().Wait(WorkerTimeout));
+            await fixture.ClearHooks().WaitAsync(WorkerTimeout, CancellationToken.None);
         }
     }
 
     [Fact]
-    public void KernelPresentReportsSuspendedStepAndCallsOriginalOnceDuringResize()
+    public async Task KernelPresentReportsSuspendedStepAndCallsOriginalOnceDuringResize()
     {
         using var fixture = new ShutdownFixture();
         using var drawDataLock = new ReaderWriterLockSlim(LockRecursionPolicy.NoRecursion);
@@ -419,25 +422,25 @@ public class InterfaceShutdownTests
         finally
         {
             recorder.SetEnabled(false);
-            Assert.True(fixture.ClearHooks().Wait(WorkerTimeout));
+            await fixture.ClearHooks().WaitAsync(WorkerTimeout, CancellationToken.None);
         }
     }
 
     [Fact]
-    public void ClearHooksBeforeHookInstallationIsSafeAndIdempotent()
+    public async Task ClearHooksBeforeHookInstallationIsSafeAndIdempotent()
     {
         using var fixture = new ShutdownFixture();
         var cleanup = fixture.ClearHooks();
-        Assert.True(cleanup.Wait(WorkerTimeout));
+        await cleanup.WaitAsync(WorkerTimeout, CancellationToken.None);
         Assert.Same(cleanup, fixture.ClearHooks());
     }
 
     [Fact]
-    public void StoppedEventCallbacksSkipNativeAndBackendState()
+    public async Task StoppedEventCallbacksSkipNativeAndBackendState()
     {
         using var fixture = new ShutdownFixture();
         fixture.InvokeStoppedEventCallbacks();
-        Assert.True(fixture.ClearHooks().Wait(WorkerTimeout));
+        await fixture.ClearHooks().WaitAsync(WorkerTimeout, CancellationToken.None);
     }
 
     [Theory]
@@ -594,13 +597,14 @@ public class InterfaceShutdownTests
             resourcesDisposed.Set();
         });
         Assert.True(recorder.SetEnabled(recordingEnabled));
+        var testToken = TestContext.Current.CancellationToken;
         var worker = Task.Factory.StartNew(() => invoke(false), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         Task? unload = null;
         Task? windowCallback = null;
 
         try
         {
-            await originalEntered.Task.WaitAsync(WorkerTimeout);
+            await originalEntered.Task.WaitAsync(WorkerTimeout, testToken);
             var admitted = recorder.ReadSummary();
             Assert.Equal(recordingEnabled, admitted?.Collecting ?? false);
 
@@ -639,9 +643,9 @@ public class InterfaceShutdownTests
                 return result;
             }
 
-            unload = startOnFrameworkThread ? framework.RunOnFrameworkThread(BeginUnload) : Task.Run(BeginUnload);
-            await unloadReturned.Task.WaitAsync(WorkerTimeout);
-            await frameworkWorkRan.Task.WaitAsync(WorkerTimeout);
+            unload = startOnFrameworkThread ? framework.RunOnFrameworkThread(BeginUnload) : Task.Run(BeginUnload, CancellationToken.None);
+            await unloadReturned.Task.WaitAsync(WorkerTimeout, testToken);
+            await frameworkWorkRan.Task.WaitAsync(WorkerTimeout, testToken);
             Assert.False(worker.IsCompleted);
             Assert.False(unload.IsCompleted);
             var hookCleanup = Assert.IsAssignableFrom<Task>(fixture.GetField("hookCleanupTask"));
@@ -668,16 +672,16 @@ public class InterfaceShutdownTests
                 Assert.True(releaseWindowCallback.Wait(WorkerTimeout), "The owner-thread operation was not released.");
                 Assert.False(resourcesDisposed.IsSet);
             });
-            await windowCallbackEntered.Task.WaitAsync(WorkerTimeout);
+            await windowCallbackEntered.Task.WaitAsync(WorkerTimeout, testToken);
             var releaseTick = Stopwatch.GetTimestamp();
             releaseOriginal.Set();
-            await worker.WaitAsync(WorkerTimeout);
-            await hookCleanup.WaitAsync(WorkerTimeout);
+            await worker.WaitAsync(WorkerTimeout, testToken);
+            await hookCleanup.WaitAsync(WorkerTimeout, testToken);
             Assert.False(resourcesDisposed.IsSet);
             Assert.False(unload.IsCompleted);
             releaseWindowCallback.Set();
-            await windowCallback.WaitAsync(WorkerTimeout);
-            await unload.WaitAsync(WorkerTimeout);
+            await windowCallback.WaitAsync(WorkerTimeout, testToken);
+            await unload.WaitAsync(WorkerTimeout, testToken);
             Assert.True(hook.IsDisposed);
             Assert.True(resourcesDisposed.IsSet);
             Assert.True(followingServiceDisposed.IsSet);
@@ -708,13 +712,13 @@ public class InterfaceShutdownTests
             releaseWindowCallback.Set();
             try
             {
-                await Task.WhenAll(worker, unload ?? Task.CompletedTask, windowCallback ?? Task.CompletedTask).WaitAsync(WorkerTimeout);
+                await Task.WhenAll(worker, unload ?? Task.CompletedTask, windowCallback ?? Task.CompletedTask)
+                          .WaitAsync(WorkerTimeout, CancellationToken.None);
             }
             finally
             {
                 recorder.SetEnabled(false);
-                // Unload can resume this continuation on the dispatcher; return to the pool before joining it.
-                await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                await dispatcher.LeaveThread();
             }
         }
     }
@@ -740,14 +744,14 @@ public class InterfaceShutdownTests
         {
             var disposal = startOnFrameworkThread
                 ? framework.RunOnFrameworkThread(fixture.DisposeServiceAsync)
-                : Task.Run(fixture.DisposeServiceAsync);
-            await disposal.WaitAsync(WorkerTimeout);
+                : Task.Run(fixture.DisposeServiceAsync, CancellationToken.None);
+            await disposal.WaitAsync(WorkerTimeout, CancellationToken.None);
             Assert.Equal(1, disposeCalls);
             Assert.Null(fixture.GetField("backend"));
         }
         finally
         {
-            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            await dispatcher.LeaveThread();
         }
     }
 
@@ -868,7 +872,7 @@ public class InterfaceShutdownTests
             Interlocked.Increment(ref disposeCalls);
         });
 
-        await fixture.DisposeServiceAsync().WaitAsync(WorkerTimeout);
+        await fixture.DisposeServiceAsync().WaitAsync(WorkerTimeout, CancellationToken.None);
         Assert.Equal(1, disposeCalls);
         Assert.Null(fixture.GetField("backend"));
     }
@@ -905,7 +909,7 @@ public class InterfaceShutdownTests
         Assert.False(followingStarted);
         Assert.False(unload.IsCompleted);
         release.SetResult();
-        await unload.WaitAsync(WorkerTimeout);
+        await unload.WaitAsync(WorkerTimeout, CancellationToken.None);
         Assert.True(followingStarted);
     }
 
@@ -1014,10 +1018,8 @@ public class InterfaceShutdownTests
             this.manager = Uninitialized<InterfaceManager>();
             foreach (var field in typeof(InterfaceManager).GetFields(PrivateInstance))
             {
-                if (field.FieldType == typeof(Lock))
-                    field.SetValue(this.manager, new Lock());
-                else if (field.FieldType == typeof(object))
-                    field.SetValue(this.manager, new object());
+                if (field.FieldType == typeof(Lock) || field.FieldType == typeof(object))
+                    field.SetValue(this.manager, Activator.CreateInstance(field.FieldType));
             }
 
             this.SetField("callbackLifetime", new InterfaceCallbackLifetime());
@@ -1324,6 +1326,10 @@ public class InterfaceShutdownTests
             if (this.runDispatcher)
                 this.thread.Start();
         }
+
+        // Unload can resume the test on the dispatcher. Only then hop to the pool before joining it.
+        public ConfiguredTaskAwaitable LeaveThread() => Task.CompletedTask.ConfigureAwait(
+            Thread.CurrentThread == this.thread ? ConfigureAwaitOptions.ForceYielding : ConfigureAwaitOptions.ContinueOnCapturedContext);
 
         public void Dispose()
         {

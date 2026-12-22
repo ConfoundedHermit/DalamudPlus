@@ -32,6 +32,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
 
     private readonly FrameTimingMonitorController controller;
     private readonly string? captureExportDirectory;
+    private readonly Action<string> clipboardWriter;
 
     // Serializes draw-time access to the controller with close and shutdown cleanup.
     private readonly Lock readoutLock = new();
@@ -65,6 +66,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
     private FormattedInspection? formattedInspection;
     private bool confirmClosedControls;
     private bool showFrozenCapture;
+    private bool slowCallbackCopyFailed;
     private MonitorView view;
     private bool useFrozenCandidate;
     private long? lastFrozenCapture;
@@ -77,11 +79,14 @@ internal sealed partial class FrameTimingMonitorWindow : Window
     /// <summary>Initializes a new instance of the <see cref="FrameTimingMonitorWindow"/> class.</summary>
     /// <param name="controller">The background collector and readout controller.</param>
     /// <param name="captureExportDirectory">The existing directory for the default capture export path.</param>
-    internal FrameTimingMonitorWindow(FrameTimingMonitorController controller, string? captureExportDirectory = null)
+    /// <param name="clipboardWriter">Writes a report on the UI thread. Defaults to the ImGui clipboard.</param>
+    internal FrameTimingMonitorWindow(
+        FrameTimingMonitorController controller, string? captureExportDirectory = null, Action<string>? clipboardWriter = null)
         : base("Frame Timing Monitor###DalamudFrameTimingMonitor")
     {
         this.controller = controller;
         this.captureExportDirectory = captureExportDirectory;
+        this.clipboardWriter = clipboardWriter ?? (static text => ImGui.SetClipboardText(text));
         this.Size = new Vector2(910, 745);
         this.SizeCondition = ImGuiCond.FirstUseEver;
         this.DisableFadeInFadeOut = true;
@@ -1597,6 +1602,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
 
     private void PrepareFrozenCaptureControls(FrameTimingFrozenCapture capture)
     {
+        this.slowCallbackCopyFailed = false;
         var notes = capture.Options.Notes;
         this.exportWorkload = notes.Workload;
         this.exportMachine = notes.Machine;
@@ -1637,7 +1643,7 @@ internal sealed partial class FrameTimingMonitorWindow : Window
         DrawRecovery("Frozen capture", capture.Recovery);
         DrawContributors("Frozen capture", capture.DetailView, capture.Gpu);
         if (this.view == MonitorView.Charts)
-            DrawSlowCallbacks(capture);
+            this.DrawSlowCallbacks(capture);
 
         if (ImGui.Checkbox("Show frozen capture in charts"u8, ref this.showFrozenCapture))
             this.ClearSelection();

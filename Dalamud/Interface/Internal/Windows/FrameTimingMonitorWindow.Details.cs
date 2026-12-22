@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.Numerics;
+using System.Text;
+using System.Text.Json;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility;
@@ -11,6 +14,52 @@ namespace Dalamud.Interface.Internal.Windows;
 /// <summary>Capture-only probe selection and the compact per-thread evidence shown after cutoff.</summary>
 internal sealed partial class FrameTimingMonitorWindow
 {
+    /// <summary>Formats the complete local ranking, including rows outside the visible table.</summary>
+    /// <param name="callbacks">The frozen rows and counts.</param>
+    /// <param name="retainedFromTick">Start of the measured capture range.</param>
+    /// <param name="clockFrequency">Capture clock ticks per second.</param>
+    /// <returns>A JSON report with inclusive durations in milliseconds.</returns>
+    internal static string FormatSlowCallbacks(SlowCallbackSummary callbacks, long retainedFromTick, long clockFrequency)
+    {
+        var scale = 1000d / clockFrequency;
+        var buffer = new ArrayBufferWriter<byte>();
+        using var writer = new Utf8JsonWriter(buffer, new() { Indented = true });
+        writer.WriteStartObject();
+        writer.WriteNumber("capacityPerGroup", callbacks.CapacityPerGroup);
+        writer.WriteNumber("discarded", callbacks.Discarded);
+        writer.WriteNumber("lost", callbacks.Lost);
+        writer.WriteStartArray("records");
+        foreach (ref readonly var row in callbacks.Records.AsSpan())
+        {
+            writer.WriteStartObject();
+            writer.WriteString("phase", row.Phase.ToString());
+            writer.WriteString("result", row.Result.ToString());
+            writer.WriteNumber("startMs", (row.StartTick - retainedFromTick) * scale);
+            writer.WriteNumber("inclusiveMs", (row.EndTick - row.StartTick) * scale);
+            writer.WriteString("plugin", OwnerLabel(row.Owner));
+            WriteOptionalNumber("load", row.Owner.Generation);
+            WriteOptionalNumber("ordinal", row.Ordinal, minimum: 0);
+            writer.WriteNumber("id", row.Id);
+            WriteOptionalNumber("parentId", row.ParentId);
+            WriteOptionalNumber("rootId", row.RootId);
+            WriteOptionalNumber("operationId", row.OperationId);
+            writer.WriteEndObject();
+        }
+
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+        writer.Flush();
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+
+        void WriteOptionalNumber(string name, long value, long minimum = 1)
+        {
+            if (value >= minimum)
+                writer.WriteNumber(name, value);
+            else
+                writer.WriteNull(name);
+        }
+    }
+
     private static void DrawContributors(string label, FrameTimingDetailProjection? data, FrameTimingGpu? gpu)
     {
         if (gpu is not null)
@@ -223,27 +272,6 @@ internal sealed partial class FrameTimingMonitorWindow
         }, -1f);
     }
 
-    private static void DrawSlowCallbacks(FrameTimingFrozenCapture capture)
-    {
-        if (capture.SlowCallbacks is not { } callbacks)
-        {
-            ImGui.TextDisabled((capture.Options.Details & DetailGroup.Plugins) == 0
-                                   ? "Slow callbacks disabled. Select Plugin Draw and Update for the next capture."u8
-                                   : "Slow callbacks unavailable for this capture."u8);
-            return;
-        }
-
-        if (callbacks.Records.IsEmpty)
-            ImGui.TextDisabled("Slow callbacks · No completed callbacks retained."u8);
-        else if (!ImGui.CollapsingHeader("Frozen capture · Slow callbacks"u8))
-            return;
-
-        ImGui.TextWrapped($"Local only · Up to {callbacks.CapacityPerGroup} calls per group, longest first (Draw dispatch, handlers, opening and framework stages).");
-        ImGui.TextWrapped($"Discarded by rank {callbacks.Discarded:N0} · Lost observations {callbacks.Lost:N0} (includes unfinished calls and contention)");
-        if (!callbacks.Records.IsEmpty)
-            DrawSlowCallbackTable(callbacks, capture.Summary);
-    }
-
     private static void DrawSlowCallbackTable(SlowCallbackSummary callbacks, FrameTimingSummary summary)
     {
         ImGui.TextWrapped("Start is relative to capture start. Inclusive times overlap because they include nested calls. Handler numbers start at zero. A dash means unavailable."u8);
@@ -305,6 +333,51 @@ internal sealed partial class FrameTimingMonitorWindow
         0 => "Unknown",
         _ => owner.Label.Replace('\r', ' ').Replace('\n', ' '),
     };
+
+    private void DrawSlowCallbacks(FrameTimingFrozenCapture capture)
+    {
+        if (capture.SlowCallbacks is not { } callbacks)
+        {
+            ImGui.TextDisabled((capture.Options.Details & DetailGroup.Plugins) == 0
+                                   ? "Slow callbacks disabled. Select Plugin Draw and Update for the next capture."u8
+                                   : "Slow callbacks unavailable for this capture."u8);
+            return;
+        }
+
+        if (callbacks.Records.IsEmpty)
+            ImGui.TextDisabled("Slow callbacks · No completed callbacks retained."u8);
+        else if (!ImGui.CollapsingHeader("Frozen capture · Slow callbacks"u8))
+            return;
+
+        ImGui.TextWrapped($"Local only · Up to {callbacks.CapacityPerGroup} calls per group, longest first (Draw dispatch, handlers, opening and framework stages).");
+        ImGui.TextWrapped($"Discarded by rank {callbacks.Discarded:N0} · Lost observations {callbacks.Lost:N0} (includes unfinished calls and contention)");
+        if (callbacks.Records.IsEmpty)
+            return;
+
+        var summary = capture.Summary;
+        if (ImGui.Button("Copy slow callbacks"u8))
+        {
+            var report = FormatSlowCallbacks(callbacks, summary.RetainedFromTick, summary.ClockFrequency);
+            try
+            {
+                this.clipboardWriter(report);
+                this.slowCallbackCopyFailed = false;
+            }
+            catch (Exception)
+            {
+                // A clipboard exception may contain the report. Keep it out of diagnostics.
+                this.slowCallbackCopyFailed = true;
+            }
+        }
+
+        if (ImGui.GetContentRegionAvail().X >= ImGui.GetItemRectSize().X + (16 * ImGui.GetFontSize()))
+            ImGui.SameLine();
+        ImGui.TextWrapped("Copies plugin names and load IDs to the clipboard. Review before sharing."u8);
+        if (this.slowCallbackCopyFailed)
+            ImGui.TextWrapped("Could not copy slow callbacks. Try again."u8);
+
+        DrawSlowCallbackTable(callbacks, summary);
+    }
 
     private void DrawContributorSelection()
     {

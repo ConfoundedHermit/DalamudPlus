@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Numerics;
@@ -7,6 +9,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -332,6 +335,8 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                 fixture.ClickControl("Core", inPopup: true);
                 fixture.ClickControl("Done", inPopup: true);
                 Assert.Contains("Core ·", fixture.LoggedFrame());
+                fixture.EnterText("Run workload / warmup", "Private notes");
+                fixture.EnterText("Run machine / graphics", @"C:\private-machine\logs");
                 fixture.ClickControl("Start manual capture");
                 fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
                 Assert.Null(fixture.Controller.CaptureError);
@@ -369,9 +374,11 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                     Assert.Same(view, fixture.Controller.FrozenCapture!.DetailView);
 
                     fixture.ClickControl("Frozen capture · Contributor evidence");
+                    Assert.DoesNotContain("Copy slow callbacks", fixture.LoggedFrame());
                     fixture.ClickControl("Frozen capture · Slow callbacks");
                     var local = fixture.LoggedFrame();
                     Assert.Contains("Local only", local);
+                    Assert.Contains("plugin names and load IDs", local);
                     Assert.Contains("Discarded by rank 0", local);
                     Assert.Contains("Lost observations 1", local);
                     Assert.Contains("Inclusive / start (ms)", local);
@@ -385,8 +392,13 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                     Assert.Contains($"Parent #{view.Progress[0].Id}", local);
                     Assert.Contains($"Root #{view.Progress[0].Id}", local);
                     Assert.Contains($"Summary #{view.Progress[0].Link}", local);
+                    AssertCopiedSlowCallbacks(fixture, view);
                     fixture.ClickControl("Compare##FrameTimingView");
-                    Assert.DoesNotContain("Local plugin", fixture.LoggedFrame());
+                    var compare = fixture.LoggedFrame();
+                    Assert.DoesNotContain("Local plugin", compare);
+                    Assert.DoesNotContain("Copy slow callbacks", compare);
+                    fixture.ClickControl("Inspect##FrameTimingView");
+                    Assert.DoesNotContain("Copy slow callbacks", fixture.LoggedFrame());
                     fixture.ClickControl("Charts##FrameTimingView");
                     fixture.ClickControl("Frozen capture · Slow callbacks");
                     var path = Path.Combine(Path.GetTempPath(), $"dalamud-plugins-{Guid.NewGuid():N}.frametime");
@@ -409,6 +421,8 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                         Assert.Contains("Test plugin", shared);
                         Assert.Contains("Slow callbacks are unavailable in saved captures", shared);
                         Assert.DoesNotContain("Local plugin", shared);
+                        Assert.DoesNotContain("Copy slow callbacks", shared);
+                        Assert.Single(fixture.ClipboardWrites);
                     }
                     finally
                     {
@@ -426,25 +440,164 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task PluginTimingWithNoCompletionsShowsAnEmptyLocalReview()
+    public void SlowCallbackReportPreservesFrozenOrderAndOwnerLabelsAcrossCultures()
+    {
+        const string name = "Plugin \"A\"\tB\r\nC\0D";
+        const string displayed = "Plugin \"A\"\tB  C\0D";
+        var callbacks = new SlowCallbackSummary(
+            [
+                new(10, 2, 1, 800, 1001, 1022, new(name, 21), 0, CallbackPhase.PluginDrawHandler, DetailResult.Completed),
+                new(12, 2, 1, 800, 1003, 1024, new(name, 22), 1, CallbackPhase.PluginDrawHandler, DetailResult.Failed),
+                new(11, 0, 11, 0, 1002, 1019, default, -1, CallbackPhase.PluginDraw, DetailResult.Completed),
+                new(17, 0, 0, 0, 1090, 1101, new("", -1), -1, CallbackPhase.OpenMain, DetailResult.Completed),
+                new(15, 0, 15, 0, 1050, 1057, new("", -2), 2, CallbackPhase.PluginUpdateHandler, DetailResult.Completed),
+                new(14, 0, 14, 0, 1030, 1035, new("", -3), -1, CallbackPhase.OpenConfig, DetailResult.Failed),
+                new(16, 0, 16, 0, 1060, 1061, new("Last", 23), -1, CallbackPhase.PluginDraw, DetailResult.Completed),
+            ],
+            CapacityPerGroup: 3, Discarded: 5, Lost: 2);
+        var previous = CultureInfo.CurrentCulture;
+        string text;
+        try
+        {
+            CultureInfo.CurrentCulture = new CultureInfo("de-DE", useUserOverride: false);
+            text = FrameTimingMonitorWindow.FormatSlowCallbacks(callbacks, retainedFromTick: 1000, clockFrequency: 4000);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previous;
+        }
+
+        using var document = JsonDocument.Parse(text);
+        var report = document.RootElement;
+        Assert.Equal(3, report.GetProperty("capacityPerGroup").GetInt32());
+        Assert.Equal(5, report.GetProperty("discarded").GetInt64());
+        Assert.Equal(2, report.GetProperty("lost").GetInt64());
+        var rows = report.GetProperty("records");
+        Assert.Equal([displayed, displayed, "Unknown", "Ambiguous", "Unmapped", "Unloaded", "Last"],
+                     rows.EnumerateArray().Select(row => row.GetProperty("plugin").GetString()));
+        Assert.All(callbacks.Records, (row, index) =>
+        {
+            var copied = rows[index];
+            Assert.Equal(row.Phase.ToString(), copied.GetProperty("phase").GetString());
+            Assert.Equal(row.Result.ToString(), copied.GetProperty("result").GetString());
+            Assert.Equal((row.StartTick - 1000) / 4d, copied.GetProperty("startMs").GetDouble());
+            Assert.Equal((row.EndTick - row.StartTick) / 4d, copied.GetProperty("inclusiveMs").GetDouble());
+            Assert.Equal(row.Owner.Generation > 0 ? row.Owner.Generation : null, copied.GetProperty("load").Deserialize<long?>());
+            Assert.Equal(row.Ordinal >= 0 ? row.Ordinal : null, copied.GetProperty("ordinal").Deserialize<int?>());
+            Assert.Equal(row.Id, copied.GetProperty("id").GetInt64());
+            Assert.Equal(row.ParentId == 0 ? null : row.ParentId, copied.GetProperty("parentId").Deserialize<long?>());
+            Assert.Equal(row.RootId == 0 ? null : row.RootId, copied.GetProperty("rootId").Deserialize<long?>());
+            Assert.Equal(row.OperationId == 0 ? null : row.OperationId, copied.GetProperty("operationId").Deserialize<long?>());
+        });
+    }
+
+    [Fact]
+    public async Task SlowCallbackCopyRetriesAndUsesTheCurrentRankingRegardlessOfScroll()
     {
         await Task.Factory.StartNew(
             () =>
             {
                 var clock = new ManualClock();
                 clock.AdvanceRefreshInterval();
-                using var fixture = new NativeFixture(captureClock: clock);
+                using var fixture = new NativeFixture(captureClock: clock, captureCapacity: 64) { WindowHeight = 1550 };
+                ImGui.GetIO().DisplaySize = new Vector2(1050, 1650);
+                Assert.True(fixture.Recorder.SetEnabled(true));
+                fixture.Controller.SanitizeCaptures = true;
+                var first = Freeze("First", 11);
+                fixture.ClickControl("Captures###FrameTimingCaptures");
+                fixture.ClickControl("Frozen capture · Slow callbacks");
+                fixture.Frame(() =>
+                {
+                    var child = CallbackTableWindow();
+                    Assert.True(child.ScrollMax.Y > 0);
+                    ImGuiP.SetScrollY(child, child.ScrollMax.Y);
+                });
+                fixture.Frame(() => Assert.True(CallbackTableWindow().Scroll.Y > 0));
+                Assert.Empty(fixture.ClipboardWrites);
+
+                fixture.FailClipboardWrite = true;
+                fixture.ClickControl("Copy slow callbacks");
+                var attempted = Assert.Single(fixture.ClipboardWrites);
+                var error = fixture.LoggedFrame();
+                Assert.Contains("Could not copy slow callbacks", error);
+                Assert.DoesNotContain("Private clipboard error", error);
+                Assert.Same(first, fixture.Controller.FrozenCapture);
+
+                fixture.FailClipboardWrite = false;
+                fixture.ClickControl("Copy slow callbacks");
+                Assert.DoesNotContain("Could not copy slow callbacks", fixture.LoggedFrame());
+                Assert.Equal([attempted, attempted], fixture.ClipboardWrites);
+                using var copied = JsonDocument.Parse(fixture.ClipboardWrites[1]);
+                var rows = copied.RootElement.GetProperty("records").EnumerateArray();
+                Assert.Equal(first.SlowCallbacks!.Records.Select(r => r.Id), rows.Select(r => r.GetProperty("id").GetInt64()));
+                Assert.All(rows, row => Assert.Equal(11, row.GetProperty("load").GetInt64()));
+
+                fixture.ClipboardWrites.Clear();
+                var next = Freeze("Second", 22);
+                Assert.Empty(fixture.ClipboardWrites);
+                fixture.ClickControl("Copy slow callbacks");
+                using var replacement = JsonDocument.Parse(Assert.Single(fixture.ClipboardWrites));
+                var updated = replacement.RootElement.GetProperty("records").EnumerateArray();
+                Assert.Equal(next.SlowCallbacks!.Records.Select(r => r.Id), updated.Select(r => r.GetProperty("id").GetInt64()));
+                Assert.All(updated, row => Assert.Equal("Second", row.GetProperty("plugin").GetString()));
+
+                static ImGuiWindowPtr CallbackTableWindow()
+                {
+                    var table = ImGuiP.TableFindByID(ImGui.GetID("Slow callbacks"u8));
+                    Assert.False(table.IsNull);
+                    return table.InnerWindow;
+                }
+
+                FrameTimingFrozenCapture Freeze(string plugin, long load)
+                {
+                    fixture.Controller.StartCapture(TimeSpan.Zero, null, 60, new("", "", false), details: DetailGroup.Plugins);
+                    fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
+                    Assert.Null(fixture.Controller.CaptureError);
+                    var buffer = fixture.Recorder.Details!;
+                    for (var i = 0; i < SlowCallbackTable.DefaultCapacity; i++)
+                    {
+                        using var handler = buffer.Begin(DetailPhase.PluginUpdateHandler, ordinal: i, plugin: new(plugin, load));
+                        clock.Advance(TimeSpan.FromMilliseconds(i + 1));
+                        handler.End();
+                    }
+
+                    clock.AdvanceRefreshInterval();
+                    fixture.Controller.StopCapture();
+                    fixture.FrameUntil(() => fixture.Controller.FrozenCapture is not null && fixture.Controller.CaptureStatus is null);
+                    return fixture.Controller.FrozenCapture!;
+                }
+            },
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+    [Theory]
+    [InlineData(false, "No completed callbacks retained")]
+    [InlineData(true, "Slow callbacks unavailable for this capture")]
+    public async Task PluginTimingWithoutLocalRowsOffersNoCopyAction(bool detachRanking, string message)
+    {
+        await Task.Factory.StartNew(
+            () =>
+            {
+                var clock = new ManualClock();
+                clock.AdvanceRefreshInterval();
+                using var fixture = new NativeFixture(captureClock: clock, captureCapacity: 64);
                 Assert.True(fixture.Recorder.SetEnabled(true));
                 fixture.Controller.StartCapture(TimeSpan.Zero, null, 60, new("", "", false), details: DetailGroup.Plugins);
                 fixture.FrameUntil(() => !fixture.Controller.IsStartingCapture);
                 Assert.Null(fixture.Controller.CaptureError);
                 clock.AdvanceRefreshInterval();
+                if (detachRanking)
+                    fixture.Recorder.Details!.FreezeSlowCallbacks(fixture.Controller.CaptureStatus!.Value.StartTick, clock.GetTimestamp());
                 fixture.Controller.StopCapture();
                 fixture.FrameUntil(() => fixture.Controller.FrozenCapture is not null);
                 fixture.ClickControl("Captures###FrameTimingCaptures");
                 var report = fixture.LoggedFrame();
-                Assert.Contains("No completed callbacks retained", report);
+                Assert.Contains(message, report);
                 Assert.DoesNotContain("Slow callbacks disabled", report);
+                Assert.DoesNotContain("Copy slow callbacks", report);
+                Assert.Empty(fixture.ClipboardWrites);
             },
             TestContext.Current.CancellationToken,
             TaskCreationOptions.LongRunning,
@@ -505,6 +658,8 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
                 Assert.Contains("CaptureWhole", report);
                 Assert.Contains("Result / GPU ms", report);
                 Assert.Contains("Slow callbacks disabled", report);
+                Assert.DoesNotContain("Copy slow callbacks", report);
+                Assert.Empty(fixture.ClipboardWrites);
                 Assert.Same(frozen, fixture.Controller.FrozenCapture);
             },
             TestContext.Current.CancellationToken,
@@ -675,6 +830,44 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             TestContext.Current.CancellationToken,
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default);
+    }
+
+    private static void AssertCopiedSlowCallbacks(NativeFixture fixture, FrameTimingDetailProjection view)
+    {
+        var callbacks = fixture.Controller.FrozenCapture!.SlowCallbacks!;
+        var original = callbacks.Records.ToArray();
+        Assert.Empty(fixture.ClipboardWrites);
+        fixture.ClickControl("Copy slow callbacks");
+        var text = Assert.Single(fixture.ClipboardWrites);
+        Assert.DoesNotContain("Private notes", text);
+        Assert.DoesNotContain("private-machine", text);
+        using var document = JsonDocument.Parse(text);
+        var report = document.RootElement;
+        Assert.Equal(4, report.GetPropertyCount());
+        Assert.Equal(callbacks.CapacityPerGroup, report.GetProperty("capacityPerGroup").GetInt32());
+        Assert.Equal(0, report.GetProperty("discarded").GetInt64());
+        Assert.Equal(1, report.GetProperty("lost").GetInt64());
+        var rows = report.GetProperty("records");
+        Assert.Equal(2, rows.GetArrayLength());
+        Assert.All(rows.EnumerateArray(), row => Assert.Equal(
+            ["id", "inclusiveMs", "load", "operationId", "ordinal", "parentId", "phase", "plugin", "result", "rootId", "startMs"],
+            row.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal)));
+        var failed = rows[0];
+        Assert.Equal("OpenConfig", failed.GetProperty("phase").GetString());
+        Assert.Equal("Failed", failed.GetProperty("result").GetString());
+        Assert.Equal(1001, failed.GetProperty("startMs").GetDouble());
+        Assert.Equal(25, failed.GetProperty("inclusiveMs").GetDouble());
+        Assert.Equal("Local plugin", failed.GetProperty("plugin").GetString());
+        Assert.Equal(21, failed.GetProperty("load").GetInt64());
+        Assert.Equal(5, failed.GetProperty("ordinal").GetInt32());
+        Assert.Equal(original[0].Id, failed.GetProperty("id").GetInt64());
+        Assert.Equal(view.Progress[0].Id, failed.GetProperty("parentId").GetInt64());
+        Assert.Equal(view.Progress[0].Id, failed.GetProperty("rootId").GetInt64());
+        Assert.Equal(view.Progress[0].Link, failed.GetProperty("operationId").GetInt64());
+        Assert.Same(callbacks, fixture.Controller.FrozenCapture!.SlowCallbacks);
+        Assert.Equal(original, callbacks.Records);
+        Assert.Equal(0, callbacks.Discarded);
+        Assert.Equal(1, callbacks.Lost);
     }
 
     private static void RunShutdownTest(bool failDraw)
@@ -2543,7 +2736,8 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             Action<FrameTimingRecorder>? beforeStopCommit = null,
             TimeProvider? timeProvider = null,
             TimeProvider? captureClock = null,
-            string? exportDirectory = null)
+            string? exportDirectory = null,
+            int? captureCapacity = null)
         {
             this.previousGui = ImGui.GetCurrentContext();
             this.previousPlot = ImPlot.GetCurrentContext();
@@ -2561,10 +2755,10 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             io.Fonts.AddFontDefault();
             io.Fonts.Build();
 
-            this.Recorder = new FrameTimingRecorder(capacity, beforeStopCommit, captureClock: captureClock);
+            this.Recorder = new FrameTimingRecorder(capacity, beforeStopCommit, captureCapacity, captureClock);
             this.Controller = new FrameTimingMonitorController(
                 new DalamudConfiguration(), this.Recorder, getOverlaySource ?? (() => FrameTimingSource.DxgiPresent), timeProvider);
-            this.window = new FrameTimingMonitorWindow(this.Controller, exportDirectory) { IsOpen = true };
+            this.window = new FrameTimingMonitorWindow(this.Controller, exportDirectory, this.WriteClipboard) { IsOpen = true };
         }
 
         public FrameTimingRecorder Recorder { get; }
@@ -2572,6 +2766,10 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
         public FrameTimingMonitorController Controller { get; }
 
         public FrameTimingMonitorWindow Window => this.window;
+
+        public List<string> ClipboardWrites { get; } = [];
+
+        public bool FailClipboardWrite { get; set; }
 
         public float WindowWidth { get; set; } = 1000;
 
@@ -2708,6 +2906,13 @@ public class FrameTimingMonitorWindowTests(ITestOutputHelper output)
             ImPlot.SetImGuiContext(this.previousGui);
             ImGui.DestroyContext(this.gui);
             ImGui.SetCurrentContext(this.previousGui);
+        }
+
+        private void WriteClipboard(string text)
+        {
+            this.ClipboardWrites.Add(text);
+            if (this.FailClipboardWrite)
+                throw new InvalidOperationException("Private clipboard error");
         }
     }
 }

@@ -3,12 +3,15 @@ using System.Collections.Immutable;
 using System.Threading;
 using System.Threading.Tasks;
 
+using Dalamud.Interface.Internal.ReShadeHandling;
+
 namespace Dalamud.Utility.Timing;
 
 /// <summary>Owns append-only storage and the monotonic bounds of one active capture.</summary>
 internal sealed class FrameTimingActiveCapture(
     long id, FrameTimingCaptureOptions options, long sessionId, int capacity, TimeProvider clock, FrameTimingRecorder? recorder = null,
-    bool monitorAnalysisActive = false, Action? afterCapacityPublication = null, DetailBuffer.OwnerTable? owners = null)
+    bool monitorAnalysisActive = false, Action? afterCapacityPublication = null, DetailBuffer.OwnerTable? owners = null,
+    int slowCallbackCapacity = SlowCallbackTable.DefaultCapacity)
 {
     // A single seal also snapshots which possible publications can still affect cadence adjacency.
     private const long UntrackedCadenceWriter = 1L << 42;
@@ -26,9 +29,11 @@ internal sealed class FrameTimingActiveCapture(
     private readonly long leadInTicks = FrameTimingCaptureTicks.FromDuration(options.LeadIn, clock.TimestampFrequency);
     private readonly long? durationTicks = options.Duration is { } duration ? FrameTimingCaptureTicks.FromDuration(duration, clock.TimestampFrequency) : null;
     private readonly TimeProvider clock = clock;
+    private readonly FrameTimingRouteHistory routes = new();
     private readonly DetailBuffer? details = options.Details == DetailGroup.None ? null :
-        new(options.Details, id, sessionId, clock, Math.Min(DetailBuffer.Capacity, capacity * 3), owners, options.GpuTiming);
+        new(options.Details, id, sessionId, clock, Math.Min(DetailBuffer.Capacity, capacity * 3), owners, options.GpuTiming, slowCallbackCapacity);
 
+    private ReShadeRoute? armedRoute;
     private Storage? storage = new(capacity);
     private StopRequest? stop;
     private ArmBoundary? arm;
@@ -94,6 +99,25 @@ internal sealed class FrameTimingActiveCapture(
 
     private long WriteCutoff => Volatile.Read(ref this.stop)?.Tick ?? this.DeadlineTick ?? long.MaxValue;
 
+    /// <summary>Snapshots the active route before the session makes this capture visible.</summary>
+    /// <param name="gate">Serializes attachment and route publication.</param>
+    /// <param name="state">The last published decision.</param>
+    internal void StartRoutes(Lock gate, ReShadeRoute? state)
+    {
+        this.armedRoute = state;
+        this.routes.Start(gate, state);
+    }
+
+    /// <summary>Records a transition before cutoff, even when the capture is still in lead-in.</summary>
+    /// <param name="tick">The transition clock sample.</param>
+    /// <param name="state">The new route.</param>
+    internal void RecordRoute(long tick, ReShadeRoute state)
+    {
+        // A stop can publish while the recorder holds the route gate after sampling this tick.
+        if (tick < this.WriteCutoff)
+            this.routes.Add(tick, state, this.StartTick);
+    }
+
     /// <summary>Publishes a monotonic arm tick once the capture is attached to its session.</summary>
     internal void Arm()
     {
@@ -135,6 +159,11 @@ internal sealed class FrameTimingActiveCapture(
         return Volatile.Read(ref this.stop) is not null ? -id : Volatile.Read(ref this.arm) is not null ? id : 0;
     }
 
+    /// <summary>Samples a stop after closing local callback publication.</summary>
+    /// <param name="reason">The event that requested the stop.</param>
+    /// <returns>True if this call established the stop boundary.</returns>
+    internal bool RequestStop(FrameTimingCaptureStopReason reason) => this.RequestStop(this.SampleCutoff(), reason);
+
     /// <summary>Accepts a cutoff or keeps the existing stop. A due deadline takes precedence over a later request.</summary>
     /// <param name="tick">The requested exclusive cutoff on the capture clock.</param>
     /// <param name="reason">The event that requested the stop.</param>
@@ -170,7 +199,7 @@ internal sealed class FrameTimingActiveCapture(
     /// <summary>Detaches a capture that could not be started or whose finalization failed.</summary>
     internal void Abandon()
     {
-        this.RequestStop(this.clock.GetTimestamp(), FrameTimingCaptureStopReason.Disabled);
+        this.RequestStop(FrameTimingCaptureStopReason.Disabled);
         this.details?.Discard();
         Interlocked.Exchange(ref this.storage, null);
     }
@@ -254,6 +283,14 @@ internal sealed class FrameTimingActiveCapture(
         }
 
         return count;
+    }
+
+    private long SampleCutoff()
+    {
+        // If this thread pauses after sampling, later completions must not displace
+        // the slow calls that were eligible at the sampled tick.
+        this.details?.SealSlowCallbacks();
+        return this.clock.GetTimestamp();
     }
 
     private bool RequestStop(
@@ -377,6 +414,7 @@ internal sealed class FrameTimingActiveCapture(
         // Publication writes the Step first, then the GPU link. Read in reverse order so a
         // resolved link always has its matching publication if the Step is still retained.
         var gpu = this.details?.Gpu?.Freeze(startTick, cutoff);
+        var callbacks = this.details?.FreezeSlowCallbacks(startTick, cutoff);
         var contributors = this.details?.Freeze(startTick, cutoff);
 
         // Read the stamps before copying slots. A stamp that disappeared since the seal has
@@ -455,19 +493,25 @@ internal sealed class FrameTimingActiveCapture(
         var summary = FrameTimingCaptureSummary.CreateOwned(
             sessionId, startTick, cutoff, this.clock.TimestampFrequency, target.Records.Length, dropped, unread,
             lossesValidated && unread == 0 && !pending, records, nonCadenceLosses, cadenceLosses,
-            cadenceReadValidated, cadenceUncertainty: cadenceUncertainty, completionReadValidated: completionReadValidated);
+            cadenceReadValidated, cadenceUncertainty: cadenceUncertainty, completionReadValidated: completionReadValidated,
+            routes: this.routes.Read(startTick, cutoff));
         leadIn.Sort(FrameTimingCaptureSummary.CompareRecordTime);
-        return new(options, request.Reason, summary, this.ArmedTick, leadIn.ToImmutable(), leadInComplete)
+        var armedOptions = this.armedRoute is { } state
+                               ? options with { Settings = options.Settings with { Route = state, EffectivePresentationSource = state.Source } }
+                               : options;
+        return new(armedOptions, request.Reason, summary, this.ArmedTick, leadIn.ToImmutable(), leadInComplete)
         {
             Identity = id,
             Details = contributors,
+            SlowCallbacks = callbacks,
             Gpu = gpu,
             DetailView = contributors is null ? null : FrameTimingDetailProjection.Create(contributors, summary),
         };
     }
 
     /// <summary>Identifies an entry without pinning its storage or keeping a publication in flight.</summary>
-    internal readonly record struct Replay(FrameTimingActiveCapture? Capture, int Index, long OperationId = 0)
+    internal readonly record struct Replay(
+        FrameTimingActiveCapture? Capture, int Index, long OperationId = 0, FrameTimingSource Source = default, FrameTimingRole Role = default)
     {
         /// <summary>Records the renderer's return when no enclosing span can publish it.</summary>
         /// <param name="outcome">The outcome of this replay invocation.</param>
@@ -600,7 +644,7 @@ internal sealed class FrameTimingActiveCapture(
                 }
                 else
                 {
-                    var cutoff = capture.clock.GetTimestamp();
+                    var cutoff = capture.SampleCutoff();
                     this.Dispose();
                     capture.RequestStop(cutoff, FrameTimingCaptureStopReason.Capacity);
                 }
@@ -646,7 +690,7 @@ internal sealed class FrameTimingActiveCapture(
         private void CommitAtCapacity(
             FrameTimingActiveCapture capture, ref Slot slot, long lastObserved, CapacityPublication publication)
         {
-            var sample = capture.clock.GetTimestamp();
+            var sample = capture.SampleCutoff();
             var cutoff = Math.Max(sample, FrameTimingCaptureTicks.Add(lastObserved, 1));
 
             // The stop CAS publishes the boundary and this slot together. A competing stopper can

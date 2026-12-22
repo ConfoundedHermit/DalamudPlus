@@ -56,9 +56,9 @@ public partial class FrameTimingCaptureTests
 
         try
         {
-            await sampled.Task.WaitAsync(Timeout);
+            await sampled.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             if (!pauseThroughCutoff)
-                Assert.True(await observer.WaitAsync(Timeout));
+                Assert.True(await observer.WaitAsync(Timeout, TestContext.Current.CancellationToken));
 
             clock.AdvanceTo(1200);
             Assert.True(recorder.StopCapture());
@@ -73,7 +73,7 @@ public partial class FrameTimingCaptureTests
                 Assert.False(observer.IsCompleted);
                 Assert.DoesNotContain(frozen.Summary.Records, record => record.Span == FrameTimingSpan.CaptureControlsVisible);
                 resume.Set();
-                await observer.WaitAsync(Timeout);
+                await observer.WaitAsync(Timeout, TestContext.Current.CancellationToken);
                 Assert.Same(frozen, recorder.FrozenCapture);
                 Assert.DoesNotContain(frozen.Summary.Records, record => record.Span == FrameTimingSpan.CaptureControlsVisible);
             }
@@ -86,7 +86,7 @@ public partial class FrameTimingCaptureTests
         finally
         {
             resume.Set();
-            await observer.WaitAsync(Timeout);
+            await observer.WaitAsync(Timeout, CancellationToken.None);
         }
     }
 
@@ -114,7 +114,8 @@ public partial class FrameTimingCaptureTests
         try
         {
             // Let the transition commit before the deadline worker can stop and copy the capture.
-            await timerInstalling.Task.WaitAsync(Timeout);
+            // Keep the gate alive until the timer worker reaches it.
+            await timerInstalling.Task.WaitAsync(Timeout, CancellationToken.None);
             clock.AdvanceTo(beforeTick);
             CaptureClock.BeforeNextTimestamp(DelayConfirmation);
             controls.SetDebugMenuOpen(!initiallyVisible);
@@ -146,7 +147,7 @@ public partial class FrameTimingCaptureTests
             try
             {
                 FrameTimingCaptureFile.Write(path, frozen);
-                Assert.Equal(frozen.Qualification, FrameTimingCaptureFile.Read(path).Capture.Qualification);
+                Assert.Equal(frozen.Qualification, FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken).Capture.Qualification);
             }
             finally
             {
@@ -198,7 +199,7 @@ public partial class FrameTimingCaptureTests
 
         try
         {
-            await entered.Task.WaitAsync(Timeout);
+            await entered.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             clock.AdvanceTo(startTick + 60000);
             if (!timed)
                 Assert.True(recorder.StopCapture());
@@ -206,7 +207,7 @@ public partial class FrameTimingCaptureTests
             var frozen = await WaitForFrozenAsync(recorder);
             Assert.Equal(timed ? FrameTimingCaptureStopReason.Deadline : FrameTimingCaptureStopReason.Manual, frozen.StopReason);
             Assert.Equal(startTick + 60000, frozen.Summary.CutoffTick);
-            var range = FrameTimingRange.Create(frozen.Summary, startTick, frozen.Summary.CutoffTick, 60);
+            var range = FrameTimingRange.Create(frozen.Summary, startTick, frozen.Summary.CutoffTick, 60, null, TestContext.Current.CancellationToken);
             var cadence = range.Cadence.Single(series => series.Source == FrameTimingSource.FrameworkUpdate);
             Assert.Equal(2, cadence.Samples.Statistics.Count);
             Assert.Equal(2, cadence.Samples.Statistics.OverBudget);
@@ -218,7 +219,7 @@ public partial class FrameTimingCaptureTests
 
             clock.AdvanceTo(startTick + 61000);
             release.Set();
-            Assert.Equal(startTick + 61000, await held.WaitAsync(Timeout));
+            Assert.Equal(startTick + 61000, await held.WaitAsync(Timeout, TestContext.Current.CancellationToken));
             Assert.Same(frozen, recorder.FrozenCapture);
             Assert.Equal(5, frozen.Summary.Records.Length);
             Assert.True(frozen.Summary.CoverageComplete);
@@ -226,7 +227,7 @@ public partial class FrameTimingCaptureTests
         finally
         {
             release.Set();
-            await held.WaitAsync(Timeout);
+            await held.WaitAsync(Timeout, CancellationToken.None);
         }
     }
 
@@ -287,7 +288,8 @@ public partial class FrameTimingCaptureTests
 
         try
         {
-            var thread = await entered.Task.WaitAsync(Timeout);
+            // Reach the export deadline before cleanup can remove the destination.
+            var thread = await entered.Task.WaitAsync(Timeout, CancellationToken.None);
             clock.AdvanceTo(start + 60000);
             using var timeout = new CancellationTokenSource(Timeout);
             while (recorder.AutomaticExport is not { IsCompleted: true })
@@ -357,7 +359,7 @@ public partial class FrameTimingCaptureTests
             var bytes = File.ReadAllBytes(path);
             Assert.False(held.IsCompleted);
             release.Set();
-            await held.WaitAsync(Timeout);
+            await held.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             Assert.Same(frozen, recorder.FrozenCapture);
             Assert.Equal(bytes, File.ReadAllBytes(path));
             Assert.Single(directory.GetFiles());
@@ -365,7 +367,7 @@ public partial class FrameTimingCaptureTests
         finally
         {
             release.Set();
-            await held.WaitAsync(Timeout);
+            await held.WaitAsync(Timeout, CancellationToken.None);
             recorder.Shutdown();
             directory.Delete(recursive: true);
         }
@@ -483,7 +485,8 @@ public partial class FrameTimingCaptureTests
         var frozen = await WaitForFrozenAsync(recorder);
         Assert.Equal(1030, frozen.Summary.CutoffTick);
         Assert.True(frozen.Summary.CoverageComplete);
-        var cadence = FrameTimingRange.Create(frozen.Summary, 1000, 1030, 60).Cadence.Single(series => series.Source == FrameTimingSource.DxgiPresent);
+        var cadence = FrameTimingRange.Create(frozen.Summary, 1000, 1030, 60, null, TestContext.Current.CancellationToken)
+            .Cadence.Single(series => series.Source == FrameTimingSource.DxgiPresent);
         Assert.Equal(1, cadence.EntryCount);
         Assert.Equal(20, cadence.TrailingGapMilliseconds);
         Assert.True(cadence.TrailingGapIsLowerBound);
@@ -567,7 +570,7 @@ public partial class FrameTimingCaptureTests
             var retainedChild = Assert.Single(frozen.Summary.Records, row => row.Span == FrameTimingSpan.MainAdmission);
             Assert.Equal(elapsed.OperationId, retainedChild.OperationId);
             Assert.Null(retainedChild.CadenceBeforeCaptureTick);
-            var range = FrameTimingRange.Create(frozen.Summary, measuredStart, frozen.Summary.CutoffTick, 60);
+            var range = FrameTimingRange.Create(frozen.Summary, measuredStart, frozen.Summary.CutoffTick, 60, null, TestContext.Current.CancellationToken);
             Assert.Equal(new FrameTimingOverlayOutcomeCount(FrameTimingSource.DxgiPresent, FrameTimingOutcome.Completed, 1),
                          Assert.Single(range.OverlayOutcomes));
 
@@ -626,11 +629,11 @@ public partial class FrameTimingCaptureTests
 
         try
         {
-            await sampling.Task.WaitAsync(Timeout);
+            await sampling.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             Assert.True(recorder.TryStartCapture(ManualOptions, out var error), error);
             clock.AdvanceTo(clock.GetTimestamp() + 10);
             release.Set();
-            await update.WaitAsync(Timeout);
+            await update.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             clock.AdvanceTo(clock.GetTimestamp() + 10);
             Assert.True(recorder.StopCapture());
             var frozen = await WaitForFrozenAsync(recorder);
@@ -641,7 +644,7 @@ public partial class FrameTimingCaptureTests
         finally
         {
             release.Set();
-            await update.WaitAsync(Timeout);
+            await update.WaitAsync(Timeout, CancellationToken.None);
         }
     }
 
@@ -667,13 +670,13 @@ public partial class FrameTimingCaptureTests
 
         try
         {
-            await sampled.Task.WaitAsync(Timeout);
+            await sampled.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             clock.AdvanceTo(1003);
             CompleteUpdate(recorder, clock);
             Assert.False(starter.IsCompleted);
 
             release.Set();
-            await starter.WaitAsync(Timeout);
+            await starter.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             clock.AdvanceTo(1005);
             CompleteUpdate(recorder, clock);
             clock.AdvanceTo(1007);
@@ -692,7 +695,7 @@ public partial class FrameTimingCaptureTests
         finally
         {
             release.Set();
-            await starter.WaitAsync(Timeout);
+            await starter.WaitAsync(Timeout, CancellationToken.None);
         }
     }
 
@@ -762,7 +765,7 @@ public partial class FrameTimingCaptureTests
 
         try
         {
-            await paused.Task.WaitAsync(Timeout);
+            await paused.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             Assert.Equal(!pauseBeforeChange, controls.IsDebugMenuOpen);
             clock.AdvanceTo(1040);
             controls.SetDebugMenuOpen(false);
@@ -771,7 +774,7 @@ public partial class FrameTimingCaptureTests
 
             clock.AdvanceTo(1070);
             resume.Set();
-            await opener.WaitAsync(Timeout);
+            await opener.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             clock.AdvanceTo(1150);
             using (var replay = recorder.BeginCapturePoint())
                 Assert.True(replay.Record(FrameTimingSpan.CaptureReplayEntry, hidden));
@@ -786,7 +789,7 @@ public partial class FrameTimingCaptureTests
         finally
         {
             resume.Set();
-            await opener.WaitAsync(Timeout);
+            await opener.WaitAsync(Timeout, CancellationToken.None);
         }
     }
 
@@ -814,13 +817,13 @@ public partial class FrameTimingCaptureTests
 
         try
         {
-            await sampled.Task.WaitAsync(Timeout);
+            await sampled.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             clock.AdvanceTo(1020);
             controls.SetMonitorOpen(false);
             Assert.False(starter.IsCompleted);
 
             release.Set();
-            await starter.WaitAsync(Timeout);
+            await starter.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             clock.AdvanceTo(1050);
             var hidden = PublishHiddenSnapshot(recorder, controls, 1050);
             clock.AdvanceTo(1150);
@@ -839,7 +842,7 @@ public partial class FrameTimingCaptureTests
         finally
         {
             release.Set();
-            await starter.WaitAsync(Timeout);
+            await starter.WaitAsync(Timeout, CancellationToken.None);
         }
     }
 
@@ -871,7 +874,7 @@ public partial class FrameTimingCaptureTests
         Task? starter = null;
         try
         {
-            await closePending.Task.WaitAsync(Timeout);
+            await closePending.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             if (crossesArmTick)
                 clock.AdvanceTo(1020);
 
@@ -891,15 +894,15 @@ public partial class FrameTimingCaptureTests
                 Assert.True(recorder.TryStartCapture(ManualOptions with { LeadIn = TimeSpan.FromMilliseconds(100) }, out var error), error);
             }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-            await starterPaused.Task.WaitAsync(Timeout);
+            await starterPaused.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             clock.AdvanceTo(crossesArmTick ? 1030 : 1010);
             releaseClose.Set();
-            await closer.WaitAsync(Timeout);
+            await closer.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             if (!crossesArmTick)
                 clock.AdvanceTo(1020);
 
             releaseStarter.Set();
-            await starter.WaitAsync(Timeout);
+            await starter.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             clock.AdvanceTo(1050);
             var hidden = PublishHiddenSnapshot(recorder, controls, 1050);
             clock.AdvanceTo(1130);
@@ -919,9 +922,9 @@ public partial class FrameTimingCaptureTests
         {
             releaseClose.Set();
             releaseStarter.Set();
-            await closer.WaitAsync(Timeout);
+            await closer.WaitAsync(Timeout, CancellationToken.None);
             if (starter is not null)
-                await starter.WaitAsync(Timeout);
+                await starter.WaitAsync(Timeout, CancellationToken.None);
         }
     }
 
@@ -954,7 +957,7 @@ public partial class FrameTimingCaptureTests
                 pauseOpener = true;
                 opener = Task.Factory.StartNew(() => controls.SetDebugMenuOpen(true), CancellationToken.None,
                                                TaskCreationOptions.LongRunning, TaskScheduler.Default);
-                await acquired.Task.WaitAsync(Timeout);
+                await acquired.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
                 Assert.Null(recorder.CaptureStatus);
                 Assert.False(controls.IsDebugMenuOpen);
             }
@@ -974,7 +977,7 @@ public partial class FrameTimingCaptureTests
             else
             {
                 resume.Set();
-                await opener.WaitAsync(Timeout);
+                await opener.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             }
 
             // No subsequent Step observes the menu before the capture freezes.
@@ -991,7 +994,7 @@ public partial class FrameTimingCaptureTests
         {
             resume.Set();
             if (opener is not null)
-                await opener.WaitAsync(Timeout);
+                await opener.WaitAsync(Timeout, CancellationToken.None);
         }
     }
 
@@ -1023,9 +1026,9 @@ public partial class FrameTimingCaptureTests
 
         try
         {
-            await seedAttempted.Task.WaitAsync(Timeout);
+            await seedAttempted.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             if (!pauseSeedThroughDeadline)
-                await starter.WaitAsync(Timeout);
+                await starter.WaitAsync(Timeout, TestContext.Current.CancellationToken);
 
             clock.AdvanceTo(1050);
             if (completeDuringLeadIn)
@@ -1050,7 +1053,7 @@ public partial class FrameTimingCaptureTests
         finally
         {
             resumeSeed.Set();
-            await starter.WaitAsync(Timeout);
+            await starter.WaitAsync(Timeout, CancellationToken.None);
         }
     }
 
@@ -1077,7 +1080,7 @@ public partial class FrameTimingCaptureTests
         Task? stopper = null;
         try
         {
-            await paused.Task.WaitAsync(Timeout);
+            await paused.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             Assert.True(controls.IsDebugMenuOpen);
             clock.AdvanceTo(1200);
             var cutoffSampled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1090,13 +1093,13 @@ public partial class FrameTimingCaptureTests
                 });
                 Assert.True(recorder.StopCapture());
             }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-            await cutoffSampled.Task.WaitAsync(Timeout);
+            await cutoffSampled.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
 
             clock.AdvanceTo(1201);
             resume.Set();
-            await opener.WaitAsync(Timeout);
+            await opener.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             acceptStop.Set();
-            await stopper.WaitAsync(Timeout);
+            await stopper.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             var frozen = await WaitForFrozenAsync(recorder);
             Assert.Equal(1200, frozen.Summary.CutoffTick);
             Assert.True(frozen.Summary.CoverageComplete);
@@ -1107,9 +1110,9 @@ public partial class FrameTimingCaptureTests
         {
             resume.Set();
             acceptStop.Set();
-            await opener.WaitAsync(Timeout);
+            await opener.WaitAsync(Timeout, CancellationToken.None);
             if (stopper is not null)
-                await stopper.WaitAsync(Timeout);
+                await stopper.WaitAsync(Timeout, CancellationToken.None);
         }
     }
 
@@ -1144,7 +1147,7 @@ public partial class FrameTimingCaptureTests
 
         try
         {
-            await entered.Task.WaitAsync(Timeout);
+            await entered.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             clock.AdvanceTo(status.DeadlineTick!.Value);
             var frozen = await WaitForFrozenAsync(recorder);
             Assert.Equal(FrameTimingCaptureQualificationStatus.Affected, frozen.Qualification.Status);
@@ -1155,7 +1158,7 @@ public partial class FrameTimingCaptureTests
         finally
         {
             release.Set();
-            await renderer.WaitAsync(Timeout);
+            await renderer.WaitAsync(Timeout, CancellationToken.None);
         }
     }
 
@@ -1280,7 +1283,7 @@ public partial class FrameTimingCaptureTests
         var shutdown = false;
         try
         {
-            await finalizerPaused.Task.WaitAsync(Timeout);
+            await finalizerPaused.Task.WaitAsync(Timeout, TestContext.Current.CancellationToken);
             clock.AdvanceTo(1010);
             recorder.Shutdown();
             shutdown = true;
@@ -1312,8 +1315,10 @@ public partial class FrameTimingCaptureTests
         var complete = FrameTimingCaptureSummary.Create(1, 0, 60_000, 1000, 8, 0, 0, true, records);
         var incomplete = FrameTimingCaptureSummary.Create(1, 0, 60_000, 1000, 8, 1, 0, true, records,
             cadenceLosses: [new(FrameTimingSource.FrameworkUpdate, 59000, 59000)]);
-        var healthy = FrameTimingRange.Create(complete, 0, 60_000, 60).Cadence.Single(series => series.Source == FrameTimingSource.FrameworkUpdate);
-        var lossy = FrameTimingRange.Create(incomplete, 0, 60_000, 60).Cadence.Single(series => series.Source == FrameTimingSource.FrameworkUpdate);
+        var healthy = FrameTimingRange.Create(complete, 0, 60_000, 60, null, TestContext.Current.CancellationToken)
+            .Cadence.Single(series => series.Source == FrameTimingSource.FrameworkUpdate);
+        var lossy = FrameTimingRange.Create(incomplete, 0, 60_000, 60, null, TestContext.Current.CancellationToken)
+            .Cadence.Single(series => series.Source == FrameTimingSource.FrameworkUpdate);
         Assert.Equal(healthy.Samples.Statistics, lossy.Samples.Statistics);
         Assert.Equal(2000, lossy.TrailingGapMilliseconds);
         Assert.True(healthy.TrailingGapIsLowerBound);

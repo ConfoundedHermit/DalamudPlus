@@ -71,78 +71,94 @@ internal enum FrameTimingComparisonLimit
 
     /// <summary>GPU observations were lost independently of CPU recording.</summary>
     IncompleteGpuCoverage,
+
+    /// <summary>Raw overlay entries and matched main deliveries have different denominators.</summary>
+    CadenceMeasuresDiffer,
+
+    /// <summary>At least one measured range used more than one route.</summary>
+    MixedRoutes,
+
+    /// <summary>Route boundaries or delivery attribution could not be established.</summary>
+    RouteUncertain,
+
+    /// <summary>Some callback measurements lack a comparable listener role.</summary>
+    UnknownRoles,
 }
 
 /// <summary>The boundary and thread of an entry without a retained completion.</summary>
 internal readonly record struct FrameTimingComparisonUnfinishedEntry(FrameTimingSpan Span, int ThreadId);
 
 /// <summary>Observed inclusive elapsed spans for one source and boundary.</summary>
-internal readonly record struct FrameTimingComparisonPhase(FrameTimingSource Source, FrameTimingSpan Span, FrameTimingStatistics Statistics);
+internal readonly record struct FrameTimingComparisonPhase(
+    FrameTimingSource Source, FrameTimingSpan Span, FrameTimingStatistics Statistics, FrameTimingRole Role = FrameTimingRole.Unknown);
 
 /// <summary>Observed Main UI age and aggregate replay counters in one capture.</summary>
 internal readonly record struct FrameTimingComparisonReplay(
     FrameTimingStatistics MainUiAge, int UnknownAges, int ReadyAttempts, int Publications, int CompletedReplays, int UnknownSnapshots);
 
 /// <summary>Comparison of elapsed samples grouped by source and inclusive span boundary.</summary>
-internal readonly record struct FrameTimingComparisonPhaseRow(FrameTimingSource Source, FrameTimingSpan Span, FrameTimingComparedStatistics Statistics);
+internal readonly record struct FrameTimingComparisonPhaseRow(
+    FrameTimingSource Source, FrameTimingSpan Span, FrameTimingComparedStatistics Statistics, FrameTimingRole Role = FrameTimingRole.Unknown);
 
 /// <summary>Comparison of Main UI age and replay activity.</summary>
-internal readonly record struct FrameTimingComparisonReplayRow(FrameTimingComparisonReplay Baseline, FrameTimingComparisonReplay Candidate)
+internal readonly record struct FrameTimingComparisonReplayRow(
+    FrameTimingComparisonReplay Baseline, FrameTimingComparisonReplay Candidate, bool SuppressDeltas = false)
 {
     /// <summary>Gets Main UI age statistics for completed replay measurements.</summary>
-    internal FrameTimingComparedStatistics MainUiAge => new(this.Baseline.MainUiAge, this.Candidate.MainUiAge);
+    internal FrameTimingComparedStatistics MainUiAge => new(this.Baseline.MainUiAge, this.Candidate.MainUiAge, SuppressDeltas: this.SuppressDeltas);
 
     /// <summary>Gets the counts of replay measurements with unknown age.</summary>
-    internal FrameTimingComparedCount UnknownAges => new(this.Baseline.UnknownAges, this.Candidate.UnknownAges);
+    internal FrameTimingComparedCount UnknownAges => new(this.Baseline.UnknownAges, this.Candidate.UnknownAges, this.SuppressDeltas);
 
     /// <summary>Gets the counts of observed ready attempts.</summary>
-    internal FrameTimingComparedCount ReadyAttempts => new(this.Baseline.ReadyAttempts, this.Candidate.ReadyAttempts);
+    internal FrameTimingComparedCount ReadyAttempts => new(this.Baseline.ReadyAttempts, this.Candidate.ReadyAttempts, this.SuppressDeltas);
 
     /// <summary>Gets the counts of observed publications.</summary>
     internal FrameTimingComparedCount Publications => new(this.Baseline.Publications, this.Candidate.Publications);
 
     /// <summary>Gets the counts of completed replays.</summary>
-    internal FrameTimingComparedCount CompletedReplays => new(this.Baseline.CompletedReplays, this.Candidate.CompletedReplays);
+    internal FrameTimingComparedCount CompletedReplays => new(this.Baseline.CompletedReplays, this.Candidate.CompletedReplays, this.SuppressDeltas);
 
     /// <summary>Gets the counts of completed replays with unknown snapshot identity.</summary>
-    internal FrameTimingComparedCount UnknownSnapshots => new(this.Baseline.UnknownSnapshots, this.Candidate.UnknownSnapshots);
+    internal FrameTimingComparedCount UnknownSnapshots => new(this.Baseline.UnknownSnapshots, this.Candidate.UnknownSnapshots, this.SuppressDeltas);
 }
 
 /// <summary>Comparison of the observed distribution of a timing series.</summary>
 internal readonly record struct FrameTimingComparedStatistics(
-    FrameTimingStatistics? Baseline, FrameTimingStatistics? Candidate, bool BudgetApplies = false)
+    FrameTimingStatistics? Baseline, FrameTimingStatistics? Candidate, bool BudgetApplies = false, bool SuppressDeltas = false)
 {
     /// <summary>Gets the observed sample counts.</summary>
-    internal FrameTimingComparedCount Count => new(this.Baseline?.Count, this.Candidate?.Count);
+    internal FrameTimingComparedCount Count => new(this.Baseline?.Count, this.Candidate?.Count, this.SuppressDeltas);
 
     /// <summary>Gets the median measurements in milliseconds.</summary>
-    internal FrameTimingComparedMeasurement P50 => new(this.Baseline?.P50, this.Candidate?.P50);
+    internal FrameTimingComparedMeasurement P50 => new(this.Baseline?.P50, this.Candidate?.P50, this.SuppressDeltas);
 
     /// <summary>Gets the 95th percentiles in milliseconds.</summary>
-    internal FrameTimingComparedMeasurement P95 => new(this.Baseline?.P95, this.Candidate?.P95);
+    internal FrameTimingComparedMeasurement P95 => new(this.Baseline?.P95, this.Candidate?.P95, this.SuppressDeltas);
 
     /// <summary>Gets the 99th percentiles in milliseconds.</summary>
-    internal FrameTimingComparedMeasurement P99 => new(this.Baseline?.P99, this.Candidate?.P99);
+    internal FrameTimingComparedMeasurement P99 => new(this.Baseline?.P99, this.Candidate?.P99, this.SuppressDeltas);
 
     /// <summary>Gets the maxima in milliseconds.</summary>
-    internal FrameTimingComparedMeasurement Max => new(this.Baseline?.Max, this.Candidate?.Max);
+    internal FrameTimingComparedMeasurement Max => new(this.Baseline?.Max, this.Candidate?.Max, this.SuppressDeltas);
 
     /// <summary>Gets exceedance counts against each capture's own budget, when applicable to the series.</summary>
-    internal FrameTimingComparedCount OverBudget => this.BudgetApplies ? new(this.Baseline?.OverBudget, this.Candidate?.OverBudget) : default;
+    internal FrameTimingComparedCount OverBudget =>
+        this.BudgetApplies ? new(this.Baseline?.OverBudget, this.Candidate?.OverBudget, this.SuppressDeltas) : default;
 }
 
 /// <summary>Observed counts, with null distinguishing an unavailable or inapplicable count from zero.</summary>
-internal readonly record struct FrameTimingComparedCount(int? Baseline, int? Candidate)
+internal readonly record struct FrameTimingComparedCount(int? Baseline, int? Candidate, bool SuppressDelta = false)
 {
     /// <summary>Gets candidate minus baseline when both counts are available.</summary>
-    internal int? Delta => this.Candidate - this.Baseline;
+    internal int? Delta => this.SuppressDelta ? null : this.Candidate - this.Baseline;
 }
 
 /// <summary>Observed times in milliseconds, with null distinguishing unavailable data from zero.</summary>
-internal readonly record struct FrameTimingComparedMeasurement(double? Baseline, double? Candidate)
+internal readonly record struct FrameTimingComparedMeasurement(double? Baseline, double? Candidate, bool SuppressDelta = false)
 {
     /// <summary>Gets candidate minus baseline in milliseconds when both measurements are available.</summary>
-    internal double? Delta => this.Candidate - this.Baseline;
+    internal double? Delta => this.SuppressDelta ? null : this.Candidate - this.Baseline;
 
     /// <summary>Gets the percentage change when both values are available and the baseline is nonzero.</summary>
     internal double? PercentChange => this.Baseline is { } baseline && baseline != 0 && this.Delta is { } delta
@@ -172,6 +188,9 @@ internal sealed record FrameTimingComparisonMetadata(
 {
     /// <summary>Gets a value indicating whether this file passed sanitized v1 validation.</summary>
     internal bool IsSanitized { get; init; }
+
+    /// <summary>Gets measured route evidence separately from the source at arming.</summary>
+    internal FrameTimingPresentation Presentation { get; init; } = FrameTimingPresentation.Legacy;
 
     /// <summary>Gets the observed native display Present failures in the measured range, if any.</summary>
     internal FrameTimingDisplayPresentFailures? DisplayPresentFailures { get; init; }
@@ -207,7 +226,8 @@ internal sealed record FrameTimingCaptureProjection(
     {
         { IsSanitized: true } => "This file is already sanitized. Removed details cannot be recovered.",
         { HasReducedCollectorValidation: true } => "The collector is unrecognized. Conversion requires full validation.",
-        { CollectorVersion: not (5 or 6) } => "Conversion requires a standard file from collector 5 or 6.",
+        _ when !FrameTimingCaptureFile.SupportsSanitization(this.Metadata.CollectorVersion) =>
+            "Conversion requires a standard file from collector 5, 6, 7 or 8.",
         _ when this.Digest is null || this.InspectedPath is null => "Inspect the saved capture before converting it.",
         _ => null,
     };
@@ -223,7 +243,8 @@ internal sealed record FrameTimingComparisonCadence(
     bool CoverageComplete,
     double? TrailingGapMilliseconds,
     bool TrailingGapIsLowerBound,
-    FrameTimingComparisonUnfinishedEntry? UnfinishedEntry);
+    FrameTimingComparisonUnfinishedEntry? UnfinishedEntry,
+    FrameTimingMeasure Measure = FrameTimingMeasure.Raw);
 
 /// <summary>Relative values and limits for a pair of captures, with no raw records or plot data.</summary>
 internal sealed record FrameTimingCaptureComparisonResult(
@@ -240,11 +261,21 @@ internal sealed record FrameTimingCaptureComparisonResult(
 
 /// <summary>Cadence for the same source in two captures, with an unavailable side represented by null.</summary>
 internal sealed record FrameTimingComparisonCadenceRow(
-    FrameTimingSource Source, FrameTimingComparisonCadence? Baseline, FrameTimingComparisonCadence? Candidate)
+    FrameTimingSource Source, FrameTimingComparisonCadence? Baseline, FrameTimingComparisonCadence? Candidate,
+    FrameTimingMeasure Measure = FrameTimingMeasure.Raw, bool SuppressDeltas = false)
 {
     /// <summary>Gets statistics for complete adjacent intervals, excluding the trailing gaps.</summary>
-    internal FrameTimingComparedStatistics Statistics => new(this.Baseline?.Statistics, this.Candidate?.Statistics, BudgetApplies: true);
+    internal FrameTimingComparedStatistics Statistics =>
+        new(this.Baseline?.Statistics, this.Candidate?.Statistics, BudgetApplies: true, SuppressDeltas: this.SuppressDeltas);
+
+    /// <summary>Gets measured entries in each capture.</summary>
+    internal FrameTimingComparedCount Entries => new(this.Baseline?.EntryCount, this.Candidate?.EntryCount, this.SuppressDeltas);
+
+    /// <summary>Gets expected adjacent pairs with incomplete evidence.</summary>
+    internal FrameTimingComparedCount UnconfirmedIntervals =>
+        new(this.Baseline?.UnconfirmedIntervalCount, this.Candidate?.UnconfirmedIntervalCount, this.SuppressDeltas);
 
     /// <summary>Gets the observed time from each last entry to its cutoff, separate from completed intervals.</summary>
-    internal FrameTimingComparedMeasurement TrailingGap => new(this.Baseline?.TrailingGapMilliseconds, this.Candidate?.TrailingGapMilliseconds);
+    internal FrameTimingComparedMeasurement TrailingGap =>
+        new(this.Baseline?.TrailingGapMilliseconds, this.Candidate?.TrailingGapMilliseconds, this.SuppressDeltas);
 }

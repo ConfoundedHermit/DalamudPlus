@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 using System.Threading.Tasks;
 
+using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Logging.Internal;
 
 namespace Dalamud.Utility.Timing;
@@ -28,8 +29,10 @@ internal sealed class FrameTimingRecorder(
     private static long nextCaptureId;
     private readonly Lock lifecycle = new();
     private readonly Lock captureLifecycle = new();
+    private readonly Lock routeGate = new();
     private readonly CancellationTokenSource captureReviewShutdown = new();
     private readonly FrameTimingSession?[] sessions = new FrameTimingSession?[BufferCount];
+    private ReShadeRoute? route;
     // Null is disabled, a session admits probes, and ShutDown is terminal.
     private object? admission;
     private FrameTimingSession? latest;
@@ -82,6 +85,28 @@ internal sealed class FrameTimingRecorder(
     /// <summary>Gets a value indicating whether a control change is pending without a capture writer.</summary>
     internal bool HasUnboundControlsChanges => Volatile.Read(ref this.pendingUnboundControlsChanges) != 0;
 
+    /// <summary>Publishes an immutable decision even when live collection is off.</summary>
+    /// <param name="state">Session state shared with Settings and the route log.</param>
+    internal void SetRoute(ReShadeRoute state)
+    {
+        // Serialize only transitions and attachment. Never take a lifecycle lock on the drawing thread.
+        using var held = this.routeGate.EnterScope();
+        if (state == this.route)
+            return;
+
+        this.route = state;
+        if (Volatile.Read(ref this.admission) is FrameTimingSession session)
+        {
+            // Like an entering probe, a transition can finish arming an attached capture.
+            // Resolve that boundary before sampling a decision that could be inside it.
+            var capture = session.Capture;
+            capture?.Arm();
+            var tick = this.CaptureNow;
+            session.Buffer.Routes.Add(tick, state);
+            capture?.RecordRoute(tick, state);
+        }
+    }
+
     /// <summary>Returns the record capacity that Start would allocate for this duration.</summary>
     /// <param name="duration">The measured duration, or null for manual capture.</param>
     /// <param name="expectedCyclesPerSecond">The callback rate used to plan timed storage.</param>
@@ -117,7 +142,7 @@ internal sealed class FrameTimingRecorder(
                 var openThroughTick = this.CaptureNow;
                 beforeStopCommit?.Invoke(this);
                 // Only detach the session observed by this stop request.
-                active.CloseCaptureAdmission()?.RequestStop(this.CaptureNow, FrameTimingCaptureStopReason.Disabled);
+                active.CloseCaptureAdmission()?.RequestStop(FrameTimingCaptureStopReason.Disabled);
                 if (Interlocked.CompareExchange(ref this.admission, null, active) == active)
                     active.Close(openThroughTick);
             }
@@ -151,8 +176,12 @@ internal sealed class FrameTimingRecorder(
             }
 
             beforeEnableCommit?.Invoke();
-            if (Interlocked.CompareExchange(ref this.admission, session, null) is not null)
-                return false;
+            using (this.routeGate.EnterScope())
+            {
+                session.Buffer.Routes.Start(this.routeGate, this.route);
+                if (Interlocked.CompareExchange(ref this.admission, session, null) is not null)
+                    return false;
+            }
 
             afterEnableCommit?.Invoke();
             session.EnsureStarted();
@@ -179,7 +208,7 @@ internal sealed class FrameTimingRecorder(
             var current = Volatile.Read(ref this.admission);
             var session = current as FrameTimingSession;
             // Close the capture at a sampled point while live admission can still accept pre-cutoff entries.
-            session?.CloseCaptureAdmission()?.RequestStop(this.CaptureNow, FrameTimingCaptureStopReason.Shutdown);
+            session?.CloseCaptureAdmission()?.RequestStop(FrameTimingCaptureStopReason.Shutdown);
             if (Interlocked.CompareExchange(ref this.admission, ShutDown, current) != current)
                 continue;
 
@@ -290,7 +319,13 @@ internal sealed class FrameTimingRecorder(
 
             // Publish before arming and check again afterwards. A concurrent close either sees this capture or
             // prevents Start from reporting it as accepted.
-            var attached = session.TryAttachCapture(capture);
+            bool attached;
+            using (this.routeGate.EnterScope())
+            {
+                capture.StartRoutes(this.routeGate, this.route);
+                attached = session.TryAttachCapture(capture);
+            }
+
             if (attached)
                 capture.Arm();
 
@@ -321,7 +356,7 @@ internal sealed class FrameTimingRecorder(
     /// <summary>Accepts a manual cutoff without waiting for frame progress or background finalization.</summary>
     /// <returns>Whether this request ended the capture.</returns>
     internal bool StopCapture() =>
-        Volatile.Read(ref this.activeCapture)?.RequestStop(this.CaptureNow, FrameTimingCaptureStopReason.Manual) == true;
+        Volatile.Read(ref this.activeCapture)?.RequestStop(FrameTimingCaptureStopReason.Manual) == true;
 
     /// <summary>Reserves the single export slot and pins its frozen data. Call outside rendering guards.</summary>
     /// <returns>A lease to dispose after exporting, or <c>null</c> if no capture is available for export.</returns>
@@ -389,8 +424,10 @@ internal sealed class FrameTimingRecorder(
     /// <param name="source">The source of the cadence entry, or <see cref="FrameTimingSource.None"/> for elapsed timing only.</param>
     /// <param name="span">The root phase to measure.</param>
     /// <param name="root">Fresh caller-local storage shared by synchronous probes until the root ends.</param>
+    /// <param name="role">What the listener was selected to do at entry.</param>
     /// <returns>A root probe to end on completion, or a default probe when admission is unavailable.</returns>
-    internal FrameTimingProbe Begin(FrameTimingSource source, FrameTimingSpan span, [UnscopedRef] out FrameTimingProbe.Admission root)
+    internal FrameTimingProbe Begin(
+        FrameTimingSource source, FrameTimingSpan span, [UnscopedRef] out FrameTimingProbe.Admission root, FrameTimingRole role = default)
     {
         root = default;
         if (Volatile.Read(ref this.admission) is not FrameTimingSession session || !session.TryAdmit())
@@ -420,7 +457,7 @@ internal sealed class FrameTimingRecorder(
         var operationId = session.NextOperationId();
         if (source != FrameTimingSource.None)
         {
-            var record = new FrameTimingRecord(operationId, entryTick, entryTick, thread, source, span, FrameTimingRecordKind.Cadence);
+            var record = new FrameTimingRecord(operationId, entryTick, entryTick, thread, source, span, FrameTimingRecordKind.Cadence, Role: role);
             // The entry may precede the capture cutoff even when the later live-admission check rejects it.
             captureCadence.Add(record);
             captureCadence.Dispose();
@@ -439,9 +476,9 @@ internal sealed class FrameTimingRecorder(
         root = new(session, operationId);
         // The measured work starts after cadence publication and can enter a capture that did
         // not see that cadence, including an attachment at the same clock tick.
-        var detail = FrameTimingDetail.BeginSpan(session, span, source, operationId);
+        var detail = FrameTimingDetail.BeginSpan(session, span, source, operationId, role);
         var startTick = session.SampleCaptureEntry(out var elapsed, cadenceCapture, source == FrameTimingSource.None ? null : entryTick);
-        return new(session, operationId, source, span, startTick, thread, ref root, true, elapsed, detail);
+        return new(session, operationId, source, span, startTick, thread, ref root, true, elapsed, detail, role);
     }
 
     /// <summary>Measures an operation whose caller has no callback cadence source.</summary>

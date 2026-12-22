@@ -59,11 +59,15 @@ internal struct FrameTimingCaptureObservation(FrameTimingSession session, FrameT
         if (!this.IsActive)
             return default;
 
-        this.Record(FrameTimingSpan.CaptureReplayEntry, snapshot, tick, render.OperationIdFor(session), out var replay);
-        return replay;
+        var parent = render.OperationIdFor(session);
+        var (source, role) = parent == 0 ? default : render.ReplayAttribution;
+        this.Record(FrameTimingSpan.CaptureReplayEntry, snapshot, tick, parent, out var replay, source);
+        return replay with { Source = source, Role = role };
     }
 
-    private bool Record(FrameTimingSpan point, FrameTimingSnapshot snapshot, long? observedTick, long parentId, out FrameTimingActiveCapture.Replay replay)
+    private bool Record(
+        FrameTimingSpan point, FrameTimingSnapshot snapshot, long? observedTick, long parentId,
+        out FrameTimingActiveCapture.Replay replay, FrameTimingSource source = default)
     {
         replay = default;
         if (!this.IsActive)
@@ -72,7 +76,7 @@ internal struct FrameTimingCaptureObservation(FrameTimingSession session, FrameT
         var tick = observedTick ?? session.Buffer.GetTimestamp();
         var known = snapshot.SessionId == session.Id && snapshot.Id > 0 && snapshot.RenderedTick <= tick;
         return writer.Add(new(session.NextOperationId(), tick, tick, Environment.CurrentManagedThreadId,
-                              FrameTimingSource.None, point, FrameTimingRecordKind.Point,
+                              source, point, FrameTimingRecordKind.Point,
                               SnapshotId: known ? snapshot.Id : null,
                               SnapshotAgeTicks: known ? tick - snapshot.RenderedTick : null,
                               HasCaptureControls: snapshot.HasCaptureControls, ReplayParentId: parentId), out replay, captureEvidence: true);

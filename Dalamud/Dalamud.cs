@@ -10,6 +10,7 @@ using Dalamud.Common;
 using Dalamud.Configuration.Internal;
 using Dalamud.Game;
 using Dalamud.Hooking.Internal.Verification;
+using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Plugin.Internal;
 using Dalamud.Storage;
 using Dalamud.Utility;
@@ -130,6 +131,8 @@ internal sealed class Dalamud : IServiceType
                 "Dalamud", false);
         }
 
+        this.PresentationStartup = ReShadeStartup.Start(configuration.ReShadeHandlingMode, configuration.SwapChainHookMode);
+
         // Apply the preference before early services can install instrumented callbacks.
         if (!FrameTimingRecorder.Instance.ApplyStartupPreference(configuration.EnableFrameTimingOnStartup))
             Log.Warning("Could not start frame timing collection");
@@ -168,6 +171,9 @@ internal sealed class Dalamud : IServiceType
     /// Gets the start information for this Dalamud instance.
     /// </summary>
     internal DalamudStartInfo StartInfo { get; private set; }
+
+    /// <summary>Gets the frozen session settings and early registration result.</summary>
+    internal ReShadeStartup PresentationStartup { get; }
 
     /// <summary>
     /// Gets location of stored assets.

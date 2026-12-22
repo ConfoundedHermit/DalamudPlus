@@ -1,16 +1,14 @@
 using System;
-using System.Collections.Concurrent;
-using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 
 using Dalamud.Bindings.ImGui;
-using Dalamud.Configuration.Internal;
+using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
@@ -34,23 +32,37 @@ public partial class SecondaryViewportPresentationTests
     private delegate int GetDeviceRemovedReasonCallback(nint self);
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, true)]
-    [InlineData(true, false)]
-    public void CallbackDeviceLossRequiresGpuTimingAndAHealthyEntry(bool gpuTiming, bool alreadyLost)
+    [InlineData(false, false, DXGI.DXGI_ERROR_DEVICE_REMOVED, 0, 2)]
+    [InlineData(true, false, DXGI.DXGI_ERROR_DEVICE_REMOVED, 0, 2)]
+    [InlineData(false, true, 0, 0, 2)]
+    [InlineData(true, true, 0, 0, 2)]
+    [InlineData(false, true, DXGI.DXGI_ERROR_DEVICE_REMOVED, 0, 0)]
+    [InlineData(true, true, DXGI.DXGI_ERROR_INVALID_CALL, 0, 0)]
+    [InlineData(false, true, 0, DXGI.DXGI_ERROR_INVALID_CALL, 1)]
+    [InlineData(true, true, 0, DXGI.DXGI_ERROR_DEVICE_REMOVED, 1)]
+    [InlineData(true, true, 0, DXGI.DXGI_ERROR_DEVICE_RESET, 1, true)]
+    [InlineData(false, true, unchecked((int)0x80004005), 0, 2)]
+    [InlineData(true, true, 0, unchecked((int)0x80004005), 2)]
+    [InlineData(false, true, unchecked((int)0x80004005), DXGI.DXGI_ERROR_DEVICE_REMOVED, 1)]
+    public void CallbackDeviceLossStopsThePassAndRequiresHealthyEntryForAttribution(
+        bool captureCallbacks, bool gpuTiming, int entry, int returned, int expectedCalls, bool segmented = false)
     {
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
+            using var pipeline = fixture.BindPipelineState();
             var backend = fixture.Backend;
-            SetField(backend, "enableMultithreadProtection", true);
+            SetField(backend, "forceGameThreadCallbackCapture", captureCallbacks);
             var calls = 0;
             DrawCallback draw = (_, _) => calls++;
             var address = Marshal.GetFunctionPointerForDelegate(draw);
+            var blur = GC.AllocateArray<BlurCallbackData>(1, pinned: true);
             backend.BuildUi += () =>
             {
                 var list = NativeAddress(ImGui.GetBackgroundDrawList(ImGui.GetMainViewport()));
                 AddCallback(list, address, 1);
+                if (segmented)
+                    AddCallback(list, (nint)CustomImDrawCallbackEnum.Blur, Marshal.UnsafeAddrOfPinnedArrayElement(blur, 0));
                 AddCallback(list, address, 2);
             };
 
@@ -58,22 +70,28 @@ public partial class SecondaryViewportPresentationTests
             var original = ReadComPointer(renderer, "device");
             var write = PointerWriter(renderer.GetType(), "device");
             var checks = 0;
-            GetDeviceRemovedReasonCallback reason = _ =>
-            {
-                checks++;
-                return alreadyLost || calls > 0 ? DXGI.DXGI_ERROR_DEVICE_REMOVED : 0;
-            };
+            GetDeviceRemovedReasonCallback reason = _ => ++checks % 2 != 0 ? entry : returned;
             var device = CreateDeviceWithRemovalReason(reason);
-            var rows = CaptureOptionalWork(FrameTimingGpu.RequiredGroups, () =>
+            var retired = 0;
+            var lost = expectedCalls < 2;
+            var rows = CaptureOptionalWork(FrameTimingGpu.RequiredGroups | DetailGroup.Secondary, () =>
             {
-                // Prime the callback layer and the GPU query pool on the real WARP device.
-                backend.Step();
-                backend.Step();
+                // Prime the real WARP views, buffers and query pool before substituting just the removal check.
+                for (var i = 0; i < 2; i++)
+                {
+                    backend.Step();
+                    if (!captureCallbacks)
+                        backend.Render();
+                }
+
                 calls = 0;
+                backend.PostCopy += () => retired++;
                 try
                 {
                     write(renderer, Marshal.UnsafeAddrOfPinnedArrayElement(device, 0));
                     backend.Step();
+                    if (!captureCallbacks)
+                        backend.Render();
                 }
                 finally
                 {
@@ -82,53 +100,138 @@ public partial class SecondaryViewportPresentationTests
                     GC.KeepAlive(reason);
                 }
 
-                backend.Render();
-                backend.Render();
+                pipeline.AssertRestored();
+                Assert.False(backend.IsSnapshotLockHeld);
+                Assert.Equal(lost, backend.IsDeviceLost);
+                Assert.Equal(1, retired);
+                if (lost)
+                    Assert.Equal(FrameTimingOutcome.Suspended, backend.Render(default));
             }, gpuTiming: gpuTiming);
 
-            Assert.Equal(2, calls);
-            Assert.Equal(!gpuTiming ? 0 : alreadyLost ? 1 : 2, checks);
-            var callbacks = rows.Where(x => x.Phase == DetailPhase.CustomCallback).OrderBy(x => x.Id).ToArray();
-            Assert.Equal(6, callbacks.Length);
-            Assert.All(callbacks, x => Assert.True(x is { Result: DetailResult.Completed, Count: 1, Owner: 0 }));
-            var expected = gpuTiming && !alreadyLost ? DXGI.DXGI_ERROR_DEVICE_REMOVED : 0;
-            Assert.Equal([0, 0, 0, 0, expected, 0], callbacks.Select(x => x.Value));
+            GC.KeepAlive(draw);
+            GC.KeepAlive(blur);
+            Assert.Equal(expectedCalls, calls);
+            Assert.Equal(!gpuTiming ? 0 : expectedCalls == 0 ? 1 : 2 * expectedCalls, checks);
+            var callbacks = rows.Where(x => x.Phase == DetailPhase.CustomCallback).OrderBy(x => x.Id).Skip(4).ToArray();
+            Assert.Equal(lost ? 1 : 2, callbacks.Length);
+            var pass = !captureCallbacks ? DetailPass.Direct : segmented ? DetailPass.CaptureSegmented : DetailPass.CaptureWhole;
+            var attributed = expectedCalls == 1 && entry == 0;
+            var result = lost && !attributed ? DetailResult.Suspended : DetailResult.Completed;
+            Assert.All(callbacks, row =>
+            {
+                Assert.Equal(pass, row.Pass);
+                Assert.Equal(result, row.Result);
+                Assert.Equal(expectedCalls == 0 ? 0 : 1, row.Count);
+                Assert.Equal(!lost ? 0 : expectedCalls == 0 ? entry : returned, row.Value);
+            });
 
             var capture = FrameTimingRecorder.Instance.FrozenCapture!;
-            if (gpuTiming)
+            if (lost)
             {
-                // A subsequent capture must not resume profiling the lost device.
+                Assert.DoesNotContain(rows, row => row.Id > callbacks[0].Id &&
+                    row.Phase is DetailPhase.LayerDraw or DetailPhase.SecondaryDraw or DetailPhase.SecondaryPresent);
+                Assert.Contains(rows, row => row.Phase == (captureCallbacks ? DetailPhase.Step : DetailPhase.MainRender) &&
+                                             row.Result == DetailResult.Suspended);
                 CaptureOptionalWork(FrameTimingGpu.RequiredGroups, () =>
                 {
-                    for (var i = 0; i < 16; i++)
-                        backend.Step();
+                    Assert.Equal(FrameTimingOutcome.Suspended, backend.Step(default));
+                    Assert.Equal(FrameTimingOutcome.Suspended, backend.Render(default));
                 }, gpuTiming: true);
+                Assert.Equal(2, retired);
                 Assert.Empty(FrameTimingRecorder.Instance.FrozenCapture!.Gpu!.Records);
             }
 
-            GC.KeepAlive(draw);
-            if (expected == 0)
-            {
+            if (!attributed)
                 Assert.Null(capture.DetailView!.CallbackDeviceLoss);
+            if (!lost)
                 return;
-            }
 
-            Assert.Equal(callbacks[4], capture.DetailView!.CallbackDeviceLoss);
             var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".frametime");
             try
             {
                 FrameTimingCaptureFile.Write(path, capture, sanitize: true);
                 var saved = FrameTimingCaptureComparison.Inspect(path, TestContext.Current.CancellationToken).Metadata;
                 Assert.True(saved.IsSanitized);
+                if (!attributed)
+                {
+                    Assert.Null(saved.Details!.CallbackDeviceLoss);
+                    return;
+                }
+
+                Assert.Equal(callbacks[0], capture.DetailView!.CallbackDeviceLoss);
                 var loss = Assert.IsType<DetailRecord>(saved.Details!.CallbackDeviceLoss);
-                Assert.Equal(expected, loss.Value);
-                Assert.Equal(callbacks[4].Ordinal, loss.Ordinal);
-                Assert.Equal(DetailPass.CaptureWhole, loss.Pass);
+                Assert.Equal(returned, loss.Value);
+                Assert.Equal(callbacks[0].Ordinal, loss.Ordinal);
+                Assert.Equal(pass, loss.Pass);
             }
             finally
             {
                 File.Delete(path);
             }
+        });
+    }
+
+    [Fact]
+    public void SecondaryCallbackLossStopsPresentationAndRetiresUnderTheWriter()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var backend = fixture.Backend;
+            backend.Step();
+            backend.Step();
+            var viewport = ImGui.GetPlatformIO().Viewports[1];
+            using var presentation = new SynchronousPresent(viewport);
+            using var pipeline = fixture.BindPipelineState();
+            var retired = 0;
+            backend.PostCopy += () =>
+            {
+                Assert.True(backend.IsSnapshotLockHeld);
+                retired++;
+            };
+
+            var rows = CaptureLossOnCallbackReturn(backend, viewport, backend.Step);
+            Assert.Equal(0, presentation.PresentCalls);
+            Assert.Equal(1, retired);
+            Assert.DoesNotContain(rows, r => r.Phase is DetailPhase.SecondaryPresent or DetailPhase.Publication);
+            Assert.Contains(rows, r => r is { Phase: DetailPhase.SecondaryDraw, Result: DetailResult.Suspended });
+            Assert.Equal(DetailPass.Secondary, FrameTimingRecorder.Instance.FrozenCapture!.DetailView!.CallbackDeviceLoss?.Pass);
+            pipeline.AssertRestored();
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GameCallbackLossFailsQueuedReadbackAndForwardsNativePresent(bool capture)
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            SetField(target.Backend, "forceGameThreadCallbackCapture", capture);
+            using var route = new GameRouteFixture(target);
+            using var manager = new SceneService<InterfaceManager>(route.Manager);
+            using var textures = new ViewportTextureFixture(target.Device, route.Manager);
+            using var pipeline = target.BindPipelineState();
+            using var copy = new ViewportTextureWrap(new() { ViewportId = ImGui.GetMainViewport().ID }, null, null, default);
+            var update = typeof(ViewportTextureWrap).GetMethod("Update", PrivateInstance)!.CreateDelegate<Action>(copy);
+            var after = route.Manager.RunAfterImGuiRender(update);
+            var retired = 0;
+            route.Manager.DeferUntilFrameRetired(() => retired++);
+            route.BeforeNative += () => pipeline.AssertRestored();
+
+            CaptureLossOnCallbackReturn(target.Backend, ImGui.GetMainViewport(), route.Present);
+            var loss = FrameTimingRecorder.Instance.FrozenCapture!.DetailView!.CallbackDeviceLoss;
+            Assert.Equal(capture ? DetailPass.CaptureWhole : DetailPass.Direct, loss?.Pass);
+            Assert.Equal(1, route.NativeCalls);
+            Assert.True(after.IsCompletedSuccessfully);
+            Assert.True(copy.FirstUpdateTask.IsFaulted);
+            var error = Assert.IsType<InvalidOperationException>(copy.FirstUpdateTask.Exception!.InnerException);
+            Assert.Contains("device was lost", error.Message);
+            Assert.Equal(0, retired);
+            route.Present();
+            Assert.Equal(2, route.NativeCalls);
+            Assert.Equal(1, retired);
         });
     }
 
@@ -139,7 +242,7 @@ public partial class SecondaryViewportPresentationTests
         {
             using var fixture = new BackendFixture();
             var backend = fixture.Backend;
-            SetField(backend, "enableMultithreadProtection", true);
+            SetField(backend, "forceGameThreadCallbackCapture", true);
             // Prime the main render target before substituting the texture allocator.
             backend.Step();
             backend.Render();
@@ -185,8 +288,10 @@ public partial class SecondaryViewportPresentationTests
 
             // Do not let a broken cache pass a null destination to native CopyResource.
             Assert.True(width > 0);
-            Assert.NotEqual(width, (int)typeof(Dx11Renderer).GetField("blurTexWidth", PrivateInstance)!.GetValue(renderer)!);
+            Assert.Null(typeof(Dx11Renderer).GetField("blurScratch", PrivateInstance)!.GetValue(renderer));
+            Assert.Null(typeof(Dx11Renderer).GetField("spareBlurScratch", PrivateInstance)!.GetValue(renderer));
             Assert.Equal(0xff008040u, fixture.RenderPixel(Vector4.Zero));
+            Assert.NotNull(typeof(Dx11Renderer).GetField("blurScratch", PrivateInstance)!.GetValue(renderer));
             Assert.Equal(2, calls);
             GC.KeepAlive(draw);
             GC.KeepAlive(blur);
@@ -200,78 +305,92 @@ public partial class SecondaryViewportPresentationTests
     {
         RunOnOwner(() =>
         {
-            using var fixture = new BackendFixture();
-            using var hooks = new InterfaceShutdownTests.ShutdownFixture();
-            using var presentation = new PresentationTestFixture(manager: hooks.Manager);
-            var backend = fixture.Backend;
-            var device = ReadComPointer(backend.Renderer, "device");
-            Marshal.AddRef(device);
-            PointerWriter(backend.GetType(), "device")(backend, device);
-            var configuration = (DalamudConfiguration)RuntimeHelpers.GetUninitializedObject(typeof(DalamudConfiguration));
-            configuration.IsDisableViewport = true;
-            SetField(hooks.Manager, "dalamudConfiguration", configuration);
-            SetField(hooks.Manager, "backend", backend);
-            var after = new ConcurrentQueue<Action>();
-            SetField(hooks.Manager, "runAfterImGuiRender", after);
+            using var target = new GameTargetFixture();
+            using var presentation = new PresentationTestFixture();
+            using var route = new GameRouteFixture(target);
+            var backend = target.Backend;
             var calls = 0;
-            hooks.InstallHook(
-                "dxgiSwapChainPresentHook", "dxgiSwapChainPresentFallback", () => calls++,
-                () => throw new InvalidOperationException(), DXGI.DXGI_ERROR_DEVICE_REMOVED);
-            var present = hooks.BindDetour<Func<nint, uint, uint, int>>("DxgiSwapChainPresentDetour");
+            const int status = DXGI.DXGI_ERROR_DEVICE_REMOVED;
+            var present = route.InstallDisplayPresent(status, presentation.SwapChain, () => calls++);
 
-            // A display failure can follow a successful replay or a separate GetBuffer failure.
-            backend.Step();
-            var viewport = typeof(Dx11Renderer).GetField("mainViewport", PrivateInstance)!.GetValue(backend.Renderer)!;
-            var original = ReadComPointer(viewport, "swapChain");
-            var write = PointerWriter(viewport.GetType(), "swapChain");
-            var chain = GC.AllocateArray<nint>(11, pinned: true);
-            GetBufferCallback getBuffer = (nint _, uint _, nint _, out nint buffer) =>
+            // Each display draw consumes a fresh game publication. Fail only the renderer's
+            // temporary view creation, leaving the retained device healthy for removal checks.
+            backend.BuildUi += () =>
             {
-                buffer = 0;
-                return DXGI.DXGI_ERROR_DEVICE_RESET;
+                var viewport = ImGui.GetMainViewport();
+                ImGui.GetForegroundDrawList(viewport).AddRectFilled(viewport.Pos, viewport.Pos + new Vector2(16), uint.MaxValue);
             };
-            chain[0] = Marshal.UnsafeAddrOfPinnedArrayElement(chain, 1);
-            chain[1 + 9] = Marshal.GetFunctionPointerForDelegate(getBuffer);
+            using var failure = new BackendConstructionTests.NativeComObject(10);
+            failure.SetCallback(9, new PipelineState.CreateViewCallback((nint _, nint _, nint _, out nint view) =>
+            {
+                view = 0;
+                return DXGI.DXGI_ERROR_DEVICE_RESET;
+            }));
+            var write = PointerWriter(backend.Renderer.GetType(), "device");
+            route.BeforeNative += () =>
+            {
+                Assert.True(backend.HasGameSnapshot);
+                try
+                {
+                    if (replayFails && route.NativeCalls <= 2)
+                        write(backend.Renderer, failure.Address);
+                    Assert.Equal(status, present(presentation.SwapChain, 0, 0));
+                }
+                finally
+                {
+                    write(backend.Renderer, target.Device);
+                }
+
+                Assert.False(backend.HasGameSnapshot);
+            };
+
             var deviceCalls = 0;
             GetDeviceCallback getDevice = (nint _, nint _, out nint result) =>
             {
                 deviceCalls++;
-                result = device;
+                result = target.Device;
                 Marshal.AddRef(result);
                 return 0;
             };
 
+            var drained = 0;
             var recorder = FrameTimingRecorder.Instance;
             Assert.True(recorder.SetEnabled(true));
             try
             {
-                if (replayFails)
-                    write(viewport, Marshal.UnsafeAddrOfPinnedArrayElement(chain, 0));
-                else
+                if (!replayFails)
                     Marshal.WriteIntPtr(Marshal.ReadIntPtr(presentation.SwapChain), 7 * nint.Size, Marshal.GetFunctionPointerForDelegate(getDevice));
 
-                Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, present(presentation.SwapChain, 0, DXGI.DXGI_PRESENT_TEST));
-                Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, present(presentation.ForeignSwapChain, 0, 0));
-                Assert.Equal(0, deviceCalls + presentation.ConstructorCalls);
+                Assert.Equal(status, present(presentation.SwapChain, 0, DXGI.DXGI_PRESENT_TEST));
+                Assert.Equal(status, present(presentation.ForeignSwapChain, 0, 0));
+                Assert.Equal(0, deviceCalls + presentation.GetDeviceCalls);
 
-                var drained = 0;
                 for (var i = 0; i < 2; i++)
                 {
-                    after.Enqueue(() => drained++);
-                    Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, present(presentation.SwapChain, 0, 0));
+                    var after = route.Manager.RunAfterImGuiRender(() => drained++);
+                    route.Present();
+                    if (replayFails)
+                        Assert.False(after.IsCompleted);
+                    else
+                        Assert.True(after.IsCompletedSuccessfully);
+                    Assert.Equal(replayFails ? 0 : i + 1, drained);
                 }
 
                 Assert.Equal(4, calls);
-                Assert.Equal(2, drained);
+                Assert.Equal(2, route.NativeCalls);
+                Assert.False(backend.IsDeviceLost);
                 // Only the first display failure looks up the device, even when GetDevice fails.
-                Assert.Equal(1, deviceCalls + presentation.ConstructorCalls);
+                Assert.Equal(1, deviceCalls + presentation.GetDeviceCalls);
                 var records = recorder.ReadSummary()!.Records;
                 var renders = records.Where(x => x.Span == FrameTimingSpan.MainRender).ToArray();
                 Assert.Equal(2, renders.Length);
                 Assert.All(renders, x =>
                 {
+                    Assert.Equal(FrameTimingSource.DxgiPresent, x.Source);
                     Assert.Equal(replayFails ? FrameTimingOutcome.Failed : FrameTimingOutcome.Completed, x.Outcome);
                     Assert.Equal(replayFails ? DXGI.DXGI_ERROR_DEVICE_RESET : (int?)null, x.NativeStatus);
+                    var replay = Assert.Single(records, row => row.OperationId == x.OperationId && row.Span == FrameTimingSpan.MainReplay);
+                    Assert.Equal(x.Outcome, replay.Outcome);
                 });
                 Assert.Equal(2, records.Count(x => x is
                 {
@@ -281,21 +400,56 @@ public partial class SecondaryViewportPresentationTests
             }
             finally
             {
-                write(viewport, original);
                 recorder.SetEnabled(false);
-                GC.KeepAlive(chain);
-                GC.KeepAlive(getBuffer);
-                GC.KeepAlive(getDevice);
             }
 
-            // A later capture can still observe replay, but must not start GPU queries
-            // on a device that reported loss before GPU timing was enabled.
-            CaptureOptionalWork(FrameTimingGpu.RequiredGroups, () =>
+            // The next successful draw drains deferred copies. A display loss before
+            // GPU capture started must still prevent new queries on the renderer.
+            CaptureOptionalWork(FrameTimingGpu.RequiredGroups, route.Present, gpuTiming: true);
+            Assert.Equal(2, drained);
+            Assert.Equal(5, calls);
+            Assert.Equal(1, deviceCalls + presentation.GetDeviceCalls);
+            var capture = recorder.FrozenCapture!;
+            var recovered = Assert.Single(capture.Summary.Records, row => row.Span == FrameTimingSpan.MainReplay);
+            Assert.Equal(FrameTimingSource.DxgiPresent, recovered.Source);
+            Assert.Equal(FrameTimingOutcome.Completed, recovered.Outcome);
+            Assert.Empty(capture.Gpu!.Records);
+            GC.KeepAlive(getDevice);
+        });
+    }
+
+    [Fact]
+    public void StandaloneReplayGetBufferFailureLeavesHealthyDeviceAvailable()
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            var backend = fixture.Backend;
+            var device = ReadComPointer(backend.Renderer, "device");
+            Marshal.AddRef(device);
+            PointerWriter(backend.GetType(), "device")(backend, device);
+            backend.Step();
+            var viewport = typeof(Dx11Renderer).GetField("mainViewport", PrivateInstance)!.GetValue(backend.Renderer)!;
+            var original = ReadComPointer(viewport, "swapChain");
+            var write = PointerWriter(viewport.GetType(), "swapChain");
+            using var chain = new BackendConstructionTests.NativeComObject(10);
+            chain.SetCallback(9, new GetBufferCallback((nint _, uint _, nint _, out nint buffer) =>
             {
-                backend.Step();
-                Assert.Equal(FrameTimingOutcome.Completed, backend.Render(default));
-            }, gpuTiming: true);
-            Assert.Empty(recorder.FrozenCapture!.Gpu!.Records);
+                buffer = 0;
+                return DXGI.DXGI_ERROR_DEVICE_RESET;
+            }));
+            try
+            {
+                write(viewport, chain.Address);
+                Assert.Equal(FrameTimingOutcome.Failed, backend.Render(default));
+                Assert.False(backend.IsDeviceLost);
+            }
+            finally
+            {
+                write(viewport, original);
+            }
+
+            Assert.Equal(FrameTimingOutcome.Completed, backend.Render(default));
         });
     }
 
@@ -307,51 +461,45 @@ public partial class SecondaryViewportPresentationTests
     {
         RunOnOwner(() =>
         {
-            using var fixture = new BackendFixture();
-            using var hooks = new InterfaceShutdownTests.ShutdownFixture();
-            using var presentation = new PresentationTestFixture(manager: hooks.Manager);
-            var backend = fixture.Backend;
-            var configuration = (DalamudConfiguration)RuntimeHelpers.GetUninitializedObject(typeof(DalamudConfiguration));
-            configuration.IsDisableViewport = true;
-            SetField(hooks.Manager, "dalamudConfiguration", configuration);
-            SetField(hooks.Manager, "backend", backend);
-            SetField(hooks.Manager, "runAfterImGuiRender", new ConcurrentQueue<Action>());
-            SetField(hooks.Manager, "pendingRetireQueue", new ConcurrentQueue<InterfaceManager.Retirement>());
-            SetField(hooks.Manager, "frameRetireActions", new List<InterfaceManager.Retirement>());
-            SetField(hooks.Manager, "lastWantCapture", true);
-            backend.PostCopy += hooks.BindDetour<Action>("PostImGuiCopy");
-            backend.RendererDeviceLost += hooks.BindDetour<Action<int>>("OnRendererDeviceLost");
+            using var target = new GameTargetFixture();
+            using var presentation = new PresentationTestFixture();
+            using var route = new GameRouteFixture(target);
+            var backend = target.Backend;
+            SetField(route.Manager, "lastWantCapture", true);
             var suppressed = 0;
-            hooks.Manager.DrawSuppressed += () => suppressed++;
+            route.Manager.DrawSuppressed += () => suppressed++;
             var calls = 0;
-            hooks.InstallHook(
-                "dxgiSwapChainPresentHook", "dxgiSwapChainPresentFallback", () => calls++,
-                () => throw new InvalidOperationException(), DXGI.DXGI_ERROR_DEVICE_REMOVED);
-            var present = hooks.BindDetour<Func<nint, uint, uint, int>>("DxgiSwapChainPresentDetour");
+            const int status = DXGI.DXGI_ERROR_DEVICE_REMOVED;
+            var present = route.InstallDisplayPresent(status, presentation.SwapChain, () => calls++);
 
-            // Only substitute the backend's removal query, leaving the renderer and its context on WARP.
+            // Substitute only the retained device's removal query. For a display failure
+            // install it after Step so the initial game-side poll still sees healthy WARP.
             var queries = 0;
-            GetDeviceRemovedReasonCallback reason = _ => ++queries == 1 && wrapperFailsFirst ? 0 : DXGI.DXGI_ERROR_DEVICE_REMOVED;
-            var device = CreateDeviceWithRemovalReason(reason);
+            using var device = new BackendConstructionTests.NativeComObject(40);
+            device.SetCallback(39, new GetDeviceRemovedReasonCallback(_ => ++queries == 1 && wrapperFailsFirst ? 0 : status));
             var write = PointerWriter(backend.GetType(), "device");
-            backend.Step();
+            route.BeforeNative += () =>
+            {
+                write(backend, device.Address);
+                Assert.Equal(status, present(presentation.SwapChain, 0, 0));
+            };
             try
             {
-                write(backend, Marshal.UnsafeAddrOfPinnedArrayElement(device, 0));
                 if (wrapperFailsFirst)
                 {
-                    Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, present(presentation.SwapChain, 0, 0));
+                    route.Present();
                     Assert.False(backend.IsDeviceLost);
                 }
 
                 if (lossDuringStep)
                 {
+                    write(backend, device.Address);
                     backend.NewRenderFrame += () => throw new COMException("Device reset", DXGI.DXGI_ERROR_DEVICE_RESET);
                     Assert.Throws<COMException>(() => backend.Step());
                 }
                 else
                 {
-                    Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, present(presentation.SwapChain, 0, 0));
+                    route.Present();
                 }
 
                 Assert.True(backend.IsDeviceLost);
@@ -360,33 +508,70 @@ public partial class SecondaryViewportPresentationTests
                 var builds = 0;
                 backend.BuildUi += () => builds++;
                 var retired = 0;
-                hooks.Manager.DeferUntilFrameRetired(() => retired++);
+                route.Manager.DeferUntilFrameRetired(() => retired++);
                 Assert.Equal(FrameTimingOutcome.Suspended, backend.Render(default));
                 Assert.False(backend.TryReadViewportBackBuffer(1, _ => Assert.Fail("Read after device loss.")));
-                AssertViewportCaptureStops(hooks.Manager);
+                AssertViewportCaptureStops(route.Manager);
                 Assert.Equal(FrameTimingOutcome.Suspended, backend.Step(default));
                 Assert.Equal(0, retired);
-                Assert.False((bool)hooks.GetField("lastWantCapture")!);
+                Assert.False((bool)typeof(InterfaceManager).GetField("lastWantCapture", PrivateInstance)!.GetValue(route.Manager)!);
                 Assert.Equal(FrameTimingOutcome.Suspended, backend.Step(default));
                 Assert.Equal(1, retired);
                 Assert.Equal(1, suppressed);
                 Assert.Equal(0, builds);
 
-                var before = hooks.Manager.RunBeforeImGuiRender(() => { });
-                var after = hooks.Manager.RunAfterImGuiRender(() => { });
-                Assert.Equal(DXGI.DXGI_ERROR_DEVICE_REMOVED, present(presentation.SwapChain, 0, 0));
+                // A standalone display call can drain terminal work without a new publication.
+                var before = route.Manager.RunBeforeImGuiRender(() => { });
+                var after = route.Manager.RunAfterImGuiRender(() => { });
+                Assert.Equal(status, present(presentation.SwapChain, 0, 0));
                 Assert.True(before.IsCompletedSuccessfully && after.IsCompletedSuccessfully);
-                Assert.Equal(1 + (wrapperFailsFirst ? 1 : 0) + (lossDuringStep ? 0 : 1), calls);
+                Assert.Equal((wrapperFailsFirst ? 1 : 0) + (lossDuringStep ? 0 : 1), route.NativeCalls);
+                Assert.Equal(route.NativeCalls + 1, calls);
                 Assert.Equal(wrapperFailsFirst ? 2 : 1, queries);
-                Assert.Equal(1, presentation.ConstructorCalls);
+                Assert.Equal(1, presentation.GetDeviceCalls);
             }
             finally
             {
-                write(backend, 0);
-                GC.KeepAlive(device);
-                GC.KeepAlive(reason);
+                write(backend, target.Device);
             }
         });
+    }
+
+    private static ImmutableArray<DetailRecord> CaptureLossOnCallbackReturn(
+        Dx11Win32Backend backend, ImGuiViewportPtr viewport, Action submit)
+    {
+        var renderer = backend.Renderer;
+        var original = ReadComPointer(renderer, "device");
+        var write = PointerWriter(renderer.GetType(), "device");
+        GetDeviceRemovedReasonCallback reason = _ => DXGI.DXGI_ERROR_DEVICE_HUNG;
+        var device = CreateDeviceWithRemovalReason(reason);
+        var calls = 0;
+        DrawCallback draw = (_, _) =>
+        {
+            calls++;
+            write(renderer, Marshal.UnsafeAddrOfPinnedArrayElement(device, 0));
+        };
+        backend.BuildUi += () =>
+        {
+            var list = NativeAddress(ImGui.GetBackgroundDrawList(viewport));
+            AddCallback(list, Marshal.GetFunctionPointerForDelegate(draw), 1);
+            AddCallback(list, Marshal.GetFunctionPointerForDelegate(draw), 2);
+        };
+        try
+        {
+            var rows = CaptureOptionalWork(FrameTimingGpu.RequiredGroups | DetailGroup.Secondary, submit, gpuTiming: true);
+            Assert.True(backend.IsDeviceLost);
+            Assert.Equal(1, calls);
+            Assert.False(backend.IsSnapshotLockHeld);
+            return rows;
+        }
+        finally
+        {
+            write(renderer, original);
+            GC.KeepAlive(device);
+            GC.KeepAlive(reason);
+            GC.KeepAlive(draw);
+        }
     }
 
     private static void AssertViewportCaptureStops(InterfaceManager manager)

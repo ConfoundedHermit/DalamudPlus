@@ -87,6 +87,9 @@ internal sealed class DalamudAssetManager : IInternalDisposableService, IDalamud
                     .Select(this.CreateStreamAsync)
                     .Select(static x => x.ToContentDisposedTask(true)))
             .ContinueWith(static r => Log.Verbose($"Optional assets load state: {r}"));
+
+        // TextureManager needs the game scene, so it must never be a startup blocker here.
+        _ = this.ScheduleEmptyTextureAsync();
     }
 
     /// <inheritdoc/>
@@ -98,10 +101,13 @@ internal sealed class DalamudAssetManager : IInternalDisposableService, IDalamud
     /// <inheritdoc/>
     void IInternalDisposableService.DisposeService()
     {
-        if (this.isDisposed)
-            return;
+        lock (this.textureWraps)
+        {
+            if (this.isDisposed)
+                return;
 
-        this.isDisposed = true;
+            this.isDisposed = true;
+        }
 
         this.cancellationTokenSource.Cancel();
         Task.WaitAll(
@@ -355,6 +361,8 @@ internal sealed class DalamudAssetManager : IInternalDisposableService, IDalamud
                     catch (Exception e)
                     {
                         tcs.SetException(e);
+                        // A warm-up or decorative fallback may be the only consumer of this cached failure.
+                        _ = tcs.Task.Exception;
                     }
                 },
                 default);
@@ -375,23 +383,41 @@ internal sealed class DalamudAssetManager : IInternalDisposableService, IDalamud
                 var length = checked((int)stream.Length);
                 buf = ArrayPool<byte>.Shared.Rent(length);
                 stream.ReadExactly(buf, 0, length);
+                // Draw can wait synchronously for this asset while every loader worker waits for
+                // the same frame. Decode on this asset's worker and keep the device and WIC alive.
+                using var operation = tm.EnterRenderOperation();
                 var name = $"{nameof(DalamudAsset)}[{Enum.GetName(asset)}]";
                 var texture = asset.GetPurpose() switch
                 {
-                    DalamudAssetPurpose.TextureFromPng => await tm.CreateFromImageAsync(buf, name),
+                    DalamudAssetPurpose.TextureFromPng => tm.NoThrottleCreateFromImage(buf.AsMemory(0, length)),
                     DalamudAssetPurpose.TextureFromRaw =>
                         asset.GetAttribute<DalamudAssetRawTextureAttribute>() is { } raw
-                            ? await tm.CreateFromRawAsync(raw.Specification, buf, name)
+                            ? tm.NoThrottleCreateFromRaw(raw.Specification, buf.AsSpan(0, length))
                             : throw new InvalidOperationException(
                                   "TextureFromRaw must accompany a DalamudAssetRawTextureAttribute."),
                     _ => throw new InvalidOperationException(), // cannot happen
                 };
-                return new DisposeSuppressingTextureWrap(dam.scopedFinalizer.Add(texture));
+                return new DisposeSuppressingTextureWrap(tm.BlameSetName(dam.scopedFinalizer.Add(texture), name));
             }
             finally
             {
                 ArrayPool<byte>.Shared.Return(buf);
             }
+        }
+    }
+
+    /// <summary>Starts the shared placeholder load once the texture manager is published.</summary>
+    /// <returns>A task that completes after scheduling or skipping the load.</returns>
+    internal async Task ScheduleEmptyTextureAsync()
+    {
+        Task ready = Service<TextureManager>.GetAsync();
+        await ready.WaitAsync(this.cancellationTokenSource.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+        // Register the task before disposal enumerates the cache, or leave the cache untouched.
+        lock (this.textureWraps)
+        {
+            if (ready.IsCompletedSuccessfully && !this.isDisposed && !ServiceManager.UnloadCancellationToken.IsCancellationRequested)
+                _ = this.GetDalamudTextureWrapAsync(DalamudAsset.Empty4X4);
         }
     }
 }

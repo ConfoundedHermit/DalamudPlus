@@ -24,16 +24,56 @@ namespace Dalamud.Test.Interface;
 public partial class SecondaryViewportPresentationTests
 {
     [Fact]
+    public void GameAdmissionContentionCountsWithoutAnOverlayOrPublication()
+    {
+        RunOnOwner(() =>
+        {
+            using var target = new GameTargetFixture();
+            using var route = new GameRouteFixture(target);
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var timedOut = false;
+            var worker = new Thread(() =>
+            {
+                using var guard = ThreadSafety.EnterFramework();
+                entered.Set();
+                timedOut = !release.Wait(Limit);
+            }) { IsBackground = true };
+            worker.Start();
+            try
+            {
+                Assert.True(entered.Wait(Limit));
+                CaptureOptionalWork(DetailGroup.Synchronization, route.Present);
+                var capture = FrameTimingRecorder.Instance.FrozenCapture!;
+                var point = Assert.Single(capture.Summary.Records, row => row.Span == FrameTimingSpan.MainContention);
+                Assert.Equal(FrameTimingSource.KernelPresent, point.Source);
+                var summary = FrameTimingCaptureComparison.Analyze(capture).Metadata.Presentation;
+                Assert.Equal(1, summary.Contentions);
+                Assert.Equal((0, 0, 0), (summary.Deliveries, summary.Admissions, summary.Misses));
+                Assert.DoesNotContain(capture.Summary.Records, row => row.Kind == FrameTimingRecordKind.Publication);
+                Assert.Equal(1, route.NativeCalls);
+            }
+            finally
+            {
+                release.Set();
+                Assert.True(worker.Join(Limit));
+            }
+
+            Assert.False(timedOut);
+        });
+    }
+
+    [Fact]
     public void FrameTimingQueuesLinkWorkAcrossThreadsAndPreserveFailureAndRetirementOrder()
     {
         var manager = (InterfaceManager)RuntimeHelpers.GetUninitializedObject(typeof(InterfaceManager));
         GC.SuppressFinalize(manager);
-        SetField(manager, "runBeforeImGuiRender", new ConcurrentQueue<Action>());
-        SetField(manager, "runAfterImGuiRender", new ConcurrentQueue<Action>());
+        var before = new ConcurrentQueue<Action>();
+        var after = new ConcurrentQueue<Action>();
+        SetField(manager, "runBeforeImGuiRender", before);
+        SetField(manager, "runAfterImGuiRender", after);
         SetField(manager, "pendingRetireQueue", new ConcurrentQueue<InterfaceManager.Retirement>());
         SetField(manager, "frameRetireActions", new List<InterfaceManager.Retirement>());
-        var before = typeof(InterfaceManager).GetMethod("PreImGuiRender", PrivateInstance)!.CreateDelegate<Action>(manager);
-        var after = typeof(InterfaceManager).GetMethod("PostImGuiRender", PrivateInstance)!.CreateDelegate<Action>(manager);
         var retire = typeof(InterfaceManager).GetMethod("PostImGuiCopy", PrivateInstance)!.CreateDelegate<Action>(manager);
         var order = new List<int>();
         var expected = new InvalidOperationException("Controlled failure");
@@ -49,8 +89,8 @@ public partial class SecondaryViewportPresentationTests
 
             var worker = new Thread(() =>
             {
-                before();
-                after();
+                PresentationTestFixture.Drain(before);
+                PresentationTestFixture.Drain(after);
             }) { IsBackground = true };
             worker.Start();
             Assert.True(worker.Join(Limit));
@@ -95,8 +135,7 @@ public partial class SecondaryViewportPresentationTests
         using var fixture = new PresentationTestFixture(initialized: true);
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
-        var drain = typeof(InterfaceManager).GetMethod("PreImGuiRender", PrivateInstance)!.CreateDelegate<Action>(fixture.Manager);
-        var worker = new Thread(() => drain()) { IsBackground = true };
+        var worker = new Thread(() => PresentationTestFixture.Drain(fixture.BeforeRender)) { IsBackground = true };
         var timedOut = false;
         var path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.frametime");
         ImmutableArray<DetailRecord> second;
@@ -140,6 +179,48 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Fact]
+    public void FrameTimingAutomaticCapturesShareOneTickAndKeepSeparateOrderedCopies()
+    {
+        RunOnOwner(() =>
+        {
+            using var capture = new AutomaticViewportFixture();
+            using var source = new OffscreenFixture((Dx11Win32Backend)capture.Probe.Backend);
+            source.Texture.Draw(default(ImDrawDataPtr));
+            // Put the opaque copy first in the after queue, independent of framework task ordering.
+            capture.Tick();
+            using var early = capture.Create(before: true, keepTransparency: true);
+            using var transparent = capture.Create(keepTransparency: true);
+            capture.Frame(before: 1, after: 2);
+            Assert.Equal(4, capture.ScheduledTicks);
+            var original = capture.Texture.Handle;
+            var replacements = new List<bool>();
+            var records = CaptureOptionalWork(DetailGroup.Queue | DetailGroup.Readback, () =>
+            {
+                capture.Tick();
+                // Resolve a different source only after the wakeup has dispatched all three requests.
+                capture.Probe.Replacement = ReadComPointer(source.Texture, "tex");
+                capture.Probe.AfterCopy = () => replacements.Add(!original.Equals(capture.Texture.Handle));
+                capture.Frame(before: 1, after: 2);
+            });
+
+            Assert.Equal(5, capture.ScheduledTicks);
+            Assert.Equal(new[] { false, true, true }, replacements);
+            Assert.Equal(
+                new[] { DetailPhase.EnqueueBefore, DetailPhase.EnqueueAfter, DetailPhase.EnqueueAfter },
+                records.Where(r => r.Phase is DetailPhase.EnqueueBefore or DetailPhase.EnqueueAfter).OrderBy(r => r.Id).Select(r => r.Phase));
+            var copies = records.Where(r => r.Phase == DetailPhase.ViewportCopy).ToArray();
+            Assert.Equal(3, copies.Length);
+            var viewport = ImGui.GetPlatformIO().Viewports[1].ID;
+            Assert.All(copies, copy => Assert.Equal(viewport, copy.Target));
+            Assert.NotEqual(early.Handle, transparent.Handle);
+            Assert.NotEqual(capture.Texture.Handle, transparent.Handle);
+            Assert.Equal(0x8000ff00u, source.ReadPixel(20, 20, early));
+            Assert.Equal(0xff00ff00u, source.ReadPixel(20, 20, capture.Texture));
+            Assert.Equal(0x8000ff00u, source.ReadPixel(20, 20, transparent));
+        });
+    }
+
+    [Fact]
     public void FrameTimingSecondaryPresentationAndTextureReadbackUseTheLiveViewport()
     {
         RunOnOwner(() =>
@@ -169,6 +250,7 @@ public partial class SecondaryViewportPresentationTests
                     SetField(manager, "renderDalamudLock", renderLock);
                     var textures = (TextureManager)RuntimeHelpers.GetUninitializedObject(typeof(TextureManager));
                     GC.SuppressFinalize(textures);
+                    SetField(textures, "disposeCts", new CancellationTokenSource());
                     SetField(textures, "interfaceManager", manager);
                     using var scope = renderLock.EnterScope();
                     var one = textures.GetRawImageAsync(texture, new TextureModificationArgs(), leaveWrapOpen: true).GetAwaiter().GetResult();

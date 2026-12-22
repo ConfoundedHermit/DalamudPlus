@@ -272,7 +272,7 @@ public class FrameTimingCaptureQualificationTests
         try
         {
             FrameTimingCaptureFile.Write(path, capture);
-            Assert.Equal(capture.Qualification, FrameTimingCaptureFile.Read(path).Capture.Qualification);
+            Assert.Equal(capture.Qualification, FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken).Capture.Qualification);
         }
         finally
         {

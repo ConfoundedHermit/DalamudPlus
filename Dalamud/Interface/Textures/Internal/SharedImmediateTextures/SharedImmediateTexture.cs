@@ -1,6 +1,4 @@
-using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
-using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,6 +9,8 @@ using Dalamud.Interface.Textures.TextureWraps.Internal;
 using Dalamud.Plugin.Internal.Types;
 using Dalamud.Storage.Assets;
 using Dalamud.Utility;
+
+using Serilog;
 
 namespace Dalamud.Interface.Textures.Internal.SharedImmediateTextures;
 
@@ -25,13 +25,16 @@ internal abstract class SharedImmediateTexture
 
     private readonly Lock reviveLock = new();
     private readonly Lock ownerPluginsLock = new();
-    private readonly List<LocalPlugin> ownerPlugins = [];
+
+    private LocalPlugin[] ownerPlugins = [];
+    private Task? ownerAttribution;
 
     private bool resourceReleased;
     private int refCount;
     private long selfReferenceExpiry;
     private CancellationTokenSource? cancellationTokenSource;
     private NotOwnedTextureWrap? nonOwningWrap;
+    private Action? releaseRenderReference;
 
     /// <summary>Initializes a new instance of the <see cref="SharedImmediateTexture"/> class.</summary>
     /// <param name="sourcePathForDebug">Name of the underlying resource.</param>
@@ -67,8 +70,8 @@ internal abstract class SharedImmediateTexture
     /// <summary>Gets the source path. Debug use only.</summary>
     public string SourcePathForDebug { get; }
 
-    /// <summary>Gets or sets the underlying texture wrap.</summary>
-    public Task<IDalamudTextureWrap>? UnderlyingWrap { get; set; }
+    /// <summary>Gets the underlying texture wrap.</summary>
+    public Task<IDalamudTextureWrap>? UnderlyingWrap { get; private set; }
 
     /// <inheritdoc/>
     public bool IsOpportunistic { get; private set; }
@@ -203,58 +206,41 @@ internal abstract class SharedImmediateTexture
             this.ContentQueried = true;
         }
 
-        if (this.UnderlyingWrap is null)
-            throw new InvalidOperationException("AddRef returned but UnderlyingWrap is null?");
-
         this.IsOpportunistic = false;
         this.LatestRequestedTick = Environment.TickCount64;
-        var uw = this.UnderlyingWrap;
-        if (cancellationToken != default)
-        {
-            while (!uw.IsCompleted)
-            {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    this.Release();
-                    throw new OperationCanceledException(cancellationToken);
-                }
-
-                await Task.WhenAny(uw, Task.Delay(1000000, cancellationToken));
-            }
-        }
-
-        IDalamudTextureWrap dtw;
         try
         {
-            dtw = await uw;
+            var load = this.UnderlyingWrap ?? throw new InvalidOperationException("AddRef returned but UnderlyingWrap is null?");
+
+            // Cancel only this renter's wait. The final reference may need to be released after the last framework tick.
+            var wrap = await load.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return new RefCountableWrappingTextureWrap(wrap, this);
         }
         catch
         {
             this.Release();
             throw;
         }
-
-        return new RefCountableWrappingTextureWrap(dtw, this);
     }
 
     /// <summary>Adds a plugin to <see cref="ownerPlugins"/>, in a thread-safe way.</summary>
     /// <param name="plugin">The plugin to add.</param>
     public void AddOwnerPlugin(LocalPlugin plugin)
     {
-        using (this.ownerPluginsLock.EnterScope())
-        {
-            if (!this.ownerPlugins.Contains(plugin))
-            {
-                this.ownerPlugins.Add(plugin);
-                this.UnderlyingWrap?.ContinueWith(
-                    r =>
-                    {
-                        if (r.IsCompletedSuccessfully)
-                            Service<TextureManager>.Get().Blame(r.Result, plugin);
-                    },
-                    default(CancellationToken));
-            }
-        }
+        if (Array.IndexOf(Volatile.Read(ref this.ownerPlugins), plugin) >= 0)
+            return;
+
+        using var scope = this.ownerPluginsLock.EnterScope();
+        var owners = this.ownerPlugins;
+        if (Array.IndexOf(owners, plugin) >= 0)
+            return;
+
+        LocalPlugin[] updated = [.. owners, plugin];
+        Volatile.Write(ref this.ownerPlugins, updated);
+
+        // An active pass picks up appended owners before it exits.
+        if (this.UnderlyingWrap is { } load && this.ownerAttribution is null)
+            this.ownerAttribution = this.AttributeOwnersAsync(load, updated, owners.Length);
     }
 
     /// <inheritdoc/>
@@ -263,38 +249,49 @@ internal abstract class SharedImmediateTexture
     /// <summary>Cleans up this instance of <see cref="SharedImmediateTexture"/>.</summary>
     protected void ClearUnderlyingWrap()
     {
-        _ = this.UnderlyingWrap?.ToContentDisposedTask(true);
-        this.UnderlyingWrap = null;
+        using (this.ownerPluginsLock.EnterScope())
+        {
+            if (this.UnderlyingWrap is { } load)
+                _ = DisposeWhenReadyAsync(load, this.ownerAttribution);
+            this.UnderlyingWrap = null;
+            this.ownerAttribution = null;
+        }
+
+        static async Task DisposeWhenReadyAsync(Task<IDalamudTextureWrap> pending, Task? attribution)
+        {
+            try
+            {
+                // Detach immediately, but let a Blame call already using this wrap finish before disposal.
+                var wrap = await pending.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                try
+                {
+                    if (attribution is not null)
+                        await attribution.ConfigureAwait(false);
+                }
+                finally
+                {
+                    wrap.Dispose();
+                }
+            }
+            catch (Exception)
+            {
+                // As before, the last release observes failed loads and ignores disposal errors.
+            }
+        }
     }
 
     /// <summary>Attempts to restore the reference to this texture.</summary>
     protected void LoadUnderlyingWrap()
     {
-        int addLen;
-        using (this.ownerPluginsLock.EnterScope())
-        {
-            this.UnderlyingWrap = Service<TextureManager>.Get().DynamicPriorityTextureLoader.LoadAsync(
-                this,
-                this.CreateTextureAsync,
-                this.LoadCancellationToken);
+        var load = Service<TextureManager>.Get().DynamicPriorityTextureLoader.LoadAsync(
+            this,
+            this.CreateTextureAsync,
+            this.LoadCancellationToken);
 
-            addLen = this.ownerPlugins.Count;
-        }
-
-        if (addLen == 0)
-            return;
-        this.UnderlyingWrap.ContinueWith(
-            r =>
-            {
-                if (!r.IsCompletedSuccessfully)
-                    return;
-                using (this.ownerPluginsLock.EnterScope())
-                {
-                    foreach (var op in this.ownerPlugins.Take(addLen))
-                        Service<TextureManager>.Get().Blame(r.Result, op);
-                }
-            },
-            default(CancellationToken));
+        using var scope = this.ownerPluginsLock.EnterScope();
+        this.UnderlyingWrap = load;
+        if (this.ownerPlugins.Length != 0)
+            this.ownerAttribution = this.AttributeOwnersAsync(load, this.ownerPlugins, 0);
     }
 
     /// <summary>Creates the texture immediately.</summary>
@@ -304,6 +301,46 @@ internal abstract class SharedImmediateTexture
     /// See <see cref="LoadUnderlyingWrap"/> and note that this function is being used as the callback from
     /// <see cref="DynamicPriorityQueueLoader.LoadAsync{T}"/>.</remarks>
     protected abstract Task<IDalamudTextureWrap> CreateTextureAsync(CancellationToken cancellationToken);
+
+    private async Task AttributeOwnersAsync(Task<IDalamudTextureWrap> load, LocalPlugin[] owners, int index)
+    {
+        // Never run inline under the registration lock or depend on the caller's scheduler.
+        await ((Task)load).ConfigureAwait(ConfigureAwaitOptions.ForceYielding | ConfigureAwaitOptions.SuppressThrowing);
+        if (!load.IsCompletedSuccessfully)
+            return;
+
+        // Serialize tag creation for this load. Registration and detachment can proceed during native calls.
+        while (true)
+        {
+            using (this.ownerPluginsLock.EnterScope())
+            {
+                if (this.UnderlyingWrap != load)
+                    return;
+
+                if (index == owners.Length)
+                {
+                    if (owners == this.ownerPlugins)
+                    {
+                        this.ownerAttribution = null;
+                        return;
+                    }
+
+                    owners = this.ownerPlugins;
+                }
+            }
+
+            try
+            {
+                Service<TextureManager>.GetNullable()?.Blame(load.Result, owners[index]);
+            }
+            catch (Exception error)
+            {
+                Log.Warning(error, "Failed to track the owner of shared texture {Texture}", this.SourcePathForDebug);
+            }
+
+            index++;
+        }
+    }
 
     private IRefCountable.RefCountResult TryAddRef(out int newRefCount)
     {
@@ -370,8 +407,9 @@ internal abstract class SharedImmediateTexture
             if (exp == SelfReferenceExpiryExpired)
                 _ = this.AddRef();
 
-            // Retain the rendering reference until frame retirement.
-            Service<InterfaceManager>.Get().EnqueueDeferredDispose(this);
+            // Only the main thread binds this action. Each lookup still owns a separate rendering reference.
+            this.releaseRenderReference ??= ((IDisposable)this).Dispose;
+            Service<InterfaceManager>.Get().DeferUntilFrameRetired(this.releaseRenderReference);
 
             var uw = this.UnderlyingWrap;
             if (uw?.IsCompletedSuccessfully is true)

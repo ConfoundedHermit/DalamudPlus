@@ -70,5 +70,11 @@ internal class PresetModel
             !this.IsPinned &&
             !this.IsClickThrough &&
             !this.Alpha.HasValue;
+
+        /// <summary>
+        /// Gets or sets a value indicating whether a stored entry may still reference this instance.
+        /// </summary>
+        [JsonIgnore]
+        internal bool MayBeStored { get; set; }
     }
 }

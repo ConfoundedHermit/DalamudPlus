@@ -25,6 +25,12 @@ public partial class FileDialog
 
     private static Dictionary<string, IconColorItem> iconMap;
 
+    /// <summary>Gets a value indicating whether the listing and selection allow confirmation.</summary>
+    internal bool CanConfirm =>
+        this.State == ScanState.Ready &&
+        !string.IsNullOrEmpty(this.fileNameBuffer) &&
+        (!this.flags.HasFlag(ImGuiFileDialogFlags.SelectOnly) || this.selectedFileNames.Count > 0 || this.IsDirectoryMode());
+
     /// <summary>
     /// Draws the dialog.
     /// </summary>
@@ -40,7 +46,8 @@ public partial class FileDialog
         this.isOk = false;
         this.wantsToQuit = false;
 
-        this.ResetEvents();
+        this.UpdateListing();
+        if (!this.visible) return false; // A sort subscriber may have closed or replaced the dialog.
 
         ImGui.SetNextWindowSize(ImGuiHelpers.ScaledVector2(800, 500), ImGuiCond.FirstUseEver);
 
@@ -62,26 +69,6 @@ public partial class FileDialog
         }
         else if (windowVisible)
         {
-            if (this.selectedFilter.Empty() && (this.filters.Count > 0))
-            {
-                this.selectedFilter = this.filters[0];
-            }
-
-            if (this.files.Count == 0)
-            {
-                if (!string.IsNullOrEmpty(this.defaultFileName))
-                {
-                    this.SetDefaultFileName();
-                    this.SetSelectedFilterWithExt(this.defaultExtension);
-                }
-                else if (this.IsDirectoryMode())
-                {
-                    this.SetDefaultFileName();
-                }
-
-                this.ScanDir(this.currentPath);
-            }
-
             this.DrawHeader();
             this.DrawContent();
             res = this.DrawFooter();
@@ -97,7 +84,11 @@ public partial class FileDialog
             ImGui.End();
         }
 
-        return wasClosed || this.ConfirmOrOpenOverWriteFileDialogIfNeeded(res);
+        if (!wasClosed && !this.ConfirmOrOpenOverWriteFileDialogIfNeeded(res))
+            return false;
+
+        this.Hide();
+        return true;
     }
 
     private static float Scaled(float value)
@@ -160,7 +151,7 @@ public partial class FileDialog
 
         ImGui.SameLine();
 
-        if (this.pathDecomposition.Count > 0)
+        if (this.pathInputActivated || this.pathDecomposition.Count > 0)
         {
             if (this.pathInputActivated)
             {
@@ -185,14 +176,13 @@ public partial class FileDialog
 
                     if (click)
                     {
-                        this.currentPath = ComposeNewPath(this.pathDecomposition.GetRange(0, idx + 1));
-                        this.pathClicked = true;
+                        this.SetPath(Path.Combine(this.pathDecomposition.GetRange(0, idx + 1).ToArray()));
                         break;
                     }
 
                     if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
                     {
-                        this.pathInputBuffer = ComposeNewPath(this.pathDecomposition.GetRange(0, idx + 1));
+                        this.pathInputBuffer = Path.Combine(this.pathDecomposition.GetRange(0, idx + 1).ToArray());
                         this.pathInputActivated = true;
                         break;
                     }
@@ -235,7 +225,7 @@ public partial class FileDialog
 
     private void DrawDirectoryCreation()
     {
-        if (this.flags.HasFlag(ImGuiFileDialogFlags.DisableCreateDirectoryButton)) return;
+        if (this.State != ScanState.Ready || this.flags.HasFlag(ImGuiFileDialogFlags.DisableCreateDirectoryButton)) return;
 
         ImGui.PushFont(InterfaceManager.IconFont);
         if (ImGui.Button(FontAwesomeIcon.FolderPlus.ToIconString()) && !this.createDirectoryMode)
@@ -320,7 +310,7 @@ public partial class FileDialog
             {
                 ImGui.PushID(idx++);
                 ImGui.SetCursorPosX(Scaled(25));
-                if (ImGui.Selectable(qa.Text, qa.Text == this.selectedSideBar) && qa.CheckExistence())
+                if (ImGui.Selectable(qa.Text, qa.Text == this.selectedSideBar))
                 {
                     this.SetPath(qa.Location);
                     this.selectedSideBar = qa.Text;
@@ -347,8 +337,29 @@ public partial class FileDialog
             return;
         }
 
+        // Loading and recovery controls must remain available even if the name column is hidden.
+        if (this.State == ScanState.Loading)
+        {
+            ImGui.TextUnformatted("Loading"u8);
+            ImGui.SameLine();
+            ImGui.TextUnformatted(this.destination.Input);
+        }
+        else if (this.State == ScanState.Failed)
+        {
+            ImGui.TextWrapped(this.scanError!);
+            if (ImGui.Button("Retry"u8))
+                this.RetryListing();
+
+            if (this.AcceptedPath != null)
+            {
+                ImGui.SameLine();
+                if (ImGui.Button("Back"u8))
+                    this.SetPath(this.currentPath);
+            }
+        }
+
         const ImGuiTableFlags tableFlags = ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.RowBg | ImGuiTableFlags.Hideable | ImGuiTableFlags.ScrollY | ImGuiTableFlags.NoHostExtendX;
-        if (ImGui.BeginTable("##FileTable"u8, 4, tableFlags, size))
+        if (ImGui.BeginTable("##FileTable"u8, 4, tableFlags, ImGui.GetContentRegionAvail()))
         {
             ImGui.TableSetupScrollFreeze(0, 1);
 
@@ -376,20 +387,18 @@ public partial class FileDialog
                 }
             }
 
-            if (this.filteredFiles.Count > 0)
+            if (this.VisibleFiles.Count > 0)
             {
-                using var scope = this.filesLock.EnterScope();
-
                 var clipper = ImGui.ImGuiListClipper();
 
-                clipper.Begin(this.filteredFiles.Count);
-                while (clipper.Step())
+                clipper.Begin(this.VisibleFiles.Count);
+                while (this.State == ScanState.Ready && clipper.Step())
                 {
                     for (var i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
                     {
                         if (i < 0) continue;
 
-                        var file = this.filteredFiles[i];
+                        var file = this.VisibleFiles[i];
                         var selected = this.selectedFileNames.Contains(file.FileName);
                         var needToBreak = false;
 
@@ -447,8 +456,7 @@ public partial class FileDialog
             {
                 if (ImGui.IsKeyReleased(ImGuiKey.Enter))
                 {
-                    if (Directory.Exists(this.pathInputBuffer)) this.SetPath(this.pathInputBuffer);
-                    this.pathInputActivated = false;
+                    this.SetPath(this.pathInputBuffer);
                 }
 
                 if (ImGui.IsKeyReleased(ImGuiKey.Escape))
@@ -458,11 +466,6 @@ public partial class FileDialog
             }
 
             ImGui.EndTable();
-        }
-
-        if (this.pathClicked)
-        {
-            this.SetPath(this.currentPath);
         }
 
         ImGui.EndChild();
@@ -485,7 +488,7 @@ public partial class FileDialog
             {
                 if (ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left))
                 {
-                    this.pathClicked = this.SelectDirectory(file);
+                    this.SelectDirectory(file.FileName);
                     return true;
                 }
 
@@ -506,33 +509,6 @@ public partial class FileDialog
         }
 
         return false;
-    }
-
-    private bool SelectDirectory(FileStruct file)
-    {
-        var pathClick = false;
-
-        if (file.FileName == "..")
-        {
-            if (this.pathDecomposition.Count > 1)
-            {
-                this.currentPath = ComposeNewPath(this.pathDecomposition.GetRange(0, this.pathDecomposition.Count - 1));
-                pathClick = true;
-            }
-        }
-        else
-        {
-            var newPath = Path.Combine(this.currentPath, file.FileName);
-
-            if (Directory.Exists(newPath))
-            {
-                this.currentPath = newPath;
-            }
-
-            pathClick = true;
-        }
-
-        return pathClick;
     }
 
     private void SelectFileName(FileStruct file)
@@ -575,7 +551,7 @@ public partial class FileDialog
                 var fileNameToSelect = file.FileName;
                 var savedLastSelectedFileName = string.Empty;
 
-                foreach (var f in this.filteredFiles)
+                foreach (var f in this.VisibleFiles)
                 {
                     // select top-to-bottom
                     if (f.FileName == this.lastSelectedFileName)
@@ -653,7 +629,7 @@ public partial class FileDialog
             this.fileNameBuffer = $"{this.selectedFileNames.Count} files Selected";
         }
 
-        this.SelectionChanged(this, this.GetFilePathName());
+        this.SelectionChanged?.Invoke(this, this.GetFilePathName());
         if (setLastSelection)
         {
             this.lastSelectedFileName = name;
@@ -704,31 +680,22 @@ public partial class FileDialog
         if (this.filters.Count > 0)
         {
             ImGui.SameLine();
-            var needToApplyNewFilter = false;
 
             ImGui.SetNextItemWidth(Scaled(150f));
             if (ImGui.BeginCombo("##Filters"u8, this.selectedFilter.Filter, ImGuiComboFlags.None))
             {
-                var idx = 0;
-                foreach (var filter in this.filters)
+                for (var idx = 0; idx < this.filters.Count; idx++)
                 {
+                    var filter = this.filters[idx];
                     var selected = filter.Filter == this.selectedFilter.Filter;
-                    ImGui.PushID(idx++);
+                    ImGui.PushID(idx);
                     if (ImGui.Selectable(filter.Filter, selected))
-                    {
-                        this.selectedFilter = filter;
-                        needToApplyNewFilter = true;
-                    }
+                        this.SetFilter(idx);
 
                     ImGui.PopID();
                 }
 
                 ImGui.EndCombo();
-            }
-
-            if (needToApplyNewFilter)
-            {
-                this.SetPath(this.currentPath);
             }
         }
 
@@ -736,7 +703,7 @@ public partial class FileDialog
 
         ImGui.SameLine();
 
-        var disableOk = string.IsNullOrEmpty(this.fileNameBuffer) || (selectOnly && !this.IsItemSelected());
+        var disableOk = !this.CanConfirm;
         if (disableOk) ImGui.PushStyleVar(ImGuiStyleVar.Alpha, 0.5f);
 
         if (ImGui.Button("Ok"u8) && !disableOk)
@@ -757,19 +724,12 @@ public partial class FileDialog
 
         this.footerHeight = ImGui.GetCursorPosY() - posY;
 
-        if (this.wantsToQuit && this.isOk)
+        if (this.wantsToQuit && this.isOk && this.CanConfirm)
         {
             res = true;
         }
 
         return res;
-    }
-
-    private bool IsItemSelected()
-    {
-        if (this.selectedFileNames.Count > 0) return true;
-        if (this.IsDirectoryMode()) return true; // current directory
-        return false;
     }
 
     private bool ConfirmOrOpenOverWriteFileDialogIfNeeded(bool lastAction)

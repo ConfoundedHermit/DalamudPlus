@@ -474,12 +474,12 @@ public partial class SecondaryViewportPresentationTests
     [InlineData(1, 2)]
     [InlineData(15, 1)]
     [InlineData(16, 16)]
-    public void SmoothMotionReplaysOneShotCallbackPixelsOnFreshBackBuffers(int viewportCount, int scissorCount)
+    public void CaptureReplaysOneShotCallbackPixelsOnFreshBackBuffers(int viewportCount, int scissorCount)
     {
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", true);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", true);
             using var pipeline = fixture.BindPipelineState(viewportCount, scissorCount);
             var calls = 0;
             var thread = 0;
@@ -528,7 +528,7 @@ public partial class SecondaryViewportPresentationTests
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", true);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", true);
             using var pipeline = fixture.BindPipelineState();
             pipeline.BindOutputs(bindTarget: true, bindUav: false);
             pipeline.AssertRestored(expectUav: false);
@@ -554,12 +554,116 @@ public partial class SecondaryViewportPresentationTests
     }
 
     [Fact]
+    public void BlurScissorRoundsTheFringeOutwardAndClampsToTheTarget()
+    {
+        var full = new RECT(0, 0, 121, 81);
+        var panel = new Vector4(10.25f, 12.25f, 30.75f, 32.75f);
+        var scissor = Dx11Renderer.GetBlurScissor(panel, 5, full);
+        Assert.Equal(new RECT(9, 11, 32, 34), scissor);
+        Assert.Equal(529, (scissor.right - scissor.left) * (scissor.bottom - scissor.top));
+        Assert.Equal(new RECT(0, 0, 1, 1), Dx11Renderer.GetBlurScissor(new(-3, -2, 0.5f, 0.5f), 0, full));
+        Assert.Equal(new RECT(120, 80, 121, 81), Dx11Renderer.GetBlurScissor(new(120.5f, 80.5f, 132, 97), 0, full));
+        Assert.Equal(new RECT(121, 0, 121, 81), Dx11Renderer.GetBlurScissor(new(130, -10, 160, 90), 0, full));
+        Assert.Equal(full, Dx11Renderer.GetBlurScissor(new(float.NaN, 0, 40, 50), 0, full));
+        Assert.Equal(full, Dx11Renderer.GetBlurScissor(new(0, 0, float.PositiveInfinity, 50), 0, full));
+        Assert.Equal(full, Dx11Renderer.GetBlurScissor(new(-float.MaxValue, 0, 40, 50), 0, full));
+        Assert.Equal(full, Dx11Renderer.GetBlurScissor(panel, float.NaN, full));
+    }
+
+    [Fact]
+    public void BlurRegionsKeepSeparateWritesToSharedTargetsAtOddSizes()
+    {
+        var full = new RECT(0, 0, 1921, 1081);
+        var composite = new RECT(129, 87, 553, 302);
+        var regions = Dx11Renderer.GetBlurRegions(full, composite, 1.5f, BlurTarget(full));
+
+        Assert.Equal(new RECT(66, 18, 622, 366), regions.Source);
+        Assert.Equal(new RECT(34, 10, 310, 182), regions.DownHalf);
+        Assert.Equal(new RECT(18, 6, 154, 90), regions.DownQuarter);
+        Assert.Equal(new RECT(10, 4, 76, 44), regions.Eighth);
+        Assert.Equal(new RECT(27, 16, 144, 81), regions.UpQuarter);
+        Assert.Equal(new RECT(61, 40, 280, 155), regions.UpHalf);
+        Assert.Equal(composite, regions.Composite);
+    }
+
+    [Theory]
+    [InlineData(1, 1081, 0, 1040, 1, 1081, 8f)]
+    [InlineData(1921, 7, 0, 0, 32, 7, 0.05f)]
+    [InlineData(601, 561, 249, 251, 272, 274, 8f)]
+    [InlineData(16383, 16384, 16329, 16321, 16383, 16384, 8f)]
+    public void BlurRegionsIncludeBothBilinearNeighborsAtEveryPass(
+        int width, int height, int left, int top, int right, int bottom, float strength)
+    {
+        var full = new RECT(0, 0, width, height);
+        var regions = Dx11Renderer.GetBlurRegions(full, new RECT(left, top, right, bottom), strength, BlurTarget(full));
+        Assert.NotEqual(full, regions.Source);
+        RECT[] writes = [regions.Source, regions.DownHalf, regions.DownQuarter, regions.Eighth, regions.UpQuarter, regions.UpHalf, regions.Composite];
+        int[] scales = [1, 2, 4, 8, 4, 2, 1];
+        double[] taps = [0.5, 1, 2, 8, 4, 2];
+        for (var i = 0; i < taps.Length; i++)
+        {
+            var input = writes[i];
+            var output = writes[i + 1];
+            CheckAxis(width, input.left, input.right, output.left, output.right, i);
+            CheckAxis(height, input.top, input.bottom, output.top, output.bottom, i);
+        }
+
+        void CheckAxis(int size, int start, int end, int first, int limit, int pass)
+        {
+            var inputSize = Math.Max(1, size / scales[pass]);
+            var outputSize = Math.Max(1, size / scales[pass + 1]);
+            Assert.InRange(start, 0, inputSize - 1);
+            Assert.InRange(end, start + 1, inputSize);
+            // The outermost taps at opposite ends of the draw bound all intermediate samples.
+            var radius = taps[pass] * (1 + strength) / size;
+            var low = ((first + 0.5) / outputSize) - radius;
+            var high = ((limit - 0.5) / outputSize) + radius;
+            Assert.InRange(Math.Max(0, (int)Math.Floor((low * inputSize) - 0.5)), start, end - 1);
+            Assert.InRange(Math.Min(inputSize - 1, (int)Math.Floor((high * inputSize) - 0.5) + 1), start, end - 1);
+        }
+    }
+
+    [Fact]
+    public void BlurRegionsFallBackTogetherAndKeepTheCompositeScissor()
+    {
+        var full = new RECT(0, 0, 160, 100);
+        var target = BlurTarget(full);
+        var small = new RECT(9, 11, 32, 34);
+        Assert.NotEqual(full, Dx11Renderer.GetBlurRegions(full, small, 1.5f, target).Source);
+        Check(target, new RECT(65, 40, 90, 58)); // The taps expand this small mask to nearly the whole scene.
+        Check(target, new RECT(160, 0, 160, 100));
+        Check(target, full);
+        Check(target, small, float.NaN);
+        Check(target, small, float.PositiveInfinity);
+        Check(target, small, -1);
+        Check(target, small, float.MaxValue);
+        Check(target with { Width = 159 }, small);
+        Check(target with { Height = 101 }, small);
+        Check(target with { ArraySize = 2 }, small);
+        Check(target with { MipLevels = 2 }, small);
+        Check(target with { SampleDesc = new(4, 0) }, small);
+        Check(target with { Format = DXGI_FORMAT.DXGI_FORMAT_UNKNOWN }, small);
+
+        void Check(D3D11_TEXTURE2D_DESC desc, RECT composite, float strength = 1.5f)
+        {
+            var regions = Dx11Renderer.GetBlurRegions(full, composite, strength, desc);
+            Assert.Equal(full, regions.Source);
+            Assert.Equal(new RECT(0, 0, 80, 50), regions.DownHalf);
+            Assert.Equal(new RECT(0, 0, 40, 25), regions.DownQuarter);
+            Assert.Equal(new RECT(0, 0, 20, 12), regions.Eighth);
+            Assert.Equal(regions.DownQuarter, regions.UpQuarter);
+            Assert.Equal(regions.DownHalf, regions.UpHalf);
+            Assert.Equal(composite, regions.Composite);
+        }
+    }
+
+    [Fact]
     public void SmoothMotionBlursTheCurrentSceneBetweenCallbackLayers()
     {
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", true);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", true);
             using var pipeline = fixture.BindPipelineState();
             var calls = 0;
             DrawCallback draw = (_, _) => fixture.ClearBoundTarget(
@@ -614,7 +718,7 @@ public partial class SecondaryViewportPresentationTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void CallbacksRemainDirectWithoutNvPresentOrIfLayerAllocationFails(bool failAllocation)
+    public void CallbacksRemainDirectByDefaultOrIfLayerAllocationFails(bool failAllocation)
     {
         RunOnOwner(() =>
         {
@@ -622,7 +726,7 @@ public partial class SecondaryViewportPresentationTests
             if (failAllocation)
             {
                 // A positive subpixel viewport reaches capture but cannot produce a nonzero texture width.
-                SetField(fixture.Backend, "enableMultithreadProtection", true);
+                SetField(fixture.Backend, "forceGameThreadCallbackCapture", true);
                 fixture.Backend.NewInputFrame += SetSubpixelWidth;
             }
 
@@ -701,7 +805,7 @@ public partial class SecondaryViewportPresentationTests
         scope.End(backend.Render(callback));
     }
 
-    private static void RunOnOwner(Action action)
+    internal static void RunOnOwner(Action action)
     {
         ExceptionDispatchInfo? failure = null;
         var owner = new Thread(() =>
@@ -742,6 +846,16 @@ public partial class SecondaryViewportPresentationTests
         public void Dispose() => ContainerSource.SetValue(null, this.previousSource);
     }
 
+    private static D3D11_TEXTURE2D_DESC BlurTarget(RECT full) => new()
+    {
+        Width = (uint)full.right,
+        Height = (uint)full.bottom,
+        MipLevels = 1,
+        ArraySize = 1,
+        Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc = new(1, 0),
+    };
+
     private static nint NativeAddress<T>(T value)
         where T : struct => Unsafe.As<T, nint>(ref value);
 
@@ -755,7 +869,7 @@ public partial class SecondaryViewportPresentationTests
     private static T ComMethod<T>(nint instance, int slot)
         where T : Delegate => Marshal.GetDelegateForFunctionPointer<T>(Marshal.ReadIntPtr(Marshal.ReadIntPtr(instance), slot * nint.Size));
 
-    private static Action<object, nint> PointerWriter(Type type, string name)
+    internal static Action<object, nint> PointerWriter(Type type, string name)
     {
         var adapter = new DynamicMethod("WritePresentationTest" + name, typeof(void), [typeof(object), typeof(nint)], typeof(SecondaryViewportPresentationTests), true);
         var il = adapter.GetILGenerator();
@@ -802,7 +916,7 @@ public partial class SecondaryViewportPresentationTests
         private readonly nint swapChain;
         private readonly bool comInitialized;
 
-        public BackendFixture(TestWindow? borrowedWindow = null)
+        public BackendFixture(TestWindow? borrowedWindow = null, Action<ImFontAtlasPtr>? configureFonts = null, Vector2? secondarySize = null)
         {
             stage = "loading native bindings";
             PrepareNativeLibraries();
@@ -826,6 +940,7 @@ public partial class SecondaryViewportPresentationTests
             ImGuizmo.SetImGuiContext(guiContext);
             ImGui.GetIO().ConfigFlags |= ImGuiConfigFlags.ViewportsEnable;
             ImGui.GetIO().BackendFlags |= ImGuiBackendFlags.PlatformHasViewports | ImGuiBackendFlags.RendererHasViewports;
+            configureFonts?.Invoke(ImGui.GetIO().Fonts);
             ImGui.GetIO().Fonts.Build();
             var rendererConstructor = typeof(Dx11Renderer).GetConstructors()[0];
             var adapter = new DynamicMethod("CreatePresentationTestRenderer", typeof(Dx11Renderer), [typeof(nint), typeof(nint), typeof(nint)], typeof(SecondaryViewportPresentationTests), true);
@@ -882,7 +997,7 @@ public partial class SecondaryViewportPresentationTests
             {
                 stage = "building UI";
                 ImGui.SetNextWindowPos(new Vector2(350, 100), ImGuiCond.Always);
-                ImGui.SetNextWindowSize(new Vector2(120, 80), ImGuiCond.Always);
+                ImGui.SetNextWindowSize(secondarySize ?? new Vector2(120, 80), ImGuiCond.Always);
                 ImGui.Begin("Secondary presentation regression", ImGuiWindowFlags.NoSavedSettings);
                 ImGui.TextUnformatted("Secondary");
                 ImGui.End();
@@ -981,9 +1096,12 @@ public partial class SecondaryViewportPresentationTests
 
         public sealed class TestWindow : IDisposable
         {
-            public TestWindow()
+            public TestWindow(bool borderless = false)
             {
-                this.Handle = CreateWindowExW(0, "STATIC", "Dalamud presentation regression", 0, 0, 0, 160, 100, 0, 0, 0, 0);
+                // WindowFromPoint skips static text controls. Use a borderless popup for the desktop color check.
+                const uint popup = 0x80000000u;
+                this.Handle = CreateWindowExW(
+                    0, borderless ? "BUTTON" : "STATIC", "Dalamud presentation regression", borderless ? popup : 0, 0, 0, 160, 100, 0, 0, 0, 0);
                 Assert.NotEqual(nint.Zero, this.Handle);
             }
 
@@ -1006,13 +1124,13 @@ public partial class SecondaryViewportPresentationTests
         }
 
         [DllImport("d3d11.dll")]
-        private static extern int D3D11CreateDeviceAndSwapChain(nint adapter, int driverType, nint software, uint flags, nint featureLevels, uint featureLevelCount, uint version, ref DXGI_SWAP_CHAIN_DESC desc, out nint swapChain, out nint device, out D3D_FEATURE_LEVEL featureLevel, out nint context);
+        internal static extern int D3D11CreateDeviceAndSwapChain(nint adapter, int driverType, nint software, uint flags, nint featureLevels, uint featureLevelCount, uint version, ref DXGI_SWAP_CHAIN_DESC desc, out nint swapChain, out nint device, out D3D_FEATURE_LEVEL featureLevel, out nint context);
 
         [DllImport("ole32.dll")]
-        private static extern int CoInitializeEx(nint reserved, uint flags);
+        internal static extern int CoInitializeEx(nint reserved, uint flags);
 
         [DllImport("ole32.dll")]
-        private static extern void CoUninitialize();
+        internal static extern void CoUninitialize();
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern nint CreateWindowExW(uint exStyle, string className, string title, uint style, int x, int y, int width, int height, nint parent, nint menu, nint instance, nint parameter);
@@ -1111,6 +1229,15 @@ public partial class SecondaryViewportPresentationTests
 
         public void SetScissorRects(params RECT[] rects) =>
             ComMethod<SetScissors>(this.context, 45)(this.context, (uint)rects.Length, rects);
+
+        public RECT GetSingleScissor()
+        {
+            Span<RECT> rects = stackalloc RECT[D3D11.D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+            var count = (uint)rects.Length;
+            ComMethod<GetScissors>(this.context, 96)(this.context, ref count, ref rects[0]);
+            Assert.Equal(1u, count);
+            return rects[0];
+        }
 
         public void BindOutputs(bool bindTarget, bool bindUav)
         {

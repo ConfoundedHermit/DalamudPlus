@@ -44,6 +44,12 @@ internal interface IImGuiBackend : IDisposable
     /// <summary>Gets a value indicating whether the backend confirmed permanent loss of its rendering device.</summary>
     bool IsDeviceLost => false;
 
+    /// <summary>Gets a value indicating whether a replacement target requires a different renderer device.</summary>
+    bool IsTargetIncompatible => false;
+
+    /// <summary>Gets a value indicating whether this backend can only release resources and settle pending work.</summary>
+    bool IsRenderingTerminated => this.IsDeviceLost || this.IsTargetIncompatible;
+
     /// <summary>Builds the ImGui frame, captures the main snapshot, and draws and presents secondary windows.</summary>
     /// <remarks>
     /// Call on the game thread before the native presentation handoff. A resize can skip the step.
@@ -56,25 +62,6 @@ internal interface IImGuiBackend : IDisposable
     /// <param name="probe">The kernel Present timing probe.</param>
     /// <returns>Whether the step published a snapshot or was suspended by resize or device loss.</returns>
     FrameTimingOutcome Step(FrameTimingProbe probe);
-
-    /// <summary>Renders the latest main snapshot.</summary>
-    /// <remarks>
-    /// May run repeatedly on presentation threads without invoking <see cref="BuildUi"/>. Skips rendering during resize
-    /// and until a complete capture built after that resize is available.
-    /// </remarks>
-    void Render();
-
-    /// <inheritdoc cref="Render()"/>
-    /// <param name="probe">The presentation callback timing probe.</param>
-    /// <returns>
-    /// The replay outcome. The default implementation reports <see cref="FrameTimingOutcome.Completed"/>
-    /// when <see cref="Render()"/> returns normally.
-    /// </returns>
-    FrameTimingOutcome Render(FrameTimingProbe probe)
-    {
-        this.Render();
-        return FrameTimingOutcome.Completed;
-    }
 
     /// <summary>Reads a viewport's back buffer while excluding renderer mutations and swap-chain reallocation.</summary>
     /// <remarks>
@@ -118,12 +105,6 @@ internal interface IImGuiBackend : IDisposable
     /// <param name="cursorHandle">The cursor.</param>
     /// <returns>Whether it is the case.</returns>
     bool IsImGuiCursor(nint cursorHandle);
-
-    /// <summary>Determines if this instance of <see cref="IImGuiBackend"/> is rendering to
-    /// <paramref name="targetHandle"/>. </summary>
-    /// <param name="targetHandle">The present target handle.</param>
-    /// <returns>Whether it is the case.</returns>
-    bool IsAttachedToPresentationTarget(nint targetHandle);
 
     /// <summary>Determines if the main viewport is full screen. </summary>
     /// <returns>Whether it is the case.</returns>

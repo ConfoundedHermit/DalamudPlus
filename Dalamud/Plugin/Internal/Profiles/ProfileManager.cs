@@ -8,8 +8,10 @@ using System.Threading.Tasks;
 using CheapLoc;
 
 using Dalamud.Configuration.Internal;
+using Dalamud.Game;
 using Dalamud.Game.Player;
 using Dalamud.Logging.Internal;
+using Dalamud.Plugin.Internal.Types;
 using Dalamud.Utility;
 
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
@@ -28,7 +30,7 @@ internal partial class ProfileManager : IServiceType
     private readonly List<Profile> profiles = [];
     private readonly Lock profilesLock = new();
 
-    private volatile bool isBusy = false;
+    private object? activeApply;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ProfileManager"/> class.
@@ -62,7 +64,10 @@ internal partial class ProfileManager : IServiceType
     /// <summary>
     /// Gets a value indicating whether the profile manager is busy enabling/disabling plugins.
     /// </summary>
-    public bool IsBusy => this.isBusy;
+    public bool IsBusy => Volatile.Read(ref this.activeApply) != null;
+
+    /// <summary>Gets a value indicating whether a bulk removal holds the profile manager's reservation.</summary>
+    internal bool IsRemovingFromProfiles => Volatile.Read(ref this.activeApply) is ProfileRemoval;
 
     /// <summary>
     /// Get a disposable that will lock the profile list while it is not disposed.
@@ -84,7 +89,7 @@ internal partial class ProfileManager : IServiceType
         var want = false;
         var wasInAnyProfile = false;
 
-        var currentCharacterContentId = FindApplicableContentIdFromGameState() ?? 0;
+        var currentCharacterContentId = this.FindApplicableContentIdFromGameState() ?? 0;
 
         using (this.profilesLock.EnterScope())
         {
@@ -150,7 +155,8 @@ internal partial class ProfileManager : IServiceType
         this.config.QueueSave();
 
         var profile = new Profile(this, model, false, false);
-        this.profiles.Add(profile);
+        using (this.profilesLock.EnterScope())
+            this.profiles.Add(profile);
 
         return profile;
     }
@@ -209,7 +215,8 @@ internal partial class ProfileManager : IServiceType
         this.config.QueueSave();
 
         var profile = new Profile(this, newModel, false, false);
-        this.profiles.Add(profile);
+        using (this.profilesLock.EnterScope())
+            this.profiles.Add(profile);
 
         return profile;
     }
@@ -219,72 +226,24 @@ internal partial class ProfileManager : IServiceType
     /// This will block until all plugins have been loaded/reloaded.
     /// </summary>
     /// <param name="reason">The reason for why we are applying states.</param>
+    /// <param name="edit">Optional profile edit to perform under the same reservation as its apply.</param>
     /// <returns>A <see cref="Task"/> representing the asynchronous operation.</returns>
-    public async Task ApplyAllWantStatesAsync(string reason)
+    public async Task ApplyAllWantStatesAsync(string reason, Func<Task>? edit = null)
     {
-        if (this.isBusy)
-            throw new Exception("Already busy, this must not run in parallel. Check before starting another apply!");
+        if (Interlocked.CompareExchange(ref this.activeApply, this, null) != null)
+            throw new InvalidOperationException("Already busy, this must not run in parallel. Check before starting another apply!");
 
-        var currentCharacterContentId = FindApplicableContentIdFromGameState();
-
-        this.isBusy = true;
-        Log.Information("Getting want states... (reason={Reason}, cid={ContentId})", reason, currentCharacterContentId);
-
-        List<ProfilePluginEntry> wantActive;
-        using (this.profilesLock.EnterScope())
-        {
-            wantActive = this.profiles
-                             .Where(x => x.IsEnabled && x.CheckWantsActiveFromGameState(currentCharacterContentId ?? 0))
-                             .SelectMany(profile => profile.Plugins.Where(plugin => profile.WantsPlugin(plugin.WorkingPluginId) == true))
-                             .Distinct().ToList();
-        }
-
-        foreach (var profilePluginEntry in wantActive)
-        {
-            Log.Information("\t=> Want {Name}({WorkingPluginId})", profilePluginEntry.InternalName, profilePluginEntry.WorkingPluginId);
-        }
-
-        Log.Information("Applying want states... (reason={Reason})", reason);
-
-        var tasks = new List<Task>();
-
-        var pm = Service<PluginManager>.Get();
-        foreach (var installedPlugin in pm.InstalledPlugins)
-        {
-            var wantThis = wantActive.Any(x => x.WorkingPluginId == installedPlugin.EffectiveWorkingPluginId);
-            switch (wantThis)
-            {
-                case true when !installedPlugin.IsLoaded:
-                    if (installedPlugin.ApplicableForAutomaticLoads)
-                    {
-                        Log.Information("\t=> Enabling {Name}", installedPlugin.Manifest.InternalName);
-                        tasks.Add(installedPlugin.LoadAsync(PluginLoadReason.Installer));
-                    }
-                    else
-                    {
-                        Log.Warning("\t=> {Name} wanted active, but not applicable", installedPlugin.Manifest.InternalName);
-                    }
-
-                    break;
-                case false when installedPlugin.IsLoaded:
-                    Log.Information("\t=> Disabling {Name}", installedPlugin.Manifest.InternalName);
-                    tasks.Add(installedPlugin.UnloadAsync());
-                    break;
-            }
-        }
-
-        // This is probably not ideal... Might need to rethink the error handling strategy for this.
         try
         {
-            await Task.WhenAll(tasks.ToArray());
-        }
-        catch (Exception e)
-        {
-            Log.Error(e, "Couldn't apply state for one or more plugins");
-        }
+            if (edit != null)
+                await edit();
 
-        Log.Information("Applied! (reason={Reason})", reason);
-        this.isBusy = false;
+            await this.ApplyAllWantStatesAsync(reason, this.FindApplicableContentIdFromGameState());
+        }
+        finally
+        {
+            Volatile.Write(ref this.activeApply, null);
+        }
     }
 
     /// <summary>
@@ -306,8 +265,11 @@ internal partial class ProfileManager : IServiceType
         if (!this.config.SavedProfiles!.Remove(profile.Model))
             throw new Exception("Couldn't remove profile from models");
 
-        if (!this.profiles.Remove(profile))
-            throw new Exception("Couldn't remove runtime profile");
+        using (this.profilesLock.EnterScope())
+        {
+            if (!this.profiles.Remove(profile))
+                throw new Exception("Couldn't remove runtime profile");
+        }
 
         this.config.QueueSave();
     }
@@ -348,8 +310,133 @@ internal partial class ProfileManager : IServiceType
         }
     }
 
-    // Find either the content ID of the currently logged in character, or the content ID of the character that is selected on the lobby screen
-    private static unsafe ulong? FindApplicableContentIdFromGameState()
+    /// <summary>Stops further edits if a pending removal targets the specified instance.</summary>
+    /// <param name="plugin">The plugin being removed or replaced.</param>
+    internal void InvalidateRemoval(LocalPlugin plugin)
+    {
+        if (Volatile.Read(ref this.activeApply) is ProfileRemoval request && ReferenceEquals(request.Plugin, plugin))
+            request.Invalidate();
+    }
+
+    /// <summary>Moves a plugin back to the default profile and applies the resulting states.</summary>
+    /// <param name="request">The installer selection and its original load state.</param>
+    /// <returns>The outcome of editing and applying the profiles.</returns>
+    internal async Task<ProfileRemoval.Result> RemoveFromAllProfilesAsync(ProfileRemoval request)
+    {
+        if (Interlocked.CompareExchange(ref this.activeApply, request, null) != null)
+            return ProfileRemoval.Result.Busy;
+
+        var failure = ProfileRemoval.Result.EditFailed;
+        try
+        {
+            // Even an edit that completes synchronously must run outside Draw.
+            await Task.Run(async () =>
+            {
+                if (!request.IsCurrent(Service<PluginManager>.Get().InstalledPlugins))
+                    throw new InvalidOperationException("The selected plugin is no longer installed.");
+
+                await this.DefaultProfile.AddOrUpdateAsync(request.Id, request.InternalName, request.IsLoaded, apply: false, removal: request);
+                failure = ProfileRemoval.Result.Partial;
+
+                Profile[] current;
+                using (this.profilesLock.EnterScope())
+                    current = this.profiles.ToArray();
+
+                foreach (var profile in current)
+                {
+                    if (!profile.IsDefaultProfile)
+                        await profile.RemoveAsync(request.Id, apply: false, removal: request);
+                }
+
+                failure = ProfileRemoval.Result.ApplyFailed;
+                var contentId = await Service<Framework>.Get().Run(this.FindApplicableContentIdFromGameState).ConfigureAwait(false);
+                await this.ApplyAllWantStatesAsync("Remove from profile", contentId, request);
+            }).ConfigureAwait(false);
+            return ProfileRemoval.Result.Success;
+        }
+        catch (Exception ex)
+        {
+            // The installer may have closed or been disposed before we got here.
+            Log.Error(ex, "Removing {Plugin} ({Id}) from collections failed: {Failure}", request.InternalName, request.Id, failure);
+            return failure;
+        }
+        finally
+        {
+            Volatile.Write(ref this.activeApply, null);
+        }
+    }
+
+    /// <summary>Loads and unloads plugins according to the profiles active for the selected character.</summary>
+    /// <param name="reason">The reason to record in the log.</param>
+    /// <param name="currentCharacterContentId">The character's content ID, or null if unavailable.</param>
+    /// <param name="removal">The optional removal to validate before changing plugin states.</param>
+    /// <returns>A task that completes after the plugin operations finish.</returns>
+    protected virtual async Task ApplyAllWantStatesAsync(string reason, ulong? currentCharacterContentId, ProfileRemoval? removal = null)
+    {
+        Log.Information("Getting want states... (reason={Reason}, cid={ContentId})", reason, currentCharacterContentId);
+
+        List<ProfilePluginEntry> wantActive;
+        using (this.profilesLock.EnterScope())
+        {
+            wantActive = this.profiles
+                             .Where(x => x.IsEnabled && x.CheckWantsActiveFromGameState(currentCharacterContentId ?? 0))
+                             .SelectMany(profile => profile.Plugins.Where(plugin => profile.WantsPlugin(plugin.WorkingPluginId) == true))
+                             .Distinct().ToList();
+        }
+
+        foreach (var profilePluginEntry in wantActive)
+        {
+            Log.Information("\t=> Want {Name}({WorkingPluginId})", profilePluginEntry.InternalName, profilePluginEntry.WorkingPluginId);
+        }
+
+        Log.Information("Applying want states... (reason={Reason})", reason);
+
+        var tasks = new List<Task>();
+
+        var installed = Service<PluginManager>.Get().InstalledPlugins;
+        if (removal != null && !removal.IsCurrent(installed))
+            throw new InvalidOperationException("The selected plugin was replaced before applying collections.");
+
+        foreach (var installedPlugin in installed)
+        {
+            var wantThis = wantActive.Any(x => x.WorkingPluginId == installedPlugin.EffectiveWorkingPluginId);
+            switch (wantThis)
+            {
+                case true when !installedPlugin.IsLoaded:
+                    if (installedPlugin.ApplicableForAutomaticLoads)
+                    {
+                        Log.Information("\t=> Enabling {Name}", installedPlugin.Manifest.InternalName);
+                        tasks.Add(installedPlugin.LoadAsync(PluginLoadReason.Installer));
+                    }
+                    else
+                    {
+                        Log.Warning("\t=> {Name} wanted active, but not applicable", installedPlugin.Manifest.InternalName);
+                    }
+
+                    break;
+                case false when installedPlugin.IsLoaded:
+                    Log.Information("\t=> Disabling {Name}", installedPlugin.Manifest.InternalName);
+                    tasks.Add(installedPlugin.UnloadAsync());
+                    break;
+            }
+        }
+
+        // This is probably not ideal... Might need to rethink the error handling strategy for this.
+        try
+        {
+            await Task.WhenAll(tasks.ToArray());
+        }
+        catch (Exception e)
+        {
+            Log.Error(e, "Couldn't apply state for one or more plugins");
+        }
+
+        Log.Information("Applied! (reason={Reason})", reason);
+    }
+
+    /// <summary>Finds the logged-in character or the character selected in the lobby.</summary>
+    /// <returns>The character's content ID, or null if unavailable.</returns>
+    protected virtual unsafe ulong? FindApplicableContentIdFromGameState()
     {
         var cid = Service<PlayerState>.GetNullable()?.ContentId;
 

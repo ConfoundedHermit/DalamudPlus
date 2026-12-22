@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -6,6 +7,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Configuration.Internal;
@@ -15,6 +17,7 @@ using Dalamud.Plugin.Internal;
 using Dalamud.Plugin.Internal.Types;
 using Dalamud.Plugin.Internal.Types.Manifest;
 using Dalamud.Plugin.Services;
+using Dalamud.Utility;
 using Dalamud.Utility.Timing;
 
 using Xunit;
@@ -29,6 +32,56 @@ public sealed class FrameTimingPluginTests : IDisposable
     private static readonly FrameTimingRecorder Recorder = FrameTimingRecorder.Instance;
     private readonly bool previousDrawStats = UiBuilder.DoStats;
     private readonly bool previousUpdateStats = Framework.StatsEnabled;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OpenHandlersKeepTheirSnapshotAndContinueAfterFailure(bool detail)
+    {
+        UiBuilder.DoStats = false;
+        var (ui, draw) = CreateBuilder(new("Main"));
+        var (other, _) = CreateBuilder(new("Config"));
+        var calls = new List<string>();
+        Action later = () => calls.Add("later");
+        ui.Draw += ui.OpenMain;
+        ui.OpenMainUi += () =>
+        {
+            calls.Add("first");
+            ui.OpenMainUi -= later;
+            other.OpenConfig();
+            throw new InvalidOperationException("open");
+        };
+        ui.OpenMainUi += later;
+        other.OpenConfigUi += () => calls.Add("config");
+        if (detail)
+            Start();
+
+        draw();
+        Assert.Equal(["first", "config", "later"], calls);
+        if (!detail)
+            return;
+
+        var frozen = Stop();
+        var dispatch = Assert.Single(frozen.Details!.Records, r => r.Phase == DetailPhase.PluginDraw);
+        var handler = Assert.Single(frozen.Details.Records, r => r.Phase == DetailPhase.PluginDrawHandler);
+        Assert.Equal(2, frozen.Details.Records.Length);
+        Assert.Equal(DetailResult.Completed, handler.Result);
+        var callbacks = frozen.SlowCallbacks!.Records;
+        var main = callbacks.Where(r => r.Phase == CallbackPhase.OpenMain).OrderBy(r => r.Ordinal).ToArray();
+        Assert.Equal([0, 1], main.Select(r => r.Ordinal));
+        Assert.Equal([DetailResult.Failed, DetailResult.Completed], main.Select(r => r.Result));
+        Assert.All(main, r =>
+        {
+            Assert.Equal(ui.TimingOwner.Identity, r.Owner);
+            Assert.Equal(handler.Id, r.ParentId);
+            Assert.Equal(dispatch.Id, r.RootId);
+        });
+        var config = Assert.Single(callbacks, r => r.Phase == CallbackPhase.OpenConfig);
+        Assert.Equal(other.TimingOwner.Identity, config.Owner);
+        Assert.Equal(main[0].Id, config.ParentId);
+        Assert.Equal(0, config.Ordinal);
+        Assert.Equal(DetailResult.Completed, config.Result);
+    }
 
     [Theory]
     [InlineData(false, false)]
@@ -79,7 +132,8 @@ public sealed class FrameTimingPluginTests : IDisposable
             if (!detail)
                 return;
 
-            var evidence = Stop().Details!;
+            var frozen = Stop();
+            var evidence = frozen.Details!;
             var owner = Assert.Single(evidence.Owners);
             Assert.Equal(ui.TimingOwner.Identity, owner);
             var dispatches = evidence.Records.Where(r => r.Phase == DetailPhase.PluginDraw).OrderBy(r => r.Id).ToArray();
@@ -95,6 +149,11 @@ public sealed class FrameTimingPluginTests : IDisposable
             Assert.InRange(start, handlers[^2].StartTick, handlers[^2].EndTick);
             Assert.InRange(end, start, handlers[^2].EndTick);
             Assert.Equal(DetailResult.Failed, handlers[^1].Result);
+            var retained = frozen.SlowCallbacks!.Records;
+            Assert.Equal(DetailResult.Failed, Assert.Single(retained, r => r.Id == dispatches[3].Id).Result);
+            Assert.Equal(DetailResult.Failed, Assert.Single(retained, r => r.Id == handlers[^1].Id).Result);
+            var lateCall = Assert.Single(retained, r => r.Id == handlers[^2].Id);
+            Assert.Equal((handlers[^2].StartTick, handlers[^2].EndTick), (lateCall.StartTick, lateCall.EndTick));
         }
         finally
         {
@@ -141,7 +200,8 @@ public sealed class FrameTimingPluginTests : IDisposable
         if (!detail)
             return;
 
-        var evidence = Stop().Details!;
+        var frozen = Stop();
+        var evidence = frozen.Details!;
         Assert.Equal(ui.TimingOwner.Identity, Assert.Single(evidence.Owners));
         var dispatch = Assert.Single(evidence.Records, r => r.Phase == DetailPhase.PluginDraw);
         var core = Assert.Single(evidence.Records, r => r.Phase == DetailPhase.FrameworkUpdateHandler);
@@ -152,6 +212,66 @@ public sealed class FrameTimingPluginTests : IDisposable
         Assert.All(updates, r => Assert.Equal(dispatch.Owner, r.Owner));
         Assert.InRange(start, updates[0].StartTick, updates[0].EndTick);
         Assert.InRange(end, start, updates[0].EndTick);
+        var retained = frozen.SlowCallbacks!.Records.Where(r => r.Phase == CallbackPhase.PluginUpdateHandler).OrderBy(r => r.Id);
+        Assert.Equal(updates.Select(r => (r.Id, r.Ordinal, r.Result)), retained.Select(r => (r.Id, r.Ordinal, r.Result)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TickSeparatesConfigurationAndSchedulerFromPluginUpdates(bool failConfiguration)
+    {
+        Framework.StatsEnabled = false;
+        var (framework, scoped) = CreateFramework(new("Fixture"));
+        var scheduler = new ThreadBoundTaskScheduler();
+        Set(framework, "frameworkThreadTaskScheduler", scheduler);
+        Set(framework, "updateStopwatch", new Stopwatch());
+        Set(framework, "tickDelayedTaskCompletionSources", new ConcurrentDictionary<TaskCompletionSource, (ulong, CancellationToken)>());
+        if (failConfiguration)
+        {
+            // There is no configuration path in this fixture. A queued save fails before starting I/O.
+            var configuration = (DalamudConfiguration)typeof(Framework).GetField("configuration", PrivateInstance)!.GetValue(framework)!;
+            configuration.QueueSave();
+        }
+
+        long scheduledAt = 0;
+        var scheduled = new Task(() => scheduledAt = Stopwatch.GetTimestamp(), TestContext.Current.CancellationToken);
+        scheduled.Start(scheduler);
+        var ranBeforeUpdate = false;
+        framework.DispatchUpdateEvents = true;
+        framework.Update += typeof(FrameworkPluginScoped).GetMethod("OnUpdateForward", PrivateInstance)!
+            .CreateDelegate<IFramework.OnUpdateDelegate>(scoped);
+        scoped.Update += _ => ranBeforeUpdate = scheduled.IsCompletedSuccessfully;
+        var tick = typeof(Framework).GetMethod("RunFrameworkTick", PrivateInstance)!.CreateDelegate<Action>(framework);
+        Start();
+        await Task.Factory.StartNew(() =>
+        {
+            var probe = Recorder.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _);
+            using var update = new FrameTimingSpanScope(probe);
+            using var managed = new FrameTimingSpanScope(probe.Begin(FrameTimingSpan.FrameworkManagedTick));
+            tick();
+            managed.End();
+            update.End();
+        }, TestContext.Current.CancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default).WaitAsync(Limit, CancellationToken.None);
+
+        Assert.True(ranBeforeUpdate);
+        var frozen = Stop();
+        var parent = Assert.Single(frozen.Details!.Records, r => r.Phase == DetailPhase.FrameworkManagedTick);
+        var root = Assert.Single(frozen.Details.Records, r => r.Phase == DetailPhase.FrameworkUpdate);
+        var callbacks = frozen.SlowCallbacks!.Records;
+        var config = Assert.Single(callbacks, r => r.Phase == CallbackPhase.Configuration);
+        var run = Assert.Single(callbacks, r => r.Phase == CallbackPhase.Scheduler);
+        var handler = Assert.Single(callbacks, r => r.Phase == CallbackPhase.PluginUpdateHandler);
+        Assert.Equal(failConfiguration ? DetailResult.Failed : DetailResult.Completed, config.Result);
+        Assert.Equal(DetailResult.Completed, run.Result);
+        Assert.InRange(scheduledAt, run.StartTick, run.EndTick);
+        Assert.True(config.EndTick <= run.StartTick && run.EndTick <= handler.StartTick);
+        Assert.All(callbacks, r =>
+        {
+            Assert.Equal(parent.Id, r.ParentId);
+            Assert.Equal(root.Id, r.RootId);
+            Assert.Equal(root.Link, r.OperationId);
+        });
     }
 
     [Fact]
@@ -168,7 +288,8 @@ public sealed class FrameTimingPluginTests : IDisposable
         newDraw();
         oldDraw();
         unmapped();
-        var evidence = Stop().Details!;
+        var frozen = Stop();
+        var evidence = frozen.Details!;
         Assert.Equal(2, evidence.Owners.Length);
         Assert.Equal(evidence.Owners[0].Label, evidence.Owners[1].Label);
         Assert.NotEqual(evidence.Owners[0].Generation, evidence.Owners[1].Generation);
@@ -176,6 +297,8 @@ public sealed class FrameTimingPluginTests : IDisposable
         Assert.NotEqual(draws[0].Owner, draws[1].Owner);
         Assert.Equal(-3, draws[2].Owner);
         Assert.Equal(-2, draws[3].Owner);
+        var retained = frozen.SlowCallbacks!.Records.OrderBy(r => r.Id).ToArray();
+        Assert.Equal([evidence.Owners[0].Generation, evidence.Owners[1].Generation, -3, -2], retained.Select(r => r.Owner.Generation));
     }
 
     [Theory]
@@ -215,7 +338,10 @@ public sealed class FrameTimingPluginTests : IDisposable
             progress();
             var frozen = Stop();
             Assert.Null(Recorder.AutomaticExport?.Error);
-            var saved = FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken).Capture.Details!;
+            var imported = FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken).Capture;
+            Assert.Null(imported.SlowCallbacks);
+            Assert.Equal("Advancing", Assert.Single(frozen.SlowCallbacks!.Records).Owner.Label);
+            var saved = imported.Details!;
             Assert.Equal<DetailRecord>(frozen.Details!.Records, saved.Records);
             var open = saved.Records.Where(r => r.EndTick == 0).OrderBy(r => r.Id).ToArray();
             Assert.Equal(blockUpdate ? 3 : 2, open.Length);
@@ -294,6 +420,9 @@ public sealed class FrameTimingPluginTests : IDisposable
 
     private static FrameTimingFrozenCapture Stop()
     {
+        // Freeze has an exclusive cutoff. A return stamped on the stop tick would still appear open.
+        var completed = Recorder.CaptureNow;
+        Assert.True(SpinWait.SpinUntil(() => Recorder.CaptureNow > completed, Limit));
         Assert.True(Recorder.StopCapture());
         Assert.True(SpinWait.SpinUntil(() => Recorder.CaptureStatus is null && !Recorder.IsExportingCapture, Limit));
         Assert.Null(Recorder.CaptureError);

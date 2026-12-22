@@ -716,18 +716,12 @@ public sealed class UiBuilder : IDisposable, IUiBuilder
     /// <summary>
     /// Open the registered configuration UI, if it exists.
     /// </summary>
-    internal void OpenConfig()
-    {
-        this.OpenConfigUi?.InvokeSafely();
-    }
+    internal void OpenConfig() => this.InvokeOpen(this.OpenConfigUi, CallbackPhase.OpenConfig);
 
     /// <summary>
-    /// Open the registered configuration UI, if it exists.
+    /// Open the registered main UI, if it exists.
     /// </summary>
-    internal void OpenMain()
-    {
-        this.OpenMainUi?.InvokeSafely();
-    }
+    internal void OpenMain() => this.InvokeOpen(this.OpenMainUi, CallbackPhase.OpenMain);
 
     /// <summary>
     /// Notify this UiBuilder about plugin UI being hidden.
@@ -753,6 +747,31 @@ public sealed class UiBuilder : IDisposable, IUiBuilder
 
         using var dispatch = FrameTimingDetail.BeginPlugin(DetailPhase.PluginDraw, this.TimingOwner.Identity);
         dispatch.End(DetailResult.Suppressed);
+    }
+
+    private void InvokeOpen(Action? handlers, CallbackPhase phase)
+    {
+        if (handlers is null || !FrameTimingDetail.Enabled(DetailGroup.Plugins))
+        {
+            handlers?.InvokeSafely();
+            return;
+        }
+
+        // Keep InvokeSafely's per-handler error boundary outside each timed invocation.
+        var ordinal = 0;
+        foreach (var handler in Delegate.EnumerateInvocationList(handlers))
+        {
+            try
+            {
+                using var invocation = FrameTimingDetail.BeginStage(phase, this.TimingOwner.Identity, ordinal++);
+                handler();
+                invocation.End();
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Exception during raise of {handler}", handler.Method);
+            }
+        }
     }
 
     private void OnDraw()

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -27,7 +28,7 @@ public partial class SecondaryViewportPresentationTests
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", capture);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", capture);
             // Ensure the secondary window has a drawable native renderer before registration.
             fixture.Backend.Step();
             fixture.Backend.Step();
@@ -140,7 +141,7 @@ public partial class SecondaryViewportPresentationTests
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", capture);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", capture);
             var saved = InspectWhileBlocked(stall =>
             {
                 DrawCallback callback = (_, _) => stall();
@@ -190,7 +191,7 @@ public partial class SecondaryViewportPresentationTests
             DrawCallback callback = (_, _) => calls++;
             if (preparing)
             {
-                SetField(backend, "enableMultithreadProtection", true);
+                SetField(backend, "forceGameThreadCallbackCapture", true);
                 // Restrict this fixture to the main viewport and prime the real shader before arming.
                 SetField<object?>(backend, "BuildUi", null);
                 backend.BuildUi += () => AddCallback(
@@ -246,7 +247,7 @@ public partial class SecondaryViewportPresentationTests
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", true);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", true);
             var calls = 0;
             DrawCallback callback = (_, _) => calls++;
             var blur = GC.AllocateArray<BlurCallbackData>(1, pinned: true);
@@ -284,7 +285,7 @@ public partial class SecondaryViewportPresentationTests
         RunOnOwner(() =>
         {
             using var fixture = new BackendFixture();
-            SetField(fixture.Backend, "enableMultithreadProtection", true);
+            SetField(fixture.Backend, "forceGameThreadCallbackCapture", true);
             var calls = 0;
             DrawCallback callback = (_, _) => calls++;
             fixture.Backend.BuildUi += () => AddCallback(
@@ -308,6 +309,70 @@ public partial class SecondaryViewportPresentationTests
             Assert.DoesNotContain(rows, row => row.Phase is DetailPhase.LayerDraw or DetailPhase.CompositeLayer);
             Assert.Equal(2, rows.Count(row => row is { Phase: DetailPhase.CustomCallback, Pass: DetailPass.Direct }));
             GC.KeepAlive(callback);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CaptureUploadFailureDiscardsOldPixelsAndLeavesTheCallbackForDirectDrawing(bool failIndices)
+    {
+        RunOnOwner(() =>
+        {
+            using var fixture = new BackendFixture();
+            using var pipeline = fixture.BindPipelineState();
+            var backend = fixture.Backend;
+            SetField(backend, "forceGameThreadCallbackCapture", true);
+            SetField<object?>(backend, "BuildUi", null); // Keep secondary uploads out of this frame.
+            var calls = 0;
+            DrawCallback draw = (_, _) => fixture.ClearBoundTarget(
+                ++calls == 1 ? new Vector4(1, 0, 0, 1) : new Vector4(0, 1, 0, 1));
+            backend.BuildUi += () =>
+            {
+                var viewport = ImGui.GetMainViewport();
+                var list = ImGui.GetForegroundDrawList(viewport);
+                list.AddRectFilled(viewport.Pos, viewport.Pos + new Vector2(16), uint.MaxValue);
+                AddCallback(NativeAddress(list), Marshal.GetFunctionPointerForDelegate(draw), 1);
+            };
+            backend.Step();
+            Assert.Equal(0xff0000ffu, fixture.RenderPixel(Vector4.Zero));
+
+            // Reuse the prepared layer but force the next geometry buffer allocation to fail.
+            var renderer = backend.Renderer;
+            SetField(renderer, failIndices ? "indexBufferSize" : "vertexBufferSize", 0);
+            var device = ReadComPointer(renderer, "device");
+            var write = PointerWriter(renderer.GetType(), "device");
+            using var failing = new BackendConstructionTests.NativeComObject(4);
+            failing.SetCallback(3, new CreateOffscreenBuffer((nint _, nint _, nint _, out nint buffer) =>
+            {
+                buffer = 0;
+                return unchecked((int)0x8007000E); // E_OUTOFMEMORY
+            }));
+            void Install() => write(renderer, failing.Address);
+
+            var rows = CaptureOptionalWork(DetailGroup.Renderer, () =>
+            {
+                backend.BuildUi += Install;
+                try
+                {
+                    backend.Step();
+                }
+                finally
+                {
+                    backend.BuildUi -= Install;
+                    write(renderer, device);
+                }
+
+                pipeline.AssertRestored();
+                Assert.Equal(1, calls);
+                Assert.Equal(0xff00ff00u, fixture.RenderPixel(Vector4.Zero));
+                Assert.Equal(2, calls);
+                pipeline.AssertRestored();
+            });
+            Assert.Contains(rows, r => r is { Phase: DetailPhase.CaptureCallbacks, Result: DetailResult.GeometryFallback });
+            Assert.Equal(DetailPass.Direct, Assert.Single(rows, r => r.Phase == DetailPhase.CustomCallback).Pass);
+            Assert.DoesNotContain(rows, r => r.Phase is DetailPhase.LayerDraw or DetailPhase.CompositeLayer);
+            GC.KeepAlive(draw);
         });
     }
 

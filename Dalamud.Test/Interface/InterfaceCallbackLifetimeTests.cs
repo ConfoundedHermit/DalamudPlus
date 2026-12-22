@@ -34,10 +34,11 @@ public class InterfaceCallbackLifetimeTests
             originalEntered.Set();
             Assert.True(releaseOriginal.Wait(WorkerTimeout));
         });
+        var token = TestContext.Current.CancellationToken;
         Worker? cleanup = null;
         try
         {
-            Assert.True(renderEntered.Wait(WorkerTimeout));
+            Assert.True(renderEntered.Wait(WorkerTimeout, token));
             lifetime.Stop();
             cleanup = new Worker(() =>
             {
@@ -45,15 +46,15 @@ public class InterfaceCallbackLifetimeTests
                 lifetime.WaitForDrain();
                 drained.Set();
             });
-            Assert.True(drainStarted.Wait(WorkerTimeout));
-            Assert.False(drained.Wait(PendingObservation));
+            Assert.True(drainStarted.Wait(WorkerTimeout, token));
+            Assert.False(drained.Wait(PendingObservation, token));
 
             releaseRender.Set();
-            Assert.True(originalEntered.Wait(WorkerTimeout));
-            Assert.False(drained.Wait(PendingObservation));
+            Assert.True(originalEntered.Wait(WorkerTimeout, token));
+            Assert.False(drained.Wait(PendingObservation, token));
 
             releaseOriginal.Set();
-            Assert.True(drained.Wait(WorkerTimeout));
+            Assert.True(drained.Wait(WorkerTimeout, token));
         }
         finally
         {
@@ -81,20 +82,21 @@ public class InterfaceCallbackLifetimeTests
             callbackEntered.Set();
             Assert.True(releaseCallback.Wait(WorkerTimeout));
         });
+        var token = TestContext.Current.CancellationToken;
         Worker? cleanup = null;
         try
         {
-            Assert.True(callbackEntered.Wait(WorkerTimeout));
+            Assert.True(callbackEntered.Wait(WorkerTimeout, token));
             cleanup = new Worker(() =>
             {
                 drainStarted.Set();
                 lifetime.WaitForDrain();
                 drained.Set();
             });
-            Assert.True(drainStarted.Wait(WorkerTimeout));
-            Assert.False(drained.Wait(PendingObservation));
+            Assert.True(drainStarted.Wait(WorkerTimeout, token));
+            Assert.False(drained.Wait(PendingObservation, token));
             releaseCallback.Set();
-            Assert.True(drained.Wait(WorkerTimeout));
+            Assert.True(drained.Wait(WorkerTimeout, token));
         }
         finally
         {
@@ -140,10 +142,11 @@ public class InterfaceCallbackLifetimeTests
             nestedReturned.Set();
             Assert.True(releaseOuter.Wait(WorkerTimeout));
         });
+        var token = TestContext.Current.CancellationToken;
         Worker? cleanup = null;
         try
         {
-            Assert.True(nestedReturned.Wait(WorkerTimeout));
+            Assert.True(nestedReturned.Wait(WorkerTimeout, token));
             lifetime.Stop();
             cleanup = new Worker(() =>
             {
@@ -151,10 +154,10 @@ public class InterfaceCallbackLifetimeTests
                 lifetime.WaitForDrain();
                 drained.Set();
             });
-            Assert.True(drainStarted.Wait(WorkerTimeout));
-            Assert.False(drained.Wait(PendingObservation));
+            Assert.True(drainStarted.Wait(WorkerTimeout, token));
+            Assert.False(drained.Wait(PendingObservation, token));
             releaseOuter.Set();
-            Assert.True(drained.Wait(WorkerTimeout));
+            Assert.True(drained.Wait(WorkerTimeout, token));
         }
         finally
         {

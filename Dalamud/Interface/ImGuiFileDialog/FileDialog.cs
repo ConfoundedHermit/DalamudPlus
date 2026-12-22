@@ -22,7 +22,6 @@ public partial class FileDialog
     private readonly int selectionCountMax;
     private readonly ImGuiFileDialogFlags flags;
     private readonly string id;
-    private readonly string defaultExtension;
     private readonly string defaultFileName;
 
     private bool visible;
@@ -31,7 +30,6 @@ public partial class FileDialog
     private string fileNameBuffer = string.Empty;
 
     private List<string> pathDecomposition = [];
-    private bool pathClicked = true;
     private bool pathInputActivated = false;
     private string pathInputBuffer = string.Empty;
 
@@ -86,15 +84,16 @@ public partial class FileDialog
             this.WindowFlags |= ImGuiWindowFlags.NoScrollbar;
 
         this.currentPath = path;
-        this.defaultExtension = defaultExtension;
         this.defaultFileName = defaultFileName;
 
         this.ParseFilters(filters);
-        this.SetSelectedFilterWithExt(this.defaultExtension);
+        this.SetSelectedFilterWithExt(defaultExtension);
         this.SetDefaultFileName();
-        this.SetPath(this.currentPath);
+        this.destination = new Destination(path);
+        this.pathInputBuffer = path;
 
-        this.SetupSideBar();
+        if (!flags.HasFlag(ImGuiFileDialogFlags.HideSideBar))
+            this.SetupSideBar();
     }
 
     /// <summary>
@@ -108,7 +107,13 @@ public partial class FileDialog
     /// </summary>
     public void Show()
     {
+        if (this.visible)
+            return;
+
         this.visible = true;
+        this.lifetime++;
+        if (this.State != ScanState.Ready)
+            this.RequestListing();
     }
 
     /// <summary>
@@ -117,6 +122,8 @@ public partial class FileDialog
     public void Hide()
     {
         this.visible = false;
+        this.okResultToConfirm = false;
+        this.CancelListing();
     }
 
     /// <summary>
@@ -144,7 +151,7 @@ public partial class FileDialog
             return [this.GetFilePathName()]; // current directory
         }
 
-        var fullPaths = this.selectedFileNames.Where(x => !string.IsNullOrEmpty(x)).Select(x => Path.Combine(this.currentPath, x));
+        var fullPaths = this.selectedFileNames.Where(x => !string.IsNullOrEmpty(x)).Select(this.GetEntryPath);
         return fullPaths.ToList();
     }
 
@@ -160,7 +167,7 @@ public partial class FileDialog
             var selectedDirectory = this.fileNameBuffer;
             if (!string.IsNullOrEmpty(selectedDirectory) && selectedDirectory != ".")
             {
-                return string.IsNullOrEmpty(this.currentPath) ? selectedDirectory : Path.Combine(this.currentPath, selectedDirectory);
+                return string.IsNullOrEmpty(this.currentPath) ? selectedDirectory : this.GetEntryPath(selectedDirectory);
             }
         }
 
@@ -202,6 +209,10 @@ public partial class FileDialog
             this.quickAccess.Insert(position, new SideBarItem(name, path, icon));
         }
     }
+
+    // Extended Windows paths treat ".." literally, both when opening and when selecting the parent.
+    private string GetEntryPath(string name)
+        => name == ".." && this.pathDecomposition.Count > 1 ? Path.GetDirectoryName(this.currentPath)! : Path.Combine(this.currentPath, name);
 
     private string GetFilePathName()
     {
@@ -251,42 +262,19 @@ public partial class FileDialog
         this.fileNameBuffer = this.defaultFileName;
     }
 
-    private void SetPath(string path)
-    {
-        this.searchBuffer = string.Empty;
-        this.selectedSideBar = string.Empty;
-        this.currentPath = path;
-        this.files.Clear();
-        this.pathDecomposition.Clear();
-        this.selectedFileNames.Clear();
-        if (this.IsDirectoryMode())
-        {
-            this.SetDefaultFileName();
-        }
-
-        this.ScanDir(this.currentPath);
-    }
-
     private void SetCurrentDir(string path)
     {
-        var dir = new DirectoryInfo(path);
-        this.currentPath = dir.FullName;
-        if (this.currentPath[^1] == Path.DirectorySeparatorChar)
-        { // handle selecting a drive, like C: -> C:\
-            this.currentPath = this.currentPath[..^1];
-        }
+        this.currentPath = path;
+        if (!this.pathInputActivated)
+            this.pathInputBuffer = path;
 
-        this.pathInputBuffer = this.currentPath;
-        this.pathDecomposition = new List<string>(this.currentPath.Split(Path.DirectorySeparatorChar));
+        // The whole drive or UNC share is one crumb. Never navigate above it.
+        var root = Path.GetPathRoot(path)!;
+        this.pathDecomposition = [root, .. path[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries)];
     }
 
     private bool IsDirectoryMode()
     {
         return this.filters.Count == 0;
-    }
-
-    private void ResetEvents()
-    {
-        this.pathClicked = false;
     }
 }

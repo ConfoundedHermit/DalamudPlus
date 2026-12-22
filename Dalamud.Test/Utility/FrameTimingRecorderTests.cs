@@ -702,7 +702,7 @@ public class FrameTimingRecorderTests
         Assert.Equal(0, summary.DroppedRecords);
         Assert.Equal(0, summary.EvictedRecords);
         Assert.False(summary.CoverageComplete);
-        Assert.False(FrameTimingRange.Create(summary, 40, 70, targetRate: 60).CoverageComplete);
+        Assert.False(FrameTimingRange.Create(summary, 40, 70, 60, null, TestContext.Current.CancellationToken).CoverageComplete);
         Assert.False(cadence.CoverageComplete);
         Assert.Equal<FrameTimingInterval>([new(40, 50), new(50, 60)], cadence.Intervals);
         Assert.Equal(31, summary.RetainedFromTick);
@@ -864,7 +864,7 @@ public class FrameTimingRecorderTests
         Assert.True(cadence.CoverageComplete);
         Assert.Equal(new long[] { 10, 20 }, cadence.Entries.Select(record => record.StartTick));
         Assert.Equal(new FrameTimingInterval(10, 20), Assert.Single(cadence.Intervals));
-        Assert.True(FrameTimingRange.Create(summary, 10, 30, targetRate: 60).CoverageComplete);
+        Assert.True(FrameTimingRange.Create(summary, 10, 30, 60, null, TestContext.Current.CancellationToken).CoverageComplete);
 
         var later = buffer.Read(1, startedTick: 1, closedTick: 31);
         var laterCadence = later.Cadence.Single(series => series.Source == FrameTimingSource.FrameworkUpdate);
@@ -887,7 +887,7 @@ public class FrameTimingRecorderTests
         Assert.Equal(2, summary.DroppedRecords);
         Assert.False(cadence.CoverageComplete);
         Assert.Equal<FrameTimingInterval>([new(30, 40), new(40, 50)], cadence.Intervals);
-        Assert.True(FrameTimingRange.Create(summary, 21, 55, targetRate: 60).CoverageComplete);
+        Assert.True(FrameTimingRange.Create(summary, 21, 55, 60, null, TestContext.Current.CancellationToken).CoverageComplete);
     }
 
     [Fact]
@@ -948,9 +948,10 @@ public class FrameTimingRecorderTests
         var summary = buffer.Read(1, startedTick: 1, closedTick: 100);
         Assert.Equal(4, summary.DroppedRecords);
         Assert.Equal(0, summary.UnreadRecords);
-        Assert.True(FrameTimingRange.Create(summary, 23, 40, targetRate: 60).CoverageComplete);
-        Assert.False(FrameTimingRange.Create(summary, 45, 60, targetRate: 60).CoverageComplete);
-        Assert.True(FrameTimingRange.Create(summary, 66, 100, targetRate: 60).CoverageComplete);
+        var token = TestContext.Current.CancellationToken;
+        Assert.True(FrameTimingRange.Create(summary, 23, 40, 60, null, token).CoverageComplete);
+        Assert.False(FrameTimingRange.Create(summary, 45, 60, 60, null, token).CoverageComplete);
+        Assert.True(FrameTimingRange.Create(summary, 66, 100, 60, null, token).CoverageComplete);
 
         var successor = buffer.CreateSuccessor();
         successor.BeginWrite(out var delayed);
@@ -963,8 +964,8 @@ public class FrameTimingRecorderTests
         successor.Write(delayed, elapsed);
         var reused = successor.Read(2, startedTick: 1, closedTick: 100);
         Assert.Equal(1, reused.DroppedRecords);
-        Assert.True(FrameTimingRange.Create(reused, 45, 60, targetRate: 60).CoverageComplete);
-        Assert.False(FrameTimingRange.Create(summary, 45, 60, targetRate: 60).CoverageComplete);
+        Assert.True(FrameTimingRange.Create(reused, 45, 60, 60, null, token).CoverageComplete);
+        Assert.False(FrameTimingRange.Create(summary, 45, 60, 60, null, token).CoverageComplete);
     }
 
     [Fact]

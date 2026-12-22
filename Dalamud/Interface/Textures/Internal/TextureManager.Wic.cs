@@ -36,41 +36,14 @@ internal sealed partial class TextureManager
         bool leaveStreamOpen = false,
         CancellationToken cancellationToken = default)
     {
-        try
-        {
-            if (wrap is null)
-                throw new NullReferenceException($"{nameof(wrap)} cannot be null.");
-            if (stream is null)
-                throw new NullReferenceException($"{nameof(stream)} cannot be null.");
-
-            using var istream = ManagedIStream.Create(stream, true);
-            using var wrapAux = new WrapAux(wrap, true);
-
-            var dxgiFormat =
-                WicManager.GetCorrespondingWicPixelFormat(wrapAux.Desc.Format, out _, out _)
-                    ? wrapAux.Desc.Format
-                    : DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM;
-
-            var (specs, bytes) = await this.GetRawImageAsync(wrapAux, new() { Format = dxgiFormat }, cancellationToken)
-                                           .ConfigureAwait(false);
-
-            await Task.Run(
-                () => this.Wic.SaveToStreamUsingWic(
-                    specs,
-                    bytes,
-                    containerGuid,
-                    istream,
-                    props,
-                    cancellationToken),
-                cancellationToken);
-        }
-        finally
-        {
-            if (!leaveWrapOpen)
-                wrap?.Dispose();
-            if (!leaveStreamOpen)
-                stream?.Dispose();
-        }
+        using var ownedStream = leaveStreamOpen ? null : stream;
+        using var ownedWrap = leaveWrapOpen ? null : wrap;
+        ArgumentNullException.ThrowIfNull(wrap);
+        ArgumentNullException.ThrowIfNull(stream);
+        cancellationToken.ThrowIfCancellationRequested();
+        using var retained = wrap.CreateWrapSharingLowLevelResource();
+        await this.SaveRetainedToStreamAsync(retained, containerGuid, stream, props, cancellationToken)
+                  .ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -82,77 +55,13 @@ internal sealed partial class TextureManager
         bool leaveWrapOpen = false,
         CancellationToken cancellationToken = default)
     {
-        try
-        {
-            if (wrap is null)
-                throw new NullReferenceException($"{nameof(wrap)} cannot be null.");
-            if (path is null)
-                throw new NullReferenceException($"{nameof(path)} cannot be null.");
-
-            using var wrapAux = new WrapAux(wrap, true);
-            var pathTemp = Util.GetReplaceableFileName(path);
-            var trashfire = new List<Exception>();
-            try
-            {
-                using (var istream = TerraFxComInterfaceExtensions.CreateIStreamFromFile(
-                           pathTemp,
-                           FileMode.Create,
-                           FileAccess.Write,
-                           FileShare.None))
-                {
-                    var dxgiFormat =
-                        WicManager.GetCorrespondingWicPixelFormat(wrapAux.Desc.Format, out _, out _)
-                            ? wrapAux.Desc.Format
-                            : DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM;
-
-                    var (specs, bytes) = await this.GetRawImageAsync(
-                                             wrapAux,
-                                             new() { Format = dxgiFormat },
-                                             cancellationToken).ConfigureAwait(false);
-
-                    await Task.Run(
-                        () => this.Wic.SaveToStreamUsingWic(
-                            specs,
-                            bytes,
-                            containerGuid,
-                            istream,
-                            props,
-                            cancellationToken),
-                        cancellationToken);
-                }
-
-                try
-                {
-                    File.Replace(pathTemp, path, null, true);
-                }
-                catch (Exception e)
-                {
-                    trashfire.Add(e);
-                    File.Move(pathTemp, path, true);
-                }
-
-                return;
-            }
-            catch (Exception e)
-            {
-                trashfire.Add(e);
-                try
-                {
-                    if (File.Exists(pathTemp))
-                        File.Delete(pathTemp);
-                }
-                catch (Exception e2)
-                {
-                    trashfire.Add(e2);
-                }
-            }
-
-            throw new AggregateException($"{nameof(this.SaveToFileAsync)} error.", trashfire);
-        }
-        finally
-        {
-            wrap?.Dispose();
-        }
+        using var ownedWrap = leaveWrapOpen ? null : wrap;
+        ArgumentNullException.ThrowIfNull(wrap);
+        ArgumentNullException.ThrowIfNull(path);
+        cancellationToken.ThrowIfCancellationRequested();
+        using var retained = wrap.CreateWrapSharingLowLevelResource();
+        await this.SaveRetainedToFileAsync(retained, containerGuid, path, props, cancellationToken)
+                  .ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -162,6 +71,42 @@ internal sealed partial class TextureManager
     /// <inheritdoc/>
     IEnumerable<IBitmapCodecInfo> ITextureReadbackProvider.GetSupportedImageEncoderInfos() =>
         this.Wic.GetSupportedEncoderInfos();
+
+    /// <summary>Encodes a retained view. The caller owns both the view and the stream.</summary>
+    /// <inheritdoc cref="SaveToStreamAsync"/>
+    internal async Task SaveRetainedToStreamAsync(
+        IDalamudTextureWrap wrap,
+        Guid containerGuid,
+        Stream stream,
+        IReadOnlyDictionary<string, object>? props,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        var (specs, bytes) = await this.ReadForExportAsync(wrap, cancellationToken).ConfigureAwait(false);
+        await Task.Run(
+            () => this.EncodeImage(stream, specs, bytes, containerGuid, props, cancellationToken),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Writes a retained view to disk. The caller owns the view.</summary>
+    /// <inheritdoc cref="SaveToFileAsync"/>
+    internal async Task SaveRetainedToFileAsync(
+        IDalamudTextureWrap wrap,
+        Guid containerGuid,
+        string path,
+        IReadOnlyDictionary<string, object>? props,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        var (specs, bytes) = await this.ReadForExportAsync(wrap, cancellationToken).ConfigureAwait(false);
+        await Task.Run(
+            () => WriteImageFile(
+                path,
+                stream => this.EncodeImage(stream, specs, bytes, containerGuid, props, cancellationToken),
+                File.Replace,
+                cancellationToken),
+            cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>Creates a texture from the given bytes of an image file. Skips the load throttler; intended to be used
     /// from implementation of <see cref="SharedImmediateTexture"/>s.</summary>
@@ -228,10 +173,88 @@ internal sealed partial class TextureManager
         }
     }
 
+    private static void WriteImageFile(
+        string path, Action<Stream> encode, Action<string, string, string> replace, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var destination = Path.GetFullPath(path);
+        var temporary = Path.Combine(Path.GetDirectoryName(destination)!, Path.GetRandomFileName());
+        var ownsTemporary = false;
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                ownsTemporary = true;
+                encode(stream);
+            }
+
+            // ReplaceFile can remove the original on ERROR_UNABLE_TO_MOVE_REPLACEMENT without a backup.
+            var backup = File.Exists(destination) ? Util.GetReplaceableFileName(temporary) : null;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (backup is null)
+            {
+                File.Move(temporary, destination);
+                ownsTemporary = false;
+                return;
+            }
+
+            const int renamedOriginal = unchecked((int)(0x80070000u | TerraFX.Interop.Windows.ERROR.ERROR_UNABLE_TO_MOVE_REPLACEMENT_2));
+            try
+            {
+                replace(temporary, destination, backup);
+            }
+            catch (IOException ex) when (ex.HResult == renamedOriginal)
+            {
+                // The original was renamed. Leave the backup intact if another file appeared at the destination.
+                File.Move(backup, destination);
+                throw;
+            }
+
+            ownsTemporary = false;
+            try
+            {
+                File.Delete(backup);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Log.Warning(ex, "Could not remove the backup after saving an image");
+            }
+        }
+        finally
+        {
+            if (ownsTemporary)
+                File.Delete(temporary);
+        }
+    }
+
+    private async Task<(RawImageSpecification Specs, byte[] Bytes)> ReadForExportAsync(
+        IDalamudTextureWrap wrap, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var source = new WrapAux(wrap, true);
+        var format = WicManager.GetCorrespondingWicPixelFormat(source.Desc.Format, out _, out _)
+                         ? source.Desc.Format
+                         : DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM;
+        return await this.GetRawImageAsync(source, new() { Format = format }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private void EncodeImage(
+        Stream stream,
+        RawImageSpecification specs,
+        byte[] bytes,
+        Guid containerGuid,
+        IReadOnlyDictionary<string, object>? props,
+        CancellationToken cancellationToken)
+    {
+        using var istream = ManagedIStream.Create(stream, true);
+        this.Wic.SaveToStreamUsingWic(specs, bytes, containerGuid, istream, props, cancellationToken);
+    }
+
     /// <summary>A part of texture manager that uses Windows Imaging Component under the hood.</summary>
     internal sealed class WicManager : IDisposable
     {
         private readonly TextureManager textureManager;
+        private readonly Lock factoryLock = new();
         private ComPtr<IWICImagingFactory> wicFactory;
         private ComPtr<IWICImagingFactory2> wicFactory2;
 
@@ -367,8 +390,9 @@ internal sealed partial class TextureManager
         /// <returns>The new instance of <see cref="IStream"/>.</returns>
         public unsafe ComPtr<IStream> CreateIStreamViewOfMemory(void* address, int length)
         {
+            using var factory = this.AcquireFactory(out _);
             using var wicStream = default(ComPtr<IWICStream>);
-            this.wicFactory.Get()->CreateStream(wicStream.GetAddressOf()).ThrowOnError();
+            factory.Get()->CreateStream(wicStream.GetAddressOf()).ThrowOnError();
             wicStream.Get()->InitializeFromMemory((byte*)address, checked((uint)length)).ThrowOnError();
 
             var res = default(ComPtr<IStream>);
@@ -386,8 +410,9 @@ internal sealed partial class TextureManager
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            using var factory = this.AcquireFactory(out _);
             using var decoder = default(ComPtr<IWICBitmapDecoder>);
-            this.wicFactory.Get()->CreateDecoderFromStream(
+            factory.Get()->CreateDecoderFromStream(
                 stream,
                 null,
                 WICDecodeOptions.WICDecodeMetadataCacheOnDemand,
@@ -427,7 +452,7 @@ internal sealed partial class TextureManager
             if (bitmapSource.As(&bitmap).FAILED)
             {
                 bitmapSource.Get()->GetSize((uint*)&rcLock.Width, (uint*)&rcLock.Height).ThrowOnError();
-                this.wicFactory.Get()->CreateBitmap(
+                factory.Get()->CreateBitmap(
                     (uint)rcLock.Width,
                     (uint)rcLock.Height,
                     &pixelFormat,
@@ -462,23 +487,13 @@ internal sealed partial class TextureManager
 
         /// <summary>Gets the supported bitmap codecs.</summary>
         /// <returns>The supported encoders.</returns>
-        public IEnumerable<BitmapCodecInfo> GetSupportedEncoderInfos()
-        {
-            foreach (var ptr in new ComponentEnumerable<IWICBitmapCodecInfo>(
-                         this.wicFactory,
-                         WICComponentType.WICEncoder))
-                yield return new(ptr);
-        }
+        public IEnumerable<BitmapCodecInfo> GetSupportedEncoderInfos() =>
+            this.GetSupportedCodecs(WICComponentType.WICEncoder);
 
         /// <summary>Gets the supported bitmap codecs.</summary>
         /// <returns>The supported decoders.</returns>
-        public IEnumerable<BitmapCodecInfo> GetSupportedDecoderInfos()
-        {
-            foreach (var ptr in new ComponentEnumerable<IWICBitmapCodecInfo>(
-                         this.wicFactory,
-                         WICComponentType.WICDecoder))
-                yield return new(ptr);
-        }
+        public IEnumerable<BitmapCodecInfo> GetSupportedDecoderInfos() =>
+            this.GetSupportedCodecs(WICComponentType.WICDecoder);
 
         /// <summary>Saves the given raw bitmap to a stream.</summary>
         /// <param name="specs">The raw bitmap specifications.</param>
@@ -498,9 +513,11 @@ internal sealed partial class TextureManager
             if (!GetCorrespondingWicPixelFormat(specs.Format, out var inPixelFormat, out var srgb))
                 throw new NotSupportedException("DXGI_FORMAT from specs is not supported by WIC.");
 
+            cancellationToken.ThrowIfCancellationRequested();
+            using var factory = this.AcquireFactory(out var supportsWic2);
             using var encoder = default(ComPtr<IWICBitmapEncoder>);
             using var encoderFrame = default(ComPtr<IWICBitmapFrameEncode>);
-            this.wicFactory.Get()->CreateEncoder(&containerFormat, null, encoder.GetAddressOf()).ThrowOnError();
+            factory.Get()->CreateEncoder(&containerFormat, null, encoder.GetAddressOf()).ThrowOnError();
             cancellationToken.ThrowIfCancellationRequested();
 
             // See: DirectXTK/Src/ScreenGrab.cpp
@@ -523,7 +540,7 @@ internal sealed partial class TextureManager
 
             var accepted = false;
             foreach (var pfi in new ComponentEnumerable<IWICPixelFormatInfo>(
-                         this.wicFactory,
+                         factory,
                          WICComponentType.WICPixelFormat))
             {
                 Guid tmp;
@@ -546,7 +563,7 @@ internal sealed partial class TextureManager
             cancellationToken.ThrowIfCancellationRequested();
 
             // Opt-in to the WIC2 support for writing 32-bit Windows BMP files with an alpha channel
-            if (containerFormat == GUID.GUID_ContainerFormatBmp && !this.wicFactory2.IsEmpty())
+            if (containerFormat == GUID.GUID_ContainerFormatBmp && supportsWic2)
                 propertyBag.Get()->Write("EnableV5Header32bppBGRA", true).ThrowOnError();
 
             if (props is not null)
@@ -592,7 +609,7 @@ internal sealed partial class TextureManager
             using var tempBitmap = default(ComPtr<IWICBitmap>);
             fixed (byte* pBytes = bytes)
             {
-                this.wicFactory.Get()->CreateBitmapFromMemory(
+                factory.Get()->CreateBitmapFromMemory(
                     (uint)specs.Width,
                     (uint)specs.Height,
                     &inPixelFormat,
@@ -626,10 +643,48 @@ internal sealed partial class TextureManager
             encoder.Get()->Commit().ThrowOnError();
         }
 
+        private IEnumerable<BitmapCodecInfo> GetSupportedCodecs(WICComponentType componentType)
+        {
+            // Acquire on the first MoveNext, then let the native enumerator own its lifetime.
+            using var codecs = this.CreateCodecEnumerator(componentType);
+            while (codecs.MoveNext())
+                yield return new(codecs.Current);
+        }
+
+        private ManagedIEnumUnknownEnumerator<IWICBitmapCodecInfo> CreateCodecEnumerator(WICComponentType componentType)
+        {
+            using var factory = this.AcquireFactory(out _);
+            return new ComponentEnumerable<IWICBitmapCodecInfo>(factory, componentType).GetEnumerator();
+        }
+
+        private ComPtr<IWICImagingFactory> AcquireFactory(out bool supportsWic2)
+        {
+            lock (this.factoryLock)
+            {
+                ObjectDisposedException.ThrowIf(
+                    this.wicFactory.IsEmpty()
+                    || this.textureManager.disposeCts.IsCancellationRequested
+                    || ServiceManager.UnloadCancellationToken.IsCancellationRequested,
+                    this);
+                supportsWic2 = !this.wicFactory2.IsEmpty();
+                return new(this.wicFactory);
+            }
+        }
+
         private void ReleaseUnmanagedResource()
         {
-            this.wicFactory.Reset();
-            this.wicFactory2.Reset();
+            ComPtr<IWICImagingFactory> factory;
+            ComPtr<IWICImagingFactory2> factory2;
+            lock (this.factoryLock)
+            {
+                factory = this.wicFactory;
+                factory2 = this.wicFactory2;
+                this.wicFactory = default;
+                this.wicFactory2 = default;
+            }
+
+            factory.Dispose();
+            factory2.Dispose();
         }
 
         private readonly struct ComponentEnumerable<T> : IEnumerable<ComPtr<T>>

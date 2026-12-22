@@ -1,6 +1,5 @@
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -14,12 +13,8 @@ using static TerraFX.Interop.Windows.Windows;
 namespace Dalamud.Interface.ImGuiBackend.Helpers;
 
 /// <summary>
-/// Removes ReShade wrappers from COM interfaces used for rendering.
+/// Removes ReShade and GShade wrappers from COM interfaces used for rendering.
 /// </summary>
-[SuppressMessage(
-    "StyleCop.CSharp.LayoutRules",
-    "SA1519:Braces should not be omitted from multi-line child statement",
-    Justification = "Multiple fixed blocks")]
 internal static unsafe class ReShadePeeler
 {
     /// <summary>
@@ -39,7 +34,8 @@ internal static unsafe class ReShadePeeler
 
         // Bound each peel call to 64 distinct wrappers.
         var visited = new HashSet<nint>();
-        while (comptr->Get() != null && IsReShadedComObject(comptr->Get()))
+        using var inspection = new ProxyInspection();
+        while (comptr->Get() != null && inspection.IsProxy((nint)comptr->Get()))
         {
             if (visited.Count >= 64)
                 break;
@@ -98,85 +94,6 @@ internal static unsafe class ReShadePeeler
         }
 
         return changed;
-    }
-
-    private static bool BelongsInReShadeDll(nint ptr)
-    {
-        foreach (ProcessModule processModule in CurrentProcessModules.ModuleCollection)
-        {
-            if (ptr < processModule.BaseAddress)
-                continue;
-
-            var dosh = (IMAGE_DOS_HEADER*)processModule.BaseAddress;
-            var nth = (IMAGE_NT_HEADERS64*)(processModule.BaseAddress + dosh->e_lfanew);
-            if (ptr >= processModule.BaseAddress + nth->OptionalHeader.SizeOfImage)
-                continue;
-
-            fixed (byte* pfn0 = "CreateDXGIFactory"u8)
-            fixed (byte* pfn1 = "D2D1CreateDevice"u8)
-            fixed (byte* pfn2 = "D3D10CreateDevice"u8)
-            fixed (byte* pfn3 = "D3D11CreateDevice"u8)
-            fixed (byte* pfn4 = "D3D12CreateDevice"u8)
-            fixed (byte* pfn5 = "glBegin"u8)
-            fixed (byte* pfn6 = "vkCreateDevice"u8)
-            {
-                if (GetProcAddress((HMODULE)dosh, (sbyte*)pfn0) == null)
-                    continue;
-                if (GetProcAddress((HMODULE)dosh, (sbyte*)pfn1) == null)
-                    continue;
-                if (GetProcAddress((HMODULE)dosh, (sbyte*)pfn2) == null)
-                    continue;
-                if (GetProcAddress((HMODULE)dosh, (sbyte*)pfn3) == null)
-                    continue;
-                if (GetProcAddress((HMODULE)dosh, (sbyte*)pfn4) == null)
-                    continue;
-                if (GetProcAddress((HMODULE)dosh, (sbyte*)pfn5) == null)
-                    continue;
-                if (GetProcAddress((HMODULE)dosh, (sbyte*)pfn6) == null)
-                    continue;
-            }
-
-            var fileInfo = FileVersionInfo.GetVersionInfo(processModule.FileName);
-
-            if (fileInfo.FileDescription == null)
-                continue;
-
-            if (!fileInfo.FileDescription.Contains("GShade") && !fileInfo.FileDescription.Contains("ReShade"))
-                continue;
-
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool IsReShadedComObject<T>(T* obj)
-        where T : unmanaged, IUnknown.Interface
-    {
-        if (!IsValidReadableMemoryAddress((nint)obj, nint.Size))
-            return false;
-
-        try
-        {
-            var vtbl = (nint**)Marshal.ReadIntPtr((nint)obj);
-            if (!IsValidReadableMemoryAddress((nint)vtbl, nint.Size * 3))
-                return false;
-
-            for (var i = 0; i < 3; i++)
-            {
-                var pfn = Marshal.ReadIntPtr((nint)(vtbl + i));
-                if (!IsValidExecutableMemoryAddress(pfn, 1))
-                    return false;
-                if (!BelongsInReShadeDll(pfn))
-                    return false;
-            }
-
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     // Check current mappings only; readable memory does not establish COM identity or preserve object lifetime.
@@ -256,5 +173,89 @@ internal static unsafe class ReShadePeeler
         // A 64-bit process on 64-bit Windows has a virtual address space within the 128-terabyte range
         // 0x000'00000000 through 0x7FFF'FFFFFFFF.
         return p >= 0x10000 && p <= unchecked((nint)0x7FFF_FFFFFFFFUL);
+    }
+
+    /// <summary>Retains each method owner and its classification for one peel.</summary>
+    internal sealed class ProxyInspection : IDisposable
+    {
+        private readonly Dictionary<nint, (ModuleReference Owner, bool IsProxy)> modules = [];
+
+        /// <inheritdoc/>
+        public void Dispose()
+        {
+            foreach (var entry in this.modules)
+                entry.Value.Owner.Dispose();
+
+            this.modules.Clear();
+        }
+
+        /// <summary>Checks all three IUnknown methods, even when they share an owner.</summary>
+        /// <param name="obj">A borrowed COM interface.</param>
+        /// <returns>Whether every method belongs to a recognized graphics proxy.</returns>
+        internal bool IsProxy(nint obj)
+        {
+            if (!IsValidReadableMemoryAddress(obj, nint.Size))
+                return false;
+
+            try
+            {
+                var vtbl = Marshal.ReadIntPtr(obj);
+                if (!IsValidReadableMemoryAddress(vtbl, nint.Size * 3))
+                    return false;
+
+                for (var i = 0; i < 3; i++)
+                {
+                    var method = Marshal.ReadIntPtr(vtbl, i * nint.Size);
+                    if (!IsValidExecutableMemoryAddress(method, 1) || !this.IsProxyMethod(method))
+                        return false;
+                }
+
+                return true;
+            }
+            catch
+            {
+                // An unreadable interface or unavailable version metadata cannot establish a match.
+                return false;
+            }
+        }
+
+        private static bool IsProxyModule(ModuleReference module)
+        {
+            if (module.GetExport("CreateDXGIFactory\0"u8) == 0 ||
+                module.GetExport("D2D1CreateDevice\0"u8) == 0 ||
+                module.GetExport("D3D10CreateDevice\0"u8) == 0 ||
+                module.GetExport("D3D11CreateDevice\0"u8) == 0 ||
+                module.GetExport("D3D12CreateDevice\0"u8) == 0 ||
+                module.GetExport("glBegin\0"u8) == 0 ||
+                module.GetExport("vkCreateDevice\0"u8) == 0 ||
+                module.GetFileName() is not { } path)
+                return false;
+
+            var description = FileVersionInfo.GetVersionInfo(path).FileDescription;
+            return description is not null && (description.Contains("GShade") || description.Contains("ReShade"));
+        }
+
+        private bool IsProxyMethod(nint method)
+        {
+            var module = ModuleReference.FromAddress(method);
+            if (module == null)
+                return false;
+
+            try
+            {
+                var handle = module.DangerousGetHandle();
+                if (this.modules.TryGetValue(handle, out var retained))
+                    return retained.IsProxy;
+
+                var isProxy = IsProxyModule(module);
+                this.modules.Add(handle, (module, isProxy));
+                module = null; // The table now owns this reference until the peel ends.
+                return isProxy;
+            }
+            finally
+            {
+                module?.Dispose();
+            }
+        }
     }
 }

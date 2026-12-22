@@ -1,9 +1,7 @@
 using System.Buffers;
-using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Numerics;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -36,16 +34,18 @@ namespace Dalamud.Interface.ImGuiBackend.Renderers;
     Justification = "Multiple fixed/using scopes")]
 internal unsafe partial class Dx11Renderer : IImGuiRenderer
 {
-    private readonly List<IDalamudTextureWrap> fontTextures = [];
     private readonly D3D_FEATURE_LEVEL featureLevel;
     private readonly ViewportHandler viewportHandler;
     private readonly nint renderNamePtr;
-    private readonly DXGI_FORMAT rtvFormat;
     private readonly ViewportData mainViewport;
+    private IDalamudTextureWrap[] fontTextures = [];
+    private bool fontsDirty = true;
+    private DXGI_FORMAT rtvFormat;
 
     // The backend serializes graphics work. Only invalidation can race the owner.
     private volatile FrameTimingGpuPool? gpuTiming;
     private int gpuTimingDeviceLost;
+    private volatile int removalReason;
     private bool releaseUnmanagedResourceCalled;
 
     private ComPtr<ID3D11Device> device;
@@ -72,22 +72,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     private ComPtr<ID3D11SamplerState> blurClampSampler;
     private ComPtr<ID3D11BlendState> blurBlendState;
 
-    private ComPtr<ID3D11Texture2D> blurCaptureTexture;
-    private ComPtr<ID3D11ShaderResourceView> blurCaptureSrv;
-    private ComPtr<ID3D11Texture2D> blurHalfTexture;
-    private ComPtr<ID3D11ShaderResourceView> blurHalfSrv;
-    private ComPtr<ID3D11RenderTargetView> blurHalfRtv;
-    private ComPtr<ID3D11Texture2D> blurQuarterTexture;
-    private ComPtr<ID3D11ShaderResourceView> blurQuarterSrv;
-    private ComPtr<ID3D11RenderTargetView> blurQuarterRtv;
-    private ComPtr<ID3D11Texture2D> blurEighthTexture;
-    private ComPtr<ID3D11ShaderResourceView> blurEighthSrv;
-    private ComPtr<ID3D11RenderTargetView> blurEighthRtv;
     private ComPtr<ID3D11Texture2D> blurNoiseTexture;
     private ComPtr<ID3D11ShaderResourceView> blurNoiseSrv;
-    private int blurTexWidth;
-    private int blurTexHeight;
-    private DXGI_FORMAT blurTexFormat;
 
     private ComPtr<IDCompositionDevice> dcompDevice;
 
@@ -98,6 +84,20 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     /// <param name="device">A pointer to an instance of <see cref="ID3D11Device"/>.</param>
     /// <param name="context">A pointer to an instance of <see cref="ID3D11DeviceContext"/>.</param>
     public Dx11Renderer(IDXGISwapChain* swapChain, ID3D11Device* device, ID3D11DeviceContext* context)
+        : this(swapChain, device, context, null)
+    {
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="Dx11Renderer"/> class.</summary>
+    /// <param name="swapChain">The main chain for display and secondary window queries.</param>
+    /// <param name="device">The target texture's device.</param>
+    /// <param name="context">The device's immediate context.</param>
+    /// <param name="gameTarget">The actual game texture description, absent for display replay.</param>
+    internal Dx11Renderer(
+        IDXGISwapChain* swapChain,
+        ID3D11Device* device,
+        ID3D11DeviceContext* context,
+        D3D11_TEXTURE2D_DESC? gameTarget)
     {
         try
         {
@@ -105,19 +105,22 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             if (io.Handle->BackendRendererName is not null)
                 throw new InvalidOperationException("ImGui backend renderer seems to be have been already attached.");
 
-            DXGI_SWAP_CHAIN_DESC desc;
-            swapChain->GetDesc(&desc).ThrowOnError();
-            this.rtvFormat = desc.BufferDesc.Format;
+            if (gameTarget.HasValue)
+            {
+                this.rtvFormat = gameTarget.Value.Format;
+            }
+            else
+            {
+                DXGI_SWAP_CHAIN_DESC desc;
+                swapChain->GetDesc(&desc).ThrowOnError();
+                this.rtvFormat = desc.BufferDesc.Format;
+            }
+
             this.device = new(device);
             this.context = new(context);
             this.featureLevel = device->GetFeatureLevel();
 
-            // Feature level alone doesn't tell us if the driver supports constant buffer ranges.
-            var options = default(D3D11_FEATURE_DATA_D3D11_OPTIONS);
-            var result = device->CheckFeatureSupport(
-                D3D11_FEATURE.D3D11_FEATURE_D3D11_OPTIONS, &options, (uint)sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS));
-            if (result.SUCCEEDED && options.ConstantBufferOffsetting)
-                _ = this.context.As(ref this.constantBufferContext);
+            this.constantBufferContext = D3D11GraphicsContext.GetRangeContext(device, context);
 
             io.BackendFlags |= ImGuiBackendFlags.RendererHasVtxOffset | ImGuiBackendFlags.RendererHasViewports;
 
@@ -140,7 +143,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                 this.viewportHandler = new(this);
             }
 
-            this.mainViewport = ViewportData.Create(this, swapChain, null, null);
+            this.mainViewport = new(this, swapChain, gameTarget);
             var vp = ImGui.GetPlatformIO().Viewports[0];
             vp.RendererUserData = this.mainViewport.Handle;
         }
@@ -156,6 +159,12 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     /// Finalizes an instance of the <see cref="Dx11Renderer"/> class.
     /// </summary>
     ~Dx11Renderer() => this.ReleaseUnmanagedResources();
+
+    /// <summary>Raised on the observing thread at the first confirmed device removal.</summary>
+    internal event Action? DeviceRemoved;
+
+    /// <summary>Gets the first confirmed device removal reason, or zero while unconfirmed.</summary>
+    internal int RemovalReason => this.removalReason;
 
     /// <inheritdoc/>
     public void Dispose()
@@ -175,6 +184,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     {
         this.gpuTiming?.Dispose();
         this.ReleaseCallbackLayers();
+        this.ReleaseBlurScratch();
+        this.singleBlurScratch = false;
         this.mainViewport.ResetBuffers();
     }
 
@@ -183,10 +194,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
     /// <inheritdoc/>
     public void RenderDrawData(ImDrawDataPtr drawData) =>
-        this.mainViewport.Draw(
-            drawData,
-            this.mainViewport.SwapChain == null,
-            this.callbackLayerCount == 0 ? CallbackPass.Direct : CallbackPass.Composite);
+        this.mainViewport.Draw(drawData, this.MainCallbackPass);
 
     /// <inheritdoc/>
     public void RenderViewport(nint rendererUserData, ImDrawDataPtr drawData) =>
@@ -196,31 +204,18 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     /// <param name="rendererUserData">The viewport's borrowed renderer handle.</param>
     /// <param name="drawData">The viewport's live draw data.</param>
     /// <param name="probe">The timing probe for secondary viewport work in this step.</param>
-    public void RenderViewport(nint rendererUserData, ImDrawDataPtr drawData, FrameTimingProbe probe)
+    /// <returns>The outcome of drawing and presenting this window.</returns>
+    public FrameTimingOutcome RenderViewport(nint rendererUserData, ImDrawDataPtr drawData, FrameTimingProbe probe)
     {
         ThreadSafety.AssertMainThread();
 
         // Missing-data checks do not validate the lifetime of the borrowed renderer handle.
-        if (rendererUserData == nint.Zero)
-            return;
+        var vp = ViewportData.TryAttach((void*)rendererUserData);
+        if (vp is null)
+            return FrameTimingOutcome.Skipped;
 
-        ViewportData vp;
-        try
-        {
-            vp = ViewportData.Attach((void*)rendererUserData);
-        }
-        catch (InvalidOperationException)
-        {
-            return;
-        }
-
-        using (var draw = new FrameTimingSpanScope(probe.Begin(FrameTimingSpan.SecondaryDraw)))
-        {
-            vp.Draw(drawData, true);
-            draw.End();
-        }
-
-        vp.PresentIfSwapChainAvailable(probe);
+        var result = vp.DrawSecondary(drawData, probe);
+        return result == FrameTimingOutcome.Completed ? vp.PresentSecondary(probe) : result;
     }
 
     /// <summary>
@@ -228,10 +223,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     /// </summary>
     public void RebuildFontTexture()
     {
-        foreach (var fontResourceView in this.fontTextures)
-            fontResourceView.Dispose();
-        this.fontTextures.Clear();
-
+        this.fontsDirty = true;
         this.CreateFontsTexture();
     }
 
@@ -303,6 +295,25 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         return new UnknownTextureWrap((IUnknown*)srvTemp.Get(), specs.Width, specs.Height, true);
     }
 
+    /// <summary>Bounds the final blur draw in target pixels, including the shader's half-pixel coverage fringe.</summary>
+    /// <param name="mask">The display-relative blur rectangle.</param>
+    /// <param name="rounding">The corner radius in pixels.</param>
+    /// <param name="full">The full-resolution scissor starting at the origin.</param>
+    /// <returns>The clipped scissor with exclusive right and bottom edges.</returns>
+    internal static RECT GetBlurScissor(Vector4 mask, float rounding, RECT full)
+    {
+        // Leave non-finite values and large coordinates that can lose precision in the shader to the full pass.
+        const float limit = D3D11.D3D11_VIEWPORT_BOUNDS_MAX;
+        if (!Vector4.LessThanOrEqualAll(Vector4.Abs(mask), new Vector4(limit)) || !(rounding >= 0 && rounding <= limit))
+            return full;
+
+        var expanded = mask + new Vector4(-0.5f, -0.5f, 0.5f, 0.5f);
+        var bounds = Vector4.Clamp(expanded, Vector4.Zero, new Vector4(full.right, full.bottom, full.right, full.bottom));
+        return new RECT(
+            (int)MathF.Floor(bounds.X), (int)MathF.Floor(bounds.Y),
+            (int)MathF.Ceiling(bounds.Z), (int)MathF.Ceiling(bounds.W));
+    }
+
     /// <summary>Polls older work under the existing device and snapshot guards, before issuing new ranges.</summary>
     /// <param name="backend">The owner whose resize announcement can race polling.</param>
     internal void PollGpuTiming(Dx11Win32Backend backend)
@@ -333,10 +344,36 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             pool.Invalidate();
     }
 
+    /// <summary>Updates the game viewport from an independently validated texture descriptor.</summary>
+    /// <param name="chain">The current game chain for window queries.</param>
+    /// <param name="desc">The actual game texture descriptor.</param>
+    internal void OnPostResize(IDXGISwapChain* chain, D3D11_TEXTURE2D_DESC desc)
+    {
+        this.mainViewport.ReplaceGameChain(chain);
+        this.rtvFormat = desc.Format;
+        this.OnPostResize((int)desc.Width, (int)desc.Height);
+    }
+
     /// <summary>Revokes pending associations before resize waits for graphics ownership.</summary>
     internal void InvalidateGpuTiming() => this.gpuTiming?.Invalidate();
 
-    /// <summary>Reports a device failure without calling the immediate context.</summary>
+    /// <summary>Shares confirmed removal across the game, offscreen and renderer callback paths.</summary>
+    /// <param name="gpu">Optional capture receiving the observation.</param>
+    /// <param name="check">The boundary where the device was checked.</param>
+    /// <param name="reason">The GetDeviceRemovedReason result.</param>
+    internal void RecordDeviceCheck(FrameTimingGpuBuffer? gpu, RendererDeviceCheck check, int reason)
+    {
+        if (GpuQueries.IsRemovalReason(reason))
+        {
+            if (Interlocked.CompareExchange(ref this.removalReason, reason, 0) == 0)
+                this.DeviceRemoved?.Invoke();
+            this.NotifyDeviceLost();
+        }
+
+        gpu?.ObserveDevice(check, reason);
+    }
+
+    /// <summary>Stops GPU sampling after a graphics failure without assuming removal.</summary>
     internal void NotifyDeviceLost()
     {
         if (Interlocked.Exchange(ref this.gpuTimingDeviceLost, 1) == 0)
@@ -350,13 +387,20 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     internal FrameTimingGpuScope BeginViewportCopy(ID3D11DeviceContext* context, in DetailScope copy) =>
         context == this.context.Get() ? this.BeginGpu(DetailPhase.ViewportCopy, DetailPass.Unknown, copy) : default;
 
+    /// <inheritdoc cref="RenderDrawData(ImDrawDataPtr,FrameTimingProbe,FrameTimingSnapshot,FrameTimingRecorder,ID3D11Texture2D*)"/>
+    internal void RenderDrawData(
+        ImDrawDataPtr drawData, FrameTimingProbe render, FrameTimingSnapshot snapshot, FrameTimingRecorder? captureRecorder) =>
+        this.RenderDrawData(drawData, render, snapshot, captureRecorder, null);
+
     /// <summary>Enters the renderer with the main snapshot under the backend's read lock.</summary>
     /// <param name="drawData">The stable main snapshot draw data.</param>
     /// <param name="render">The parent render probe, if one is active.</param>
     /// <param name="snapshot">The timing metadata for that snapshot.</param>
     /// <param name="captureRecorder">The recorder that can observe entry independently of the parent probe.</param>
+    /// <param name="gameTexture">The game texture retained for this draw only, or null for display replay.</param>
     internal void RenderDrawData(
-        ImDrawDataPtr drawData, FrameTimingProbe render, FrameTimingSnapshot snapshot, FrameTimingRecorder? captureRecorder)
+        ImDrawDataPtr drawData, FrameTimingProbe render, FrameTimingSnapshot snapshot, FrameTimingRecorder? captureRecorder,
+        ID3D11Texture2D* gameTexture)
     {
         // Record from inside the renderer. This point can fill the capture without implying that the
         // draw body completed, and it still records entry for an inactive or older parent probe.
@@ -382,8 +426,16 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             var pass = this.callbackLayerCount == 0 ? DetailPass.Direct :
                 this.wholeFrameLayer ? DetailPass.CompositeWhole : DetailPass.CompositeSegmented;
             using (this.BeginGpu(DetailPhase.MainReplay, pass, detail))
-                this.RenderDrawData(drawData);
-            outcome = FrameTimingOutcome.Completed;
+            {
+                if (gameTexture is not null)
+                    this.mainViewport.DrawGameTexture(gameTexture, drawData);
+                else
+                    this.RenderDrawData(drawData);
+            }
+
+            // A begun replay can only complete or fail in the capture file. Its parent reports suspension.
+            if (this.removalReason == 0)
+                outcome = FrameTimingOutcome.Completed;
         }
         finally
         {
@@ -394,20 +446,17 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     private FrameTimingGpuScope BeginGpu(DetailPhase phase, DetailPass pass, in DetailScope operation) =>
         operation.Id != 0 && this.gpuTiming is { } pool ? pool.Begin(phase, pass, operation) : default;
 
-    private int CheckCallbackDevice(FrameTimingGpuBuffer gpu, RendererDeviceCheck check)
+    private bool CheckCallbackDevice(FrameTimingGpuBuffer gpu, RendererDeviceCheck check)
     {
         var reason = (int)this.device.Get()->GetDeviceRemovedReason();
-        if (reason < 0)
-            this.NotifyDeviceLost();
-        gpu.ObserveDevice(check, reason);
-        return reason;
+        this.RecordDeviceCheck(gpu, check, reason);
+        return reason == S.S_OK;
     }
 
     private void RenderDrawDataInternal(
         ID3D11Texture2D* renderTargetTexture,
         ID3D11RenderTargetView* renderTargetView,
         ImDrawDataPtr drawData,
-        bool clearRenderTarget,
         CallbackPass pass,
         bool secondary = false)
     {
@@ -425,7 +474,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         // Set up render target
         if (pass != CallbackPass.Capture)
             this.context.Get()->OMSetRenderTargets(1, &renderTargetView, null);
-        if (clearRenderTarget)
+        if (secondary)
         {
             var color = default(Vector4);
             this.context.Get()->ClearRenderTargetView(renderTargetView, (float*)&color);
@@ -487,7 +536,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         {
             this.RenderCommands(renderTargetTexture, renderTargetView, drawData, cmdLists, pass, detailPass, viewportId, ref layer, ref gpuLayer);
             gpuLayer.Dispose();
-            layer.End();
+            layer.End(this.removalReason == 0 ? DetailResult.Completed : DetailResult.Suspended);
         }
         finally
         {
@@ -662,12 +711,14 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             layerDraw = FrameTimingDetail.Begin(
                                 DetailPhase.LayerDraw, DetailGroup.Renderer, detailPass, ordinal: commandOffset + i, layer: layerIndex - 1);
                             gpuLayer = this.BeginGpu(DetailPhase.LayerDraw, detailPass, layerDraw);
-                            var target = layer.Target.Get();
-                            var transparent = default(Vector4);
-                            this.context.Get()->OMSetRenderTargets(1, &target, null);
-                            this.context.Get()->ClearRenderTargetView(target, (float*)&transparent);
+                            renderTargetView = layer.Target.Get();
+                            // A callback in the preceding layer can suppress even the next clear.
                             if (layerIndex > 1)
-                                this.SetupRenderState(drawData);
+                                this.ResetRenderState(drawData, renderTargetView);
+                            else
+                                this.context.Get()->OMSetRenderTargets(1, &renderTargetView, null);
+                            var transparent = default(Vector4);
+                            this.context.Get()->ClearRenderTargetView(renderTargetView, (float*)&transparent);
                         }
                         else
                         {
@@ -705,8 +756,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
                     case ImDrawCallbackEnum.ResetRenderState:
                     {
-                        // Special callback value used by the user to request the renderer to reset render state.
-                        this.SetupRenderState(drawData);
+                        this.ResetRenderState(drawData, renderTargetView);
                         break;
                     }
 
@@ -734,7 +784,9 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             // Query format from the live RT texture and ensure intermediates exist
                             D3D11_TEXTURE2D_DESC rtDesc;
                             renderTargetTexture->GetDesc(&rtDesc);
-                            this.EnsureBlurTextures(w, h, rtDesc.Format);
+                            var scratch = this.GetBlurScratch(w, h, rtDesc.Format);
+                            var scFull = new RECT(0, 0, w, h);
+                            var regions = GetBlurRegions(scFull, GetBlurScissor(blurV4, rounding, scFull), blurStrength, rtDesc);
 
                             // Clear all bindings from previous commands
                             ID3D11ShaderResourceView* nullSrv = null;
@@ -742,12 +794,26 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                                 this.context.Get()->PSSetShaderResources(s, 1, &nullSrv);
                             this.context.Get()->OMSetRenderTargets(0, null, null);
 
-                            // Snapshot the current RT into the capture texture
-                            using (this.BeginGpu(DetailPhase.Blur, detailPass, blur))
+                            // Capture the live scene at the same coordinates used by the full-size UVs.
+                            var capture = (ID3D11Resource*)scratch.Capture.Texture.Get();
+                            var scene = (ID3D11Resource*)renderTargetTexture;
+                            if (regions.Source == scFull)
                             {
-                                this.context.Get()->CopyResource(
-                                    (ID3D11Resource*)this.blurCaptureTexture.Get(),
-                                    (ID3D11Resource*)renderTargetTexture);
+                                using (this.BeginGpu(DetailPhase.Blur, detailPass, blur))
+                                    this.context.Get()->CopyResource(capture, scene);
+                            }
+                            else
+                            {
+                                var box = new D3D11_BOX
+                                {
+                                    left = (uint)regions.Source.left,
+                                    top = (uint)regions.Source.top,
+                                    right = (uint)regions.Source.right,
+                                    bottom = (uint)regions.Source.bottom,
+                                    back = 1,
+                                };
+                                using (this.BeginGpu(DetailPhase.Blur, detailPass, blur))
+                                    this.context.Get()->CopySubresourceRegion(capture, 0, box.left, box.top, 0, scene, 0, &box);
                             }
 
                             D3D11_MAPPED_SUBRESOURCE cbMap;
@@ -764,10 +830,6 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             var vpHalf = new D3D11_VIEWPORT(0, 0, halfW, halfH);
                             var vpQuarter = new D3D11_VIEWPORT(0, 0, quarterW, quarterH);
                             var vpEighth = new D3D11_VIEWPORT(0, 0, eighthW, eighthH);
-                            var scFull = new RECT(0, 0, w, h);
-                            var scHalf = new RECT(0, 0, halfW, halfH);
-                            var scQuarter = new RECT(0, 0, quarterW, quarterH);
-                            var scEighth = new RECT(0, 0, eighthW, eighthH);
 
                             // Common pipeline state for all passes
                             this.context.Get()->RSSetState(this.rasterizerState);
@@ -794,11 +856,11 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->Unmap((ID3D11Resource*)this.blurConstantBuffer.Get(), 0);
 
                             this.context.Get()->RSSetViewports(1, &vpHalf);
-                            this.context.Get()->RSSetScissorRects(1, &scHalf);
+                            this.context.Get()->RSSetScissorRects(1, &regions.DownHalf);
                             this.context.Get()->PSSetShader(this.kawaseDownsamplePixelShader, null, 0);
-                            var capSrv = this.blurCaptureSrv.Get();
+                            var capSrv = scratch.Capture.Srv.Get();
                             this.context.Get()->PSSetShaderResources(0, 1, &capSrv);
-                            var halfRtv = this.blurHalfRtv.Get();
+                            var halfRtv = scratch.Half.Rtv.Get();
                             this.context.Get()->OMSetRenderTargets(1, &halfRtv, null);
                             this.context.Get()->Draw(3, 0);
                             this.context.Get()->OMSetRenderTargets(0, null, null);
@@ -814,10 +876,10 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->Unmap((ID3D11Resource*)this.blurConstantBuffer.Get(), 0);
 
                             this.context.Get()->RSSetViewports(1, &vpQuarter);
-                            this.context.Get()->RSSetScissorRects(1, &scQuarter);
-                            var halfSrv = this.blurHalfSrv.Get();
+                            this.context.Get()->RSSetScissorRects(1, &regions.DownQuarter);
+                            var halfSrv = scratch.Half.Srv.Get();
                             this.context.Get()->PSSetShaderResources(0, 1, &halfSrv);
-                            var quarterRtv = this.blurQuarterRtv.Get();
+                            var quarterRtv = scratch.Quarter.Rtv.Get();
                             this.context.Get()->OMSetRenderTargets(1, &quarterRtv, null);
                             this.context.Get()->Draw(3, 0);
                             this.context.Get()->OMSetRenderTargets(0, null, null);
@@ -833,10 +895,10 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->Unmap((ID3D11Resource*)this.blurConstantBuffer.Get(), 0);
 
                             this.context.Get()->RSSetViewports(1, &vpEighth);
-                            this.context.Get()->RSSetScissorRects(1, &scEighth);
-                            var quarterSrv = this.blurQuarterSrv.Get();
+                            this.context.Get()->RSSetScissorRects(1, &regions.Eighth);
+                            var quarterSrv = scratch.Quarter.Srv.Get();
                             this.context.Get()->PSSetShaderResources(0, 1, &quarterSrv);
-                            var eighthRtv = this.blurEighthRtv.Get();
+                            var eighthRtv = scratch.Eighth.Rtv.Get();
                             this.context.Get()->OMSetRenderTargets(1, &eighthRtv, null);
                             this.context.Get()->Draw(3, 0);
                             this.context.Get()->OMSetRenderTargets(0, null, null);
@@ -844,9 +906,9 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
 
                             // Pass 4, upsample eighth-resto quarter-res
                             this.context.Get()->RSSetViewports(1, &vpQuarter);
-                            this.context.Get()->RSSetScissorRects(1, &scQuarter);
+                            this.context.Get()->RSSetScissorRects(1, &regions.UpQuarter);
                             this.context.Get()->PSSetShader(this.kawaseUpsamplePixelShader, null, 0);
-                            var eighthSrv = this.blurEighthSrv.Get();
+                            var eighthSrv = scratch.Eighth.Srv.Get();
                             this.context.Get()->PSSetShaderResources(0, 1, &eighthSrv);
                             this.context.Get()->OMSetRenderTargets(1, &quarterRtv, null);
                             this.context.Get()->Draw(3, 0);
@@ -863,7 +925,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->Unmap((ID3D11Resource*)this.blurConstantBuffer.Get(), 0);
 
                             this.context.Get()->RSSetViewports(1, &vpHalf);
-                            this.context.Get()->RSSetScissorRects(1, &scHalf);
+                            this.context.Get()->RSSetScissorRects(1, &regions.UpHalf);
                             this.context.Get()->PSSetShaderResources(0, 1, &quarterSrv);
                             this.context.Get()->OMSetRenderTargets(1, &halfRtv, null);
                             this.context.Get()->Draw(3, 0);
@@ -899,7 +961,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->Unmap((ID3D11Resource*)this.blurConstantBuffer.Get(), 0);
 
                             this.context.Get()->RSSetViewports(1, &vpFull);
-                            this.context.Get()->RSSetScissorRects(1, &scFull);
+                            this.context.Get()->RSSetScissorRects(1, &regions.Composite);
                             var blendColor = default(Vector4);
                             this.context.Get()->OMSetBlendState(
                                 this.blurBlendState, (float*)&blendColor, 0xffffffff);
@@ -909,6 +971,10 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                             this.context.Get()->PSSetShaderResources(1, 1, &noiseSrv);
                             this.context.Get()->OMSetRenderTargets(1, &renderTargetView, null);
                             this.context.Get()->Draw(3, 0);
+
+                            // SetupRenderState leaves the scissor visible to the next callback.
+                            if (regions.Composite != scFull)
+                                this.context.Get()->RSSetScissorRects(1, &scFull);
 
                             // Clean up all bindings before SetupRenderState restores ImGui state
                             this.context.Get()->PSSetShaderResources(0, 1, &nullSrv);
@@ -928,21 +994,31 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                         using var callback = FrameTimingDetail.Begin(
                             DetailPhase.CustomCallback, DetailGroup.Renderer, detailPass,
                             ordinal: commandOffset + i, layer: inLayer ? layerIndex - 1 : -1, target: viewportId);
-                        var removalReason = 0;
                         using (this.BeginGpu(DetailPhase.CustomCallback, detailPass, callback))
                         {
                             // Sparse timestamps can miss a one-shot callback. Check inside the markers so
                             // a failed query setup cannot be mistaken for a change during the callback.
                             var gpu = callback.Cursor.Buffer?.Gpu;
-                            var checkReturn = gpu is { IsOpen: true } &&
-                                              Volatile.Read(ref this.gpuTimingDeviceLost) == 0 &&
-                                              this.CheckCallbackDevice(gpu, RendererDeviceCheck.CallbackEntry) == S.S_OK;
+                            var check = gpu is { IsOpen: true } && Volatile.Read(ref this.gpuTimingDeviceLost) == 0;
+                            var healthyEntry = check && this.CheckCallbackDevice(gpu!, RendererDeviceCheck.CallbackEntry);
+                            if (this.removalReason != 0)
+                            {
+                                callback.End(DetailResult.Suspended, value: this.removalReason);
+                                return;
+                            }
+
                             userCb(cmdList, (ImDrawCmdPtr)Unsafe.AsPointer(ref cmd));
-                            if (checkReturn)
-                                removalReason = this.CheckCallbackDevice(gpu!, RendererDeviceCheck.CallbackReturn);
+                            if (check && this.removalReason == 0)
+                                this.CheckCallbackDevice(gpu!, RendererDeviceCheck.CallbackReturn);
+                            if (this.removalReason != 0)
+                            {
+                                // Only a healthy entry establishes a transition during this invocation.
+                                callback.End(healthyEntry ? DetailResult.Completed : DetailResult.Suspended, value: this.removalReason, count: 1);
+                                return;
+                            }
                         }
 
-                        callback.End(DetailResult.Completed, value: removalReason, count: 1);
+                        callback.End(DetailResult.Completed, count: 1);
                         break;
                     }
                 }
@@ -955,113 +1031,6 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     }
 
     /// <summary>
-    /// Lazily creates (or recreates) intermediate textures used for blur commands.
-    /// No-ops when the requested dimensions and format already match the cached textures.
-    /// </summary>
-    /// <param name="width">Render-target width in pixels.</param>
-    /// <param name="height">Render-target height in pixels.</param>
-    /// <param name="format">DXGI format matching the active render target.</param>
-    private void EnsureBlurTextures(int width, int height, DXGI_FORMAT format)
-    {
-        if (this.blurTexWidth == width && this.blurTexHeight == height && this.blurTexFormat == format)
-            return;
-
-        // A failed allocation can be followed by another replay of the same snapshot.
-        // Keep the cache invalid until every texture and view is ready.
-        this.blurTexWidth = -1;
-        this.blurCaptureTexture.Reset();
-        this.blurCaptureSrv.Reset();
-        this.blurHalfTexture.Reset();
-        this.blurHalfSrv.Reset();
-        this.blurHalfRtv.Reset();
-        this.blurQuarterTexture.Reset();
-        this.blurQuarterSrv.Reset();
-        this.blurQuarterRtv.Reset();
-        this.blurEighthTexture.Reset();
-        this.blurEighthSrv.Reset();
-        this.blurEighthRtv.Reset();
-
-        var halfWidth = Math.Max(1, width / 2);
-        var halfHeight = Math.Max(1, height / 2);
-        var quarterWidth = Math.Max(1, width / 4);
-        var quarterHeight = Math.Max(1, height / 4);
-        var eighthWidth = Math.Max(1, width / 8);
-        var eighthHeight = Math.Max(1, height / 8);
-
-        var texDesc = new D3D11_TEXTURE2D_DESC
-        {
-            MipLevels = 1,
-            ArraySize = 1,
-            Format = format,
-            SampleDesc = new(1, 0),
-            Usage = D3D11_USAGE.D3D11_USAGE_DEFAULT,
-            CPUAccessFlags = 0,
-            MiscFlags = 0,
-        };
-
-        // Full-res SRV-only capture snapshot
-        texDesc.Width = (uint)width;
-        texDesc.Height = (uint)height;
-        texDesc.BindFlags = (uint)D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE;
-        fixed (ID3D11Texture2D** pp = &this.blurCaptureTexture.GetPinnableReference())
-            this.device.Get()->CreateTexture2D(&texDesc, null, pp).ThrowOnError();
-        var capSrvDesc = new D3D11_SHADER_RESOURCE_VIEW_DESC(
-            this.blurCaptureTexture, D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D);
-        fixed (ID3D11ShaderResourceView** pp = &this.blurCaptureSrv.GetPinnableReference())
-            this.device.Get()->CreateShaderResourceView(
-                (ID3D11Resource*)this.blurCaptureTexture.Get(), &capSrvDesc, pp).ThrowOnError();
-
-        texDesc.BindFlags = (uint)(D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE |
-                                   D3D11_BIND_FLAG.D3D11_BIND_RENDER_TARGET);
-
-        // Half-res: written by DS pass 1 and US pass 5; read by DS pass 2 and US+Comp pass 6
-        texDesc.Width = (uint)halfWidth;
-        texDesc.Height = (uint)halfHeight;
-        fixed (ID3D11Texture2D** pp = &this.blurHalfTexture.GetPinnableReference())
-            this.device.Get()->CreateTexture2D(&texDesc, null, pp).ThrowOnError();
-        var halfSrvDesc = new D3D11_SHADER_RESOURCE_VIEW_DESC(
-            this.blurHalfTexture, D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D);
-        fixed (ID3D11ShaderResourceView** pp = &this.blurHalfSrv.GetPinnableReference())
-            this.device.Get()->CreateShaderResourceView(
-                (ID3D11Resource*)this.blurHalfTexture.Get(), &halfSrvDesc, pp).ThrowOnError();
-        fixed (ID3D11RenderTargetView** pp = &this.blurHalfRtv.GetPinnableReference())
-            this.device.Get()->CreateRenderTargetView(
-                (ID3D11Resource*)this.blurHalfTexture.Get(), null, pp).ThrowOnError();
-
-        // Quarter-res: written by DS pass 2 and US pass 4; read by DS pass 3 and US pass 5
-        texDesc.Width = (uint)quarterWidth;
-        texDesc.Height = (uint)quarterHeight;
-        fixed (ID3D11Texture2D** pp = &this.blurQuarterTexture.GetPinnableReference())
-            this.device.Get()->CreateTexture2D(&texDesc, null, pp).ThrowOnError();
-        var quarterSrvDesc = new D3D11_SHADER_RESOURCE_VIEW_DESC(
-            this.blurQuarterTexture, D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D);
-        fixed (ID3D11ShaderResourceView** pp = &this.blurQuarterSrv.GetPinnableReference())
-            this.device.Get()->CreateShaderResourceView(
-                (ID3D11Resource*)this.blurQuarterTexture.Get(), &quarterSrvDesc, pp).ThrowOnError();
-        fixed (ID3D11RenderTargetView** pp = &this.blurQuarterRtv.GetPinnableReference())
-            this.device.Get()->CreateRenderTargetView(
-                (ID3D11Resource*)this.blurQuarterTexture.Get(), null, pp).ThrowOnError();
-
-        // Eighth-res: written by DS pass 3; read by US pass 4
-        texDesc.Width = (uint)eighthWidth;
-        texDesc.Height = (uint)eighthHeight;
-        fixed (ID3D11Texture2D** pp = &this.blurEighthTexture.GetPinnableReference())
-            this.device.Get()->CreateTexture2D(&texDesc, null, pp).ThrowOnError();
-        var eighthSrvDesc = new D3D11_SHADER_RESOURCE_VIEW_DESC(
-            this.blurEighthTexture, D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D);
-        fixed (ID3D11ShaderResourceView** pp = &this.blurEighthSrv.GetPinnableReference())
-            this.device.Get()->CreateShaderResourceView(
-                (ID3D11Resource*)this.blurEighthTexture.Get(), &eighthSrvDesc, pp).ThrowOnError();
-        fixed (ID3D11RenderTargetView** pp = &this.blurEighthRtv.GetPinnableReference())
-            this.device.Get()->CreateRenderTargetView(
-                (ID3D11Resource*)this.blurEighthTexture.Get(), null, pp).ThrowOnError();
-
-        this.blurTexWidth = width;
-        this.blurTexHeight = height;
-        this.blurTexFormat = format;
-    }
-
-    /// <summary>
     /// Builds fonts as necessary, and uploads the built data onto the GPU.<br />
     /// No-op if it has already been done.
     /// </summary>
@@ -1069,43 +1038,76 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     {
         ObjectDisposedException.ThrowIf(this.device.IsEmpty(), this);
 
-        if (this.fontTextures.Count != 0)
+        if (!this.fontsDirty)
             return;
 
         if (Service<Framework>.GetNullable() is not { IsFrameworkUnloading: false })
             return;
 
-        var io = ImGui.GetIO();
-        if (io.Fonts.Textures.Size == 0)
-            io.Fonts.Build();
+        var fonts = ImGui.GetIO().Fonts;
+        if (fonts.Textures.Size == 0 && !fonts.Build())
+            throw new InvalidOperationException("Could not build the ImGui font atlas.");
 
-        for (int textureIndex = 0, textureCount = io.Fonts.Textures.Size;
-             textureIndex < textureCount;
-             textureIndex++)
+        // ClearTexData leaves the published pages intact. Rebuilding an existing atlas here
+        // would require its original font inputs to still be alive.
+        if (fonts.Textures.Size == this.fontTextures.Length && fonts.Textures.Size > 0 &&
+            fonts.Textures[0].TexPixelsAlpha8 == null && fonts.Textures[0].TexPixelsRGBA32 == null)
         {
-            int width = 0, height = 0, bytespp = 0;
-            byte* fontPixels = null;
+            for (var i = 0; i < this.fontTextures.Length; i++)
+            {
+                if (fonts.Textures[i].TexID != this.fontTextures[i].Handle)
+                    throw new InvalidOperationException($"Missing ImGui font page {i}.");
+            }
 
-            // Build texture atlas
-            io.Fonts.GetTexDataAsRGBA32(
-                textureIndex,
-                &fontPixels,
-                ref width,
-                ref height,
-                ref bytespp);
-
-            var tex = this.CreateTexture2D(
-                new(fontPixels, width * height * bytespp),
-                new(width, height, (int)DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM, width * bytespp),
-                false,
-                false,
-                false,
-                $"Font#{textureIndex}");
-            io.Fonts.SetTexID(textureIndex, tex.Handle);
-            this.fontTextures.Add(tex);
+            this.fontsDirty = false;
+            return;
         }
 
-        io.Fonts.ClearTexData();
+        var pages = new IDalamudTextureWrap[fonts.Textures.Size];
+        try
+        {
+            for (var i = 0; i < pages.Length; i++)
+            {
+                int width = 0, height = 0, bytespp = 0;
+                byte* pixels = null;
+                fonts.GetTexDataAsRGBA32(i, &pixels, ref width, ref height, ref bytespp);
+                if (pixels == null)
+                    throw new InvalidOperationException($"Missing ImGui font page {i}.");
+
+                pages[i] = this.CreateTexture2D(
+                    new(pixels, width * height * bytespp),
+                    new(width, height, (int)DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM, width * bytespp),
+                    false,
+                    false,
+                    false,
+                    $"Font#{i}");
+            }
+        }
+        catch
+        {
+            // These pages were never exposed. A repeated failure can prevent frame retirement.
+            foreach (var page in pages)
+                ((IDeferredDisposable?)page)?.RealDispose();
+            throw;
+        }
+
+        var previous = this.fontTextures;
+        for (var i = 0; i < pages.Length; i++)
+            fonts.SetTexID(i, pages[i].Handle);
+        this.fontTextures = pages;
+        this.fontsDirty = false;
+        fonts.ClearTexData();
+        foreach (var page in previous)
+            page.Dispose();
+    }
+
+    private void ResetRenderState(ImDrawDataPtr drawData, ID3D11RenderTargetView* target)
+    {
+        var ctx = this.context.Get();
+        ctx->SetPredication(null, false);
+        D3D11DeviceContextStateBackup.ComputeShaderState.UnbindOutputs(this.featureLevel, ctx);
+        ctx->OMSetRenderTargets(1, &target, null);
+        this.SetupRenderState(drawData);
     }
 
     /// <summary>
@@ -1152,22 +1154,20 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     {
         ObjectDisposedException.ThrowIf(this.device.IsEmpty(), this);
 
-        var assembly = Assembly.GetExecutingAssembly();
-
         // Create the vertex shader
         if (this.vertexShader.IsEmpty() || this.inputLayout.IsEmpty())
         {
-            using var stream = assembly.GetManifestResourceStream("imgui-vertex.hlsl.bytes")!;
-            var array = ArrayPool<byte>.Shared.Rent((int)stream.Length);
-            stream.ReadExactly(array, 0, (int)stream.Length);
-            fixed (byte* pArray = array)
-            fixed (ID3D11VertexShader** ppShader = &this.vertexShader.GetPinnableReference())
-            fixed (ID3D11InputLayout** ppInputLayout = &this.inputLayout.GetPinnableReference())
+            using var stream = typeof(Dx11Renderer).Assembly.GetManifestResourceStream("imgui-vertex.hlsl.bytes")!;
+            using var code = MemoryPool<byte>.Shared.Rent((int)stream.Length);
+            stream.ReadExactly(code.Memory.Span[..(int)stream.Length]);
+            using var shader = default(ComPtr<ID3D11VertexShader>);
+            using var layout = default(ComPtr<ID3D11InputLayout>);
+            fixed (byte* pArray = code.Memory.Span)
             fixed (void* pszPosition = "POSITION"u8)
             fixed (void* pszTexCoord = "TEXCOORD"u8)
             fixed (void* pszColor = "COLOR"u8)
             {
-                this.device.Get()->CreateVertexShader(pArray, (nuint)stream.Length, null, ppShader).ThrowOnError();
+                this.device.Get()->CreateVertexShader(pArray, (nuint)stream.Length, null, shader.GetAddressOf()).ThrowOnError();
 
                 var ied = stackalloc D3D11_INPUT_ELEMENT_DESC[]
                 {
@@ -1190,24 +1190,17 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                         AlignedByteOffset = uint.MaxValue,
                     },
                 };
-                this.device.Get()->CreateInputLayout(ied, 3, pArray, (nuint)stream.Length, ppInputLayout)
+                this.device.Get()->CreateInputLayout(ied, 3, pArray, (nuint)stream.Length, layout.GetAddressOf())
                     .ThrowOnError();
             }
 
-            ArrayPool<byte>.Shared.Return(array);
+            shader.Swap(ref this.vertexShader);
+            layout.Swap(ref this.inputLayout);
         }
 
         // Create the pixel shader
         if (this.pixelShader.IsEmpty())
-        {
-            using var stream = assembly.GetManifestResourceStream("imgui-frag.hlsl.bytes")!;
-            var array = ArrayPool<byte>.Shared.Rent((int)stream.Length);
-            stream.ReadExactly(array, 0, (int)stream.Length);
-            fixed (byte* pArray = array)
-            fixed (ID3D11PixelShader** ppShader = &this.pixelShader.GetPinnableReference())
-                this.device.Get()->CreatePixelShader(pArray, (nuint)stream.Length, null, ppShader).ThrowOnError();
-            ArrayPool<byte>.Shared.Return(array);
-        }
+            this.CreatePixelShader("imgui-frag.hlsl.bytes", ref this.pixelShader);
 
         // Create the sampler state
         if (this.sampler.IsEmpty())
@@ -1332,50 +1325,26 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         // Create the blur fullscreen vertex shader
         if (this.blurFullscreenVertexShader.IsEmpty())
         {
-            using var stream = assembly.GetManifestResourceStream("blur-fullscreen.vs.bytes")!;
-            var array = ArrayPool<byte>.Shared.Rent((int)stream.Length);
-            stream.ReadExactly(array, 0, (int)stream.Length);
-            fixed (byte* pArray = array)
-            fixed (ID3D11VertexShader** ppShader = &this.blurFullscreenVertexShader.GetPinnableReference())
-                this.device.Get()->CreateVertexShader(pArray, (nuint)stream.Length, null, ppShader).ThrowOnError();
-            ArrayPool<byte>.Shared.Return(array);
+            using var stream = typeof(Dx11Renderer).Assembly.GetManifestResourceStream("blur-fullscreen.vs.bytes")!;
+            using var code = MemoryPool<byte>.Shared.Rent((int)stream.Length);
+            stream.ReadExactly(code.Memory.Span[..(int)stream.Length]);
+            using var shader = default(ComPtr<ID3D11VertexShader>);
+            fixed (byte* pArray = code.Memory.Span)
+                this.device.Get()->CreateVertexShader(pArray, (nuint)stream.Length, null, shader.GetAddressOf()).ThrowOnError();
+            shader.Swap(ref this.blurFullscreenVertexShader);
         }
 
         // Create the Kawase downsample pixel shader
         if (this.kawaseDownsamplePixelShader.IsEmpty())
-        {
-            using var stream = assembly.GetManifestResourceStream("kawase-downsample.ps.bytes")!;
-            var array = ArrayPool<byte>.Shared.Rent((int)stream.Length);
-            stream.ReadExactly(array, 0, (int)stream.Length);
-            fixed (byte* pArray = array)
-            fixed (ID3D11PixelShader** ppShader = &this.kawaseDownsamplePixelShader.GetPinnableReference())
-                this.device.Get()->CreatePixelShader(pArray, (nuint)stream.Length, null, ppShader).ThrowOnError();
-            ArrayPool<byte>.Shared.Return(array);
-        }
+            this.CreatePixelShader("kawase-downsample.ps.bytes", ref this.kawaseDownsamplePixelShader);
 
         // Create the Kawase intermediate upsample pixel shader
         if (this.kawaseUpsamplePixelShader.IsEmpty())
-        {
-            using var stream = assembly.GetManifestResourceStream("kawase-upsample.ps.bytes")!;
-            var array = ArrayPool<byte>.Shared.Rent((int)stream.Length);
-            stream.ReadExactly(array, 0, (int)stream.Length);
-            fixed (byte* pArray = array)
-            fixed (ID3D11PixelShader** ppShader = &this.kawaseUpsamplePixelShader.GetPinnableReference())
-                this.device.Get()->CreatePixelShader(pArray, (nuint)stream.Length, null, ppShader).ThrowOnError();
-            ArrayPool<byte>.Shared.Return(array);
-        }
+            this.CreatePixelShader("kawase-upsample.ps.bytes", ref this.kawaseUpsamplePixelShader);
 
         // Create the Kawase upsample + composite pixel shader
         if (this.kawaseUpsampleCompositePixelShader.IsEmpty())
-        {
-            using var stream = assembly.GetManifestResourceStream("kawase-upsample-composite.ps.bytes")!;
-            var array = ArrayPool<byte>.Shared.Rent((int)stream.Length);
-            stream.ReadExactly(array, 0, (int)stream.Length);
-            fixed (byte* pArray = array)
-            fixed (ID3D11PixelShader** ppShader = &this.kawaseUpsampleCompositePixelShader.GetPinnableReference())
-                this.device.Get()->CreatePixelShader(pArray, (nuint)stream.Length, null, ppShader).ThrowOnError();
-            ArrayPool<byte>.Shared.Return(array);
-        }
+            this.CreatePixelShader("kawase-upsample-composite.ps.bytes", ref this.kawaseUpsampleCompositePixelShader);
 
         // Create the blur constant buffer
         if (this.blurConstantBuffer.IsEmpty())
@@ -1389,75 +1358,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                 this.device.Get()->CreateBuffer(&bufferDesc, null, ppBuffer).ThrowOnError();
         }
 
-        // Load noise texture
-        if (this.blurNoiseTexture.IsEmpty())
-        {
-            using var pngStream = assembly.GetManifestResourceStream("blur-noise.png")!;
-            var pngBytes = ArrayPool<byte>.Shared.Rent((int)pngStream.Length);
-            pngStream.ReadExactly(pngBytes, 0, (int)pngStream.Length);
-
-            using var wicFactory = default(ComPtr<IWICImagingFactory>);
-            fixed (Guid* pclsid = &CLSID.CLSID_WICImagingFactory)
-            fixed (Guid* piid = &IID.IID_IWICImagingFactory)
-                CoCreateInstance(pclsid, null, (uint)CLSCTX.CLSCTX_INPROC_SERVER, piid,
-                    (void**)wicFactory.GetAddressOf()).ThrowOnError();
-
-            using var wicStream = default(ComPtr<IWICStream>);
-            wicFactory.Get()->CreateStream(wicStream.GetAddressOf()).ThrowOnError();
-            fixed (byte* pBytes = pngBytes)
-                wicStream.Get()->InitializeFromMemory(pBytes, (uint)pngStream.Length).ThrowOnError();
-
-            using var decoder = default(ComPtr<IWICBitmapDecoder>);
-            wicFactory.Get()->CreateDecoderFromStream(
-                    (IStream*)wicStream.Get(), null,
-                    WICDecodeOptions.WICDecodeMetadataCacheOnDemand,
-                    decoder.GetAddressOf()).ThrowOnError();
-
-            using var frame = default(ComPtr<IWICBitmapFrameDecode>);
-            decoder.Get()->GetFrame(0, frame.GetAddressOf()).ThrowOnError();
-
-            // Convert to BGRA32 for easy D3D11 upload
-            var targetFmt = GUID.GUID_WICPixelFormat32bppBGRA;
-            using var converter = default(ComPtr<IWICFormatConverter>);
-            wicFactory.Get()->CreateFormatConverter(converter.GetAddressOf()).ThrowOnError();
-            converter.Get()->Initialize(
-                    (IWICBitmapSource*)frame.Get(), &targetFmt,
-                    WICBitmapDitherType.WICBitmapDitherTypeNone,
-                    null, 0.0, WICBitmapPaletteType.WICBitmapPaletteTypeCustom).ThrowOnError();
-
-            uint noiseW, noiseH;
-            converter.Get()->GetSize(&noiseW, &noiseH).ThrowOnError();
-            var pitch = (uint)(noiseW * 4);
-            var pixelBytes = new byte[noiseH * pitch];
-            fixed (byte* pPixels = pixelBytes)
-            {
-                converter.Get()->CopyPixels(null, pitch, (uint)pixelBytes.Length, pPixels).ThrowOnError();
-
-                var noiseDesc = new D3D11_TEXTURE2D_DESC
-                {
-                    Width = noiseW,
-                    Height = noiseH,
-                    MipLevels = 1,
-                    ArraySize = 1,
-                    Format = DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc = new(1, 0),
-                    Usage = D3D11_USAGE.D3D11_USAGE_IMMUTABLE,
-                    BindFlags = (uint)D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE,
-                };
-                var subData = new D3D11_SUBRESOURCE_DATA { pSysMem = pPixels, SysMemPitch = pitch };
-                fixed (ID3D11Texture2D** pp = &this.blurNoiseTexture.GetPinnableReference())
-                    this.device.Get()->CreateTexture2D(&noiseDesc, &subData, pp).ThrowOnError();
-            }
-
-            var noiseSrvDesc = new D3D11_SHADER_RESOURCE_VIEW_DESC(
-                    this.blurNoiseTexture,
-                    D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D);
-            fixed (ID3D11ShaderResourceView** pp = &this.blurNoiseSrv.GetPinnableReference())
-                this.device.Get()->CreateShaderResourceView(
-                    (ID3D11Resource*)this.blurNoiseTexture.Get(), &noiseSrvDesc, pp).ThrowOnError();
-
-            ArrayPool<byte>.Shared.Return(pngBytes);
-        }
+        if (this.blurNoiseTexture.IsEmpty() || this.blurNoiseSrv.IsEmpty())
+            this.CreateNoiseTexture(MemoryPool<byte>.Shared);
 
         // Create the blur composite blend state with straight-alpha compositing
         if (this.blurBlendState.IsEmpty())
@@ -1484,6 +1386,88 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         }
 
         this.CreateFontsTexture();
+    }
+
+    private void CreatePixelShader(string name, ref ComPtr<ID3D11PixelShader> target)
+    {
+        using var stream = typeof(Dx11Renderer).Assembly.GetManifestResourceStream(name)!;
+        using var code = MemoryPool<byte>.Shared.Rent((int)stream.Length);
+        stream.ReadExactly(code.Memory.Span[..(int)stream.Length]);
+        using var shader = default(ComPtr<ID3D11PixelShader>);
+        fixed (byte* bytes = code.Memory.Span)
+            this.device.Get()->CreatePixelShader(bytes, (nuint)stream.Length, null, shader.GetAddressOf()).ThrowOnError();
+        shader.Swap(ref target);
+    }
+
+    private void CreateNoiseTexture(MemoryPool<byte> pool)
+    {
+        using var pngStream = typeof(Dx11Renderer).Assembly.GetManifestResourceStream("blur-noise.png")!;
+        using var pngBytes = pool.Rent((int)pngStream.Length);
+        pngStream.ReadExactly(pngBytes.Memory.Span[..(int)pngStream.Length]);
+
+        // WIC borrows the memory until the decoder and its stream are released.
+        fixed (byte* pBytes = pngBytes.Memory.Span)
+        {
+            using var wicFactory = default(ComPtr<IWICImagingFactory>);
+            fixed (Guid* pclsid = &CLSID.CLSID_WICImagingFactory)
+            fixed (Guid* piid = &IID.IID_IWICImagingFactory)
+                CoCreateInstance(pclsid, null, (uint)CLSCTX.CLSCTX_INPROC_SERVER, piid,
+                    (void**)wicFactory.GetAddressOf()).ThrowOnError();
+
+            using var wicStream = default(ComPtr<IWICStream>);
+            wicFactory.Get()->CreateStream(wicStream.GetAddressOf()).ThrowOnError();
+            wicStream.Get()->InitializeFromMemory(pBytes, (uint)pngStream.Length).ThrowOnError();
+
+            using var decoder = default(ComPtr<IWICBitmapDecoder>);
+            wicFactory.Get()->CreateDecoderFromStream(
+                    (IStream*)wicStream.Get(), null,
+                    WICDecodeOptions.WICDecodeMetadataCacheOnDemand,
+                    decoder.GetAddressOf()).ThrowOnError();
+
+            using var frame = default(ComPtr<IWICBitmapFrameDecode>);
+            decoder.Get()->GetFrame(0, frame.GetAddressOf()).ThrowOnError();
+
+            // Convert to BGRA32 for easy D3D11 upload
+            var targetFmt = GUID.GUID_WICPixelFormat32bppBGRA;
+            using var converter = default(ComPtr<IWICFormatConverter>);
+            wicFactory.Get()->CreateFormatConverter(converter.GetAddressOf()).ThrowOnError();
+            converter.Get()->Initialize(
+                    (IWICBitmapSource*)frame.Get(), &targetFmt,
+                    WICBitmapDitherType.WICBitmapDitherTypeNone,
+                    null, 0.0, WICBitmapPaletteType.WICBitmapPaletteTypeCustom).ThrowOnError();
+
+            uint noiseW, noiseH;
+            converter.Get()->GetSize(&noiseW, &noiseH).ThrowOnError();
+            var pitch = noiseW * 4;
+            var size = checked((int)(noiseH * pitch));
+            using var pixelBytes = pool.Rent(size);
+            using var texture = default(ComPtr<ID3D11Texture2D>);
+            fixed (byte* pPixels = pixelBytes.Memory.Span)
+            {
+                converter.Get()->CopyPixels(null, pitch, (uint)size, pPixels).ThrowOnError();
+
+                var noiseDesc = new D3D11_TEXTURE2D_DESC
+                {
+                    Width = noiseW,
+                    Height = noiseH,
+                    MipLevels = 1,
+                    ArraySize = 1,
+                    Format = DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc = new(1, 0),
+                    Usage = D3D11_USAGE.D3D11_USAGE_IMMUTABLE,
+                    BindFlags = (uint)D3D11_BIND_FLAG.D3D11_BIND_SHADER_RESOURCE,
+                };
+                var subData = new D3D11_SUBRESOURCE_DATA { pSysMem = pPixels, SysMemPitch = pitch };
+                this.device.Get()->CreateTexture2D(&noiseDesc, &subData, texture.GetAddressOf()).ThrowOnError();
+            }
+
+            using var view = default(ComPtr<ID3D11ShaderResourceView>);
+            this.device.Get()->CreateShaderResourceView(
+                (ID3D11Resource*)texture.Get(), null, view.GetAddressOf()).ThrowOnError();
+
+            texture.Swap(ref this.blurNoiseTexture);
+            view.Swap(ref this.blurNoiseSrv);
+        }
     }
 
     private void ReleaseUnmanagedResources()
@@ -1544,17 +1528,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         this.blurConstantBuffer.Reset();
         this.blurClampSampler.Reset();
         this.blurBlendState.Reset();
-        this.blurCaptureTexture.Reset();
-        this.blurCaptureSrv.Reset();
-        this.blurHalfTexture.Reset();
-        this.blurHalfSrv.Reset();
-        this.blurHalfRtv.Reset();
-        this.blurQuarterTexture.Reset();
-        this.blurQuarterSrv.Reset();
-        this.blurQuarterRtv.Reset();
-        this.blurEighthTexture.Reset();
-        this.blurEighthSrv.Reset();
-        this.blurEighthRtv.Reset();
+        this.ReleaseBlurScratch();
         this.blurNoiseTexture.Reset();
         this.blurNoiseSrv.Reset();
         this.dcompDevice.Reset();

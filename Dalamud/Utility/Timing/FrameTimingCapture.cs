@@ -58,7 +58,7 @@ internal static class FrameTimingCaptureTicks
     internal static long Add(long tick, long delta) => tick > long.MaxValue - delta ? long.MaxValue : tick + delta;
 }
 
-/// <summary>Bounds capture allocation and estimates capacity for a simple DXGI workload.</summary>
+/// <summary>Bounds capture allocation and estimates capacity across presentation routes.</summary>
 internal static class FrameTimingCaptureLimits
 {
     /// <summary>The record budget for manual and short timed captures.</summary>
@@ -66,9 +66,6 @@ internal static class FrameTimingCaptureLimits
 
     /// <summary>The largest record budget supported by the collector and file format.</summary>
     internal const int MaximumRecords = 640 * 1024;
-
-    /// <summary>Records for one successful update, kernel present, and DXGI present with one replay.</summary>
-    internal const int SimpleDxgiRecordsPerCycle = 34;
 
     /// <summary>The default number of callback cycles per second used for storage planning.</summary>
     internal const int DefaultPlanningCyclesPerSecond = 144;
@@ -79,9 +76,10 @@ internal static class FrameTimingCaptureLimits
     /// <summary>The upper bound for the timed storage planning rate.</summary>
     internal const int MaximumPlanningCyclesPerSecond = 1000;
 
-    private const int PlanningRecordsPerCycle = SimpleDxgiRecordsPerCycle + 2;
+    /// <summary>Allow for game fallback, both ReShade listeners and framework reacquisition, plus headroom.</summary>
+    internal const int PlanningRecordsPerCycle = 42;
 
-    /// <summary>Budgets timed storage with modest headroom over a basic DXGI workload.</summary>
+    /// <summary>Budgets timed storage for the busiest supported single-delivery path.</summary>
     /// <param name="duration">The measured duration, or null for a manual capture.</param>
     /// <param name="expectedCyclesPerSecond">The planning rate, not the chart's analysis target.</param>
     /// <returns>The fixed allocation for this capture, subject to the same hard cap at all rates.</returns>
@@ -121,8 +119,29 @@ internal sealed record FrameTimingFrozenCapture(
     {
     }
 
+    // A record copy may be used to build a shared view. Keep local callback evidence
+    // exclusively on the original instance published by the freeze worker.
+    private FrameTimingFrozenCapture(FrameTimingFrozenCapture source)
+    {
+        this.Options = source.Options;
+        this.StopReason = source.StopReason;
+        this.Summary = source.Summary;
+        this.ArmedTick = source.ArmedTick;
+        this.LeadInEvidence = source.LeadInEvidence;
+        this.LeadInCoverageComplete = source.LeadInCoverageComplete;
+        this.Qualification = source.Qualification;
+        this.Identity = source.Identity;
+        this.CollectorVersion = source.CollectorVersion;
+        this.Details = source.Details;
+        this.Gpu = source.Gpu;
+        this.DetailView = source.DetailView;
+    }
+
     /// <summary>Gets the recorder's identity for this capture, or zero for a capture not frozen by the recorder.</summary>
     internal long Identity { get; init; }
+
+    /// <summary>Gets the original file collector, or zero for a local capture.</summary>
+    internal int CollectorVersion { get; init; }
 
     /// <summary>Gets the independently bounded contributor evidence, if requested.</summary>
     internal FrameTimingDetails? Details { get; init; }
@@ -132,6 +151,9 @@ internal sealed record FrameTimingFrozenCapture(
 
     /// <summary>Gets the compact analysis prepared by the freeze worker.</summary>
     internal FrameTimingDetailProjection? DetailView { get; init; }
+
+    /// <summary>Gets the local monitor's slow callbacks, absent on imports and copies.</summary>
+    internal SlowCallbackSummary? SlowCallbacks { get; init; }
 
     /// <summary>Gets the open operations and coverage at the accepted cutoff.</summary>
     internal FrameTimingRecovery Recovery => this.Summary.Recovery;

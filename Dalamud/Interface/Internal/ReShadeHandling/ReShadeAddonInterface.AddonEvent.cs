@@ -4,7 +4,7 @@ namespace Dalamud.Interface.Internal.ReShadeHandling;
 internal sealed partial class ReShadeAddonInterface
 {
     /// <summary>Supported events emitted by ReShade.</summary>
-    private enum AddonEvent : uint
+    internal enum AddonEvent : uint
     {
 #pragma warning disable
 
@@ -117,9 +117,9 @@ internal sealed partial class ReShadeAddonInterface
         /// <item><description>IDXGISwapChain::ResizeBuffers</description></item>
         /// <item><description>IDXGISwapChain3::ResizeBuffers1</description></item>
         /// </list>
-        /// <para>Callback function signature: <c>void (api::swapchain *swapchain)</c></para>
+        /// <para>Callback function signature: <c>void (api::swapchain *swapchain, bool resize)</c></para>
         /// </summary>
-        InitSwapChain,
+        InitSwapChain = 6,
 
         /// <summary>
         /// Called on swap chain creation, before:
@@ -161,21 +161,21 @@ internal sealed partial class ReShadeAddonInterface
         /// <item><description>IDXGISwapChain::ResizeBuffers</description></item>
         /// <item><description>IDXGISwapChain1::ResizeBuffers1</description></item>
         /// </list>
-        /// <para>Callback function signature: <c>void (api::swapchain *swapchain)</c></para>
+        /// <para>Callback function signature: <c>void (api::swapchain *swapchain, bool resize)</c></para>
         /// </summary>
-        DestroySwapChain,
+        DestroySwapChain = 8,
 
         /// <summary>
         /// Called after effect runtime initialization (which happens after swap chain creation or a swap chain buffer resize).
         /// <para>Callback function signature: <c>void (api::effect_runtime *runtime)</c></para>
         /// </summary>
-        InitEffectRuntime,
+        InitEffectRuntime = 9,
 
         /// <summary>
         /// Called when an effect runtime is reset or destroyed.
         /// <para>Callback function signature: <c>void (api::effect_runtime *runtime)</c></para>
         /// </summary>
-        DestroyEffectRuntime,
+        DestroyEffectRuntime = 10,
 
         /// <summary>
         /// Called after successful sampler creation from:
@@ -1530,7 +1530,7 @@ internal sealed partial class ReShadeAddonInterface
         /// </list>
         /// <para>Callback function signature: <c>void (api::command_queue *queue, api::command_list *cmd_list)</c></para>
         /// </summary>
-        ExecuteCommandList,
+        ExecuteCommandList = 72,
 
         /// <summary>
         /// Called when a secondary command list is executed on a primary command list, before:
@@ -1566,7 +1566,7 @@ internal sealed partial class ReShadeAddonInterface
         /// <remarks>
         /// The source and destination rectangle arguments are optional and may be <see langword="nullptr"/> (which indicates the swap chain is presented in its entirety).
         /// </remarks>
-        Present,
+        Present = 74,
 
         /// <summary>
         /// Called before:
@@ -1635,7 +1635,7 @@ internal sealed partial class ReShadeAddonInterface
         /// <remarks>
         /// This is not called for effect runtimes in VR.
         /// </remarks>
-        ReShadeOverlay,
+        ReShadeOverlay = 81,
 
         /// <summary>
         /// Called after a screenshot was taken and saved to disk, with the path to the saved image file.

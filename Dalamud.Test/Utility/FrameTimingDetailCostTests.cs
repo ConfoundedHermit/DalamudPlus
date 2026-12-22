@@ -175,7 +175,7 @@ public class FrameTimingDetailCostTests(ITestOutputHelper output)
             recorder.StopCapture();
             var frozen = await FrozenAsync(recorder);
             Assert.Equal(cycles == Rate * Seconds ? FrameTimingCaptureStopReason.Deadline : FrameTimingCaptureStopReason.Manual, frozen.StopReason);
-            Assert.Equal(cycles * (FrameTimingCaptureLimits.SimpleDxgiRecordsPerCycle + (15 * (presents - 1))), frozen.Summary.Records.Count);
+            Assert.Equal(cycles * (FrameTimingCaptureCapacityTests.SimpleDxgiRecordsPerCycle + (15 * (presents - 1))), frozen.Summary.Records.Count);
             Assert.Equal(cycles * presents, frozen.Summary.Records.Count(row => row.Span == FrameTimingSpan.CaptureReplayEntry));
             if (groups != DetailGroup.None)
             {

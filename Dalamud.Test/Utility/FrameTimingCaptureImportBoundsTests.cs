@@ -5,6 +5,8 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 
+using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Utility.Timing;
 
 using Xunit;
@@ -25,29 +27,34 @@ public sealed class FrameTimingCaptureImportBoundsTests : IDisposable
         const int newlineBytes = 2;
         const long widestRecordBytes = 640;
         const long widestLossBytes = 128;
+        const long widestChangeBytes = 512;
         const long start = 1000;
         const long lostTick = long.MaxValue - 1;
         var capacity = FrameTimingCaptureLimits.MaximumRecords;
 
-        // Maximize the serialized width of every numeric and enum field. The writer does not
-        // need to emit these unrelated values together for the row size bound to hold.
+        // A replay entry can have a parent ID. Other rows can carry a role. Neither
+        // can have both. Maximize every other field even when combinations are impossible.
         var widestRecord = new FrameTimingRecord(
             long.MinValue, long.MinValue, long.MinValue, int.MinValue, LongestName<FrameTimingSource>(),
             LongestName<FrameTimingSpan>(), LongestName<FrameTimingRecordKind>(), LongestName<FrameTimingOutcome>(),
             LongestName<FrameTimingTarget>(), int.MinValue, long.MinValue, long.MinValue, long.MinValue,
             HasCaptureControls: false, ControlsWereVisible: true, ControlsGeneration: long.MinValue, SnapshotAgeSampleTick: long.MinValue,
             CadenceBeforeCaptureTick: long.MinValue, ReplayParentId: long.MinValue);
+        var withRole = widestRecord with { ReplayParentId = 0, Role = LongestName<FrameTimingRole>() };
+        var state = new ReShadeRoute(
+            LongestName<SwapChainOrder>(), LongestName<PresentationRoute>(), LongestName<RouteReason>(), 2,
+            LongestName<CallbackPolicy>(), LongestName<ReShadeCapability>(), false, LongestName<NvPresentDetector.DetectionResult>());
         ImmutableArray<FrameTimingRecordLoss> spanLosses = cadenceLoss ? [] : [new(lostTick, lostTick)];
         ImmutableArray<FrameTimingCaptureCadenceLoss> cadenceLosses = cadenceLoss
             ? [new(LongestName<FrameTimingSource>(), lostTick, lostTick)]
             : [];
         var summary = FrameTimingCaptureSummary.Create(
             1, start, long.MaxValue, 1000, capacity, 1, 0, true, [],
-            nonCadenceLosses: spanLosses, cadenceLosses: cadenceLosses);
+            nonCadenceLosses: spanLosses, cadenceLosses: cadenceLosses, routes: new([new(lostTick, state)]));
         var settings = new FrameTimingCaptureSettings(60, FrameTimingSource.None, false, false, "1", "revision", null);
         var notes = new FrameTimingCaptureNotes(string.Empty, string.Empty, false);
         var options = new FrameTimingCaptureOptions(TimeSpan.FromMilliseconds(500), null, settings, notes);
-        var capture = new FrameTimingFrozenCapture(options, FrameTimingCaptureStopReason.Manual, summary, start - 500, [widestRecord], true);
+        var capture = new FrameTimingFrozenCapture(options, FrameTimingCaptureStopReason.Manual, summary, start - 500, [widestRecord, withRole], true);
         var initialPath = Path.Combine(this.directory.FullName, "initial.frametime");
         FrameTimingCaptureFile.Write(initialPath, capture);
         var header = File.ReadLines(initialPath).Skip(1).First();
@@ -55,15 +62,20 @@ public sealed class FrameTimingCaptureImportBoundsTests : IDisposable
         FrameTimingCaptureFile.Write(largestHeaderPath, capture, notes with { Workload = new string('a', maxHeaderCharacters - header.Length) });
         var lines = File.ReadAllLines(largestHeaderPath);
 
-        Assert.Equal(4, lines.Length);
+        Assert.Equal(6, lines.Length);
         Assert.Equal(maxHeaderCharacters, lines[1].Length);
         Assert.InRange(Encoding.UTF8.GetByteCount(lines[2]) + newlineBytes, 1, widestLossBytes);
         Assert.InRange(Encoding.UTF8.GetByteCount(lines[3]) + newlineBytes, 1, widestRecordBytes);
+        Assert.InRange(Encoding.UTF8.GetByteCount(lines[4]) + newlineBytes, 1, widestRecordBytes);
+        Assert.InRange(Encoding.UTF8.GetByteCount(lines[5]) + newlineBytes, 1, widestChangeBytes);
+        Assert.All(lines, line => Assert.InRange(line.Length, 1, maxHeaderCharacters));
 
         // The writer permits at most one loss in total. Allow non-ASCII header metadata at up
         // to 3 bytes per UTF-16 code unit.
         var maximumHeaderAndSignatureBytes = (maxHeaderCharacters * 3) + Encoding.UTF8.GetByteCount(lines[0]) + (newlineBytes * 2);
-        var maximumBytes = maximumHeaderAndSignatureBytes + ((capacity + maxLeadInRows) * widestRecordBytes) + widestLossBytes;
+        // The contributor and GPU fixtures check their individual block and poll limits.
+        var maximumBytes = maximumHeaderAndSignatureBytes + ((capacity + maxLeadInRows) * widestRecordBytes) + widestLossBytes +
+                           (widestChangeBytes * FrameTimingRoutes.MaximumChanges) + ((79L + 28) * 1024 * 1024);
         Assert.InRange(maximumBytes, 1, FrameTimingCaptureFile.MaximumFileBytes);
 
         static TEnum LongestName<TEnum>()

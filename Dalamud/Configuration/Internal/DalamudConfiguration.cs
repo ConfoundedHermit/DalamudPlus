@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 
 using Dalamud.Game.Text;
@@ -49,13 +50,19 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
         Formatting = Formatting.Indented,
     };
 
+    // The framework owns dispatch until teardown takes over, potentially on an unload worker.
+    // Neither the background write nor QueueSave needs the writer lock.
+    private readonly Lock writerLock = new();
+    private readonly Lock saveQueueLock = new();
+
     [JsonIgnore]
     private string? configPath;
 
     [JsonIgnore]
-    private bool isSaveQueued;
+    private volatile bool isSaveQueued;
 
-    private Task? writeTask;
+    private bool savesClosed;
+    private Task writeTask = Task.CompletedTask;
 
     /// <summary>
     /// Delegate for the <see cref="DalamudConfiguration.DalamudConfigurationSaved"/> event that occurs when the dalamud configuration is saved.
@@ -602,11 +609,13 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
     }
 
     /// <summary>
-    /// Save the configuration at the path it was loaded from, at the next frame.
+    /// Request a save on the next frame with no write in progress.
     /// </summary>
     public void QueueSave()
     {
-        this.isSaveQueued = true;
+        using var scope = this.saveQueueLock.EnterScope();
+        if (!this.savesClosed)
+            this.isSaveQueued = true;
     }
 
     /// <summary>
@@ -614,30 +623,35 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
     /// </summary>
     public void ForceSave()
     {
-        this.Save();
-        this.isSaveQueued = false;
-        this.writeTask?.GetAwaiter().GetResult();
+        if (this.writerLock.IsHeldByCurrentThread)
+            return;
+
+        ThreadSafety.AssertMainThread();
+        this.Flush(closing: false);
     }
 
     /// <inheritdoc/>
-    void IInternalDisposableService.DisposeService()
-    {
-        // Make sure that we save, if a save is queued while we are shutting down
-        this.Update();
-
-        // Wait for the write task to finish
-        this.writeTask?.Wait();
-    }
+    void IInternalDisposableService.DisposeService() => this.Flush(closing: true);
 
     /// <summary>
     /// Save the file, if needed. Only needs to be done once a frame.
     /// </summary>
     internal void Update()
     {
-        if (this.isSaveQueued)
+        if (!this.isSaveQueued || this.writerLock.IsHeldByCurrentThread || !this.writerLock.TryEnter())
+            return;
+
+        try
         {
+            if (!this.writeTask.IsCompleted)
+                return;
+
+            ThreadSafety.AssertMainThread();
             this.Save();
-            this.isSaveQueued = false;
+        }
+        finally
+        {
+            this.writerLock.Exit();
         }
     }
 
@@ -685,31 +699,42 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
         this.ThirdRepoList.RemoveAll(repo => repo.Url.IsNullOrEmpty());
     }
 
-    private void Save()
+    private void Flush(bool closing)
     {
-        ThreadSafety.AssertMainThread();
-        if (this.configPath is null)
-            throw new InvalidOperationException("configPath is not set.");
+        using var scope = this.writerLock.EnterScope();
+        if (this.savesClosed)
+            return;
 
-        // Wait for previous write to finish
-        this.writeTask?.Wait();
+        this.writeTask.GetAwaiter().GetResult();
+        this.Save(force: !closing, closing: closing);
+        this.writeTask.GetAwaiter().GetResult();
+    }
 
-        this.writeTask = Task.Run(async () =>
+    private void Save(bool force = false, bool closing = false)
+    {
+        // Accept requests through the preceding write, then close before the final notification.
+        using (this.saveQueueLock.EnterScope())
         {
-            await Service<ReliableFileStorage>.Get().WriteAllTextAsync(
-                                                   this.configPath,
-                                                   JsonConvert.SerializeObject(this, SerializerSettings));
-            Log.Verbose("Configuration saved");
-        }).ContinueWith(t =>
+            if (this.savesClosed)
+                return;
+
+            this.savesClosed = closing;
+            if (!this.isSaveQueued && !force)
+                return;
+
+            this.isSaveQueued = false;
+        }
+
+        try
         {
-            if (t.IsFaulted)
-            {
-                Log.Error(
-                    t.Exception,
-                    "Failed to save configuration to {Path}",
-                    this.configPath);
-            }
-        });
+            var path = this.configPath ?? throw new InvalidOperationException("configPath is not set.");
+            this.writeTask = Task.Run(() => this.WriteAsync(path));
+        }
+        catch
+        {
+            this.QueueSave();
+            throw;
+        }
 
         foreach (var action in Delegate.EnumerateInvocationList(this.DalamudConfigurationSaved))
         {
@@ -721,6 +746,20 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
             {
                 Log.Error(ex, "Exception during raise of {handler}", action.Method);
             }
+        }
+    }
+
+    private async Task WriteAsync(string path)
+    {
+        try
+        {
+            await Service<ReliableFileStorage>.Get().WriteAllTextAsync(
+                path, JsonConvert.SerializeObject(this, SerializerSettings));
+            Log.Verbose("Configuration saved");
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Failed to save configuration to {Path}", path);
         }
     }
 }

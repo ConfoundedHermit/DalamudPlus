@@ -49,6 +49,8 @@ internal class PluginCategoryManager
         // order doesn't matter, all tag driven categories should have Id >= FirstTagBasedCategoryId
     ];
 
+    private readonly Dictionary<PluginManifest, CategoryKind[]> mapPluginCategories = new(ReferenceEqualityComparer.Instance);
+
     private GroupInfo[] groupList =
     [
         new(GroupKind.DevTools, () => Locs.Group_DevTools, CategoryKind.DevInstalled, CategoryKind.IconTester),
@@ -63,7 +65,6 @@ internal class PluginCategoryManager
     private CategoryKind currentCategoryKind = CategoryKind.All;
     private bool isContentDirty;
 
-    private Dictionary<PluginManifest, CategoryKind[]> mapPluginCategories = [];
     private List<CategoryKind> highlightedCategoryKinds = [];
 
     /// <summary>
@@ -353,14 +354,15 @@ internal class PluginCategoryManager
     }
 
     /// <summary>
-    /// Filters list of available plugins based on currently selected category.
+    /// Filters matching catalog positions based on the currently selected category.
     /// Resets <see cref="IsContentDirty"/>.
     /// </summary>
-    /// <param name="plugins">List of available plugins to install.</param>
-    /// <returns>Filtered list of plugins.</returns>
-    public List<PluginManifest> GetCurrentCategoryContent(IEnumerable<PluginManifest> plugins)
+    /// <param name="plugins">Available plugins in catalog order.</param>
+    /// <param name="matches">Positions that passed the search filter.</param>
+    /// <returns>Matching positions in display order.</returns>
+    public List<int> GetCurrentCategoryContent(IReadOnlyList<PluginManifest> plugins, List<int> matches)
     {
-        var result = new List<PluginManifest>();
+        List<int> result = [];
 
         if (this.IsSelectionValid)
         {
@@ -372,20 +374,20 @@ internal class PluginCategoryManager
 
             if (includeAll)
             {
-                result.AddRange(plugins);
+                result = matches;
             }
             else
             {
                 var selectedCategoryInfo = Array.Find(this.categoryList, x => x.CategoryKind == this.currentCategoryKind);
 
-                foreach (var plugin in plugins)
+                foreach (var position in matches)
                 {
-                    if (this.mapPluginCategories.TryGetValue(plugin, out var pluginCategoryIds))
+                    if (this.mapPluginCategories.TryGetValue(plugins[position], out var pluginCategoryIds))
                     {
                         var matchIdx = Array.IndexOf(pluginCategoryIds, selectedCategoryInfo.CategoryKind);
                         if (matchIdx >= 0)
                         {
-                            result.Add(plugin);
+                            result.Add(position);
                         }
                     }
                 }

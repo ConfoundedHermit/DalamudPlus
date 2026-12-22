@@ -465,7 +465,9 @@ internal sealed class Framework : IInternalDisposableService, IFramework
 
         try
         {
+            using var configuration = FrameTimingDetail.BeginStage(CallbackPhase.Configuration);
             this.configuration.Update();
+            configuration.End();
         }
         catch (Exception ex)
         {
@@ -491,18 +493,20 @@ internal sealed class Framework : IInternalDisposableService, IFramework
             this.tickDelayedTaskCompletionSources.Remove(k, out _);
         }
 
-        if (StatsEnabled)
+        var trackScheduler = StatsEnabled;
+        using (var scheduler = FrameTimingDetail.BeginStage(CallbackPhase.Scheduler))
         {
-            StatsStopwatch.Restart();
+            if (trackScheduler)
+                StatsStopwatch.Restart();
             this.frameworkThreadTaskScheduler.Run();
-            StatsStopwatch.Stop();
+            if (trackScheduler)
+                StatsStopwatch.Stop();
 
+            scheduler.End();
+        }
+
+        if (trackScheduler)
             AddToStats(nameof(this.frameworkThreadTaskScheduler), StatsStopwatch.Elapsed.TotalMilliseconds);
-        }
-        else
-        {
-            this.frameworkThreadTaskScheduler.Run();
-        }
 
         // Only call Update as long as we're in the actual Framework loop
         if (this.DispatchUpdateEvents)

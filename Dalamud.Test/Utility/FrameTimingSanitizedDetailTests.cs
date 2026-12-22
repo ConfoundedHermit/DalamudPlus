@@ -7,6 +7,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 
+using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Test.Interface;
 using Dalamud.Utility.Timing;
 
@@ -16,8 +18,187 @@ namespace Dalamud.Test.Utility;
 
 public sealed class FrameTimingSanitizedDetailTests : IDisposable
 {
-    private const int RowBytes = 92;
+    private const int RowBytes = 93;
     private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("capture-雪-");
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LocalCallbackOwnersNeverEnterSanitizedFilesOrRemapping(bool gpu)
+    {
+        var original = WithOptionalGpu(gpu);
+        var local = original with
+        {
+            SlowCallbacks = new(
+                [new(7, 0, 7, 0, 1000, 1900, new("LocalOnly", 777), 0, CallbackPhase.OpenConfig, DetailResult.Completed)],
+                1, 2, 3),
+        };
+        var path = this.WriteBothWays(local);
+        var reference = this.PathFor("without-callbacks");
+        FrameTimingCaptureFile.Write(reference, original, sanitize: true);
+        Assert.Equal(File.ReadAllBytes(reference), File.ReadAllBytes(path));
+        var imported = FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken).Capture;
+        Assert.Null(imported.SlowCallbacks);
+        Assert.Equal(gpu ? 8 : 7, imported.CollectorVersion);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EarlierCollectorsKeepOriginalVersionAndContributorLayoutThroughConversion(bool gpu)
+    {
+        var version = gpu ? 6 : 5;
+        var original = WithOptionalGpu(gpu) with { CollectorVersion = version };
+        var path = this.WriteBothWays(original);
+        var token = TestContext.Current.CancellationToken;
+        var document = FrameTimingCaptureFile.Read(path, token);
+        Assert.Equal(version, document.CollectorVersion);
+        Assert.Equal(version, FrameTimingCaptureFile.VersionFor(document.Capture));
+        Assert.Null(document.Capture.Summary.Routes);
+        Assert.True(document.IsSanitized);
+        Assert.False(document.CanSanitize);
+
+        var lines = File.ReadAllLines(path);
+        Assert.DoesNotContain("\"routes\"", lines[1]);
+        Assert.DoesNotContain("\"route\"", lines[1]);
+        Assert.DoesNotContain(lines, line => line.Contains("\"role\"", StringComparison.Ordinal));
+        var block = Convert.FromBase64String(lines[4][1..^1]);
+        Assert.Equal(92 * document.Capture.Details!.Records.Length, block.Length);
+        Assert.Equal(30, block[88]); // CustomCallback
+        Assert.Equal(3, block[90]); // CaptureWhole
+        Assert.Equal(18, block[(3 * 92) + 88]); // MainReplay
+
+        block[89] = (byte)FrameTimingSource.GameOverlay;
+        lines[4] = JsonSerializer.Serialize(block);
+        File.WriteAllLines(path, lines);
+        Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Read(path, token));
+    }
+
+    [Theory]
+    [InlineData(nameof(DetailPhase.MainReplay), nameof(FrameTimingRole.Correlation))]
+    [InlineData(nameof(DetailPhase.MainRender), nameof(FrameTimingRole.Observation))]
+    public void RendererContributorsCannotBelongToNonDrawingListeners(string phase, string role)
+    {
+        var renderer = Row(340, Enum.Parse<DetailPhase>(phase)) with
+        {
+            Source = FrameTimingSource.ReShadePresent, Role = FrameTimingRole.Draw,
+            Link = phase == nameof(DetailPhase.MainReplay) ? 991 : 0,
+        };
+        var capture = Capture(DetailGroup.Core, [renderer], [], records:
+        [
+            new(991, 1100, 1100, renderer.ThreadId, renderer.Source, FrameTimingSpan.CaptureReplayEntry,
+                FrameTimingRecordKind.Point, ReplayParentId: 700),
+        ]);
+        var path = this.PathFor("renderer");
+        var token = TestContext.Current.CancellationToken;
+        FrameTimingCaptureFile.Write(path, capture);
+        var (_, digest) = FrameTimingCaptureFile.ReadForInspection(path, token);
+        var lines = File.ReadAllLines(path);
+        var block = Convert.FromBase64String(lines[^1][1..^1]);
+        Assert.Equal(RowBytes, block.Length);
+        block[^1] = (byte)Enum.Parse<FrameTimingRole>(role);
+        lines[^1] = JsonSerializer.Serialize(block);
+        File.WriteAllLines(path, lines);
+        Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.ReadForInspection(path, token));
+        Assert.Throws<FrameTimingSourceChangedException>(() =>
+            FrameTimingCaptureFile.ConvertToSanitized(path, digest, this.PathFor("converted"), token));
+        var invalid = capture with { Details = capture.Details! with { Records = [renderer with { Role = Enum.Parse<FrameTimingRole>(role) }] } };
+        Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Write(this.PathFor("shared"), invalid, sanitize: true));
+    }
+
+    [Theory]
+    [InlineData("role", false)]
+    [InlineData("thread", false)]
+    [InlineData("start", false)]
+    [InlineData("end", false)]
+    [InlineData("framework", false)]
+    [InlineData("framework", true)]
+    [InlineData("kernel", false)]
+    [InlineData("kernel", true)]
+    [InlineData("replay", false)]
+    [InlineData("replay", true)]
+    [InlineData("frameworkSource", false)]
+    [InlineData("frameworkSource", true)]
+    [InlineData("kernelSource", false)]
+    [InlineData("kernelSource", true)]
+    public void ContributorOnlyParentMustBeAbleToEncloseTheRendererEntry(string conflict, bool gpu)
+    {
+        var parent = Row(310, DetailPhase.OverlayCallback) with
+        {
+            StartTick = 900, EndTick = 0, EndThreadId = 0, Result = DetailResult.Unknown, Link = 700,
+            Source = FrameTimingSource.ReShadePresent, Role = FrameTimingRole.Draw,
+        };
+        parent = conflict switch
+        {
+            "role" => parent with { Role = FrameTimingRole.Correlation },
+            "thread" => parent with { ThreadId = parent.ThreadId + 1 },
+            "start" => parent with { StartTick = 1500 },
+            "end" => parent with { EndTick = 1400, EndThreadId = parent.ThreadId, Result = DetailResult.Completed },
+            "framework" => parent with { Phase = DetailPhase.FrameworkUpdate, Source = FrameTimingSource.FrameworkUpdate, Role = default },
+            "kernel" => parent with { Phase = DetailPhase.KernelPresent, Source = FrameTimingSource.KernelPresent, Role = default },
+            "replay" => parent with { Phase = DetailPhase.MainReplay },
+            "frameworkSource" => parent with { Source = FrameTimingSource.FrameworkUpdate, Role = default },
+            "kernelSource" => parent with { Source = FrameTimingSource.KernelPresent, Role = default },
+            _ => throw new ArgumentOutOfRangeException(nameof(conflict)),
+        };
+        var source = conflict is "frameworkSource" or "kernelSource" ? FrameTimingSource.None : FrameTimingSource.ReShadePresent;
+        var capture = Capture(gpu ? FrameTimingGpu.RequiredGroups : DetailGroup.Core, [parent], [], gpu ? [] : default, records:
+        [
+            new(991, 1450, 1450, 710, source, FrameTimingSpan.CaptureReplayEntry,
+                FrameTimingRecordKind.Point, ReplayParentId: 700),
+        ]);
+        var path = this.PathFor("bad-parent");
+        FrameTimingCaptureFile.Write(path, capture);
+        var token = TestContext.Current.CancellationToken;
+        Assert.Contains("parent contributor", Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.ReadForInspection(path, token)).Message);
+        Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Write(this.PathFor("shared"), capture, sanitize: true));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ConvertedRoutesRetainRolesAndShiftChangesAndUncertaintyWithTheCapture(bool gpu)
+    {
+        var capture = WithOptionalGpu(gpu);
+        var armed = new ReShadeRoute(SwapChainOrder.ReShadeAboveNvPresent, PresentationRoute.Game, RouteReason.Observing,
+                                     0, CallbackPolicy.Direct, ReShadeCapability.Full, true, NvPresentDetector.DetectionResult.Detected);
+        var late = armed with { Route = PresentationRoute.Late, Reason = RouteReason.Ready };
+        var fallback = armed with { Reason = RouteReason.Strike, Strikes = 1 };
+        var routes = new FrameTimingRoutes([new(1000, late), new(1300, fallback)], 1850);
+        var details = capture.Details!;
+        var summary = FrameTimingCaptureSummary.Create(
+            700, 1000, 2000, 1000, 32, 0, 0, true,
+            [
+                .. capture.Summary.Records.Select(row => row.Span == FrameTimingSpan.CaptureReplayEntry ? row with { Source = fallback.Source } : row),
+                new(11, 1050, 1050, 90, FrameTimingSource.ReShadePresent, FrameTimingSpan.OverlayCallback,
+                    FrameTimingRecordKind.Cadence, Role: FrameTimingRole.Correlation),
+                new(12, 1100, 1100, 90, late.Source, FrameTimingSpan.OverlayCallback, FrameTimingRecordKind.Cadence, Role: FrameTimingRole.Draw),
+                new(12, 1110, 1110, 90, late.Source, FrameTimingSpan.MainDelivery, FrameTimingRecordKind.Point,
+                    Target: FrameTimingTarget.Display, Role: FrameTimingRole.Draw),
+            ], routes: routes);
+        var original = capture with
+        {
+            Options = capture.Options with { Settings = capture.Options.Settings with { EffectivePresentationSource = armed.Source, Route = armed } },
+            Summary = summary,
+            Details = details with
+            {
+                Records = details.Records.Select(row => row.RootId == 310 ? row with { Source = fallback.Source, Role = FrameTimingRole.Draw } : row)
+                                 .ToImmutableArray(),
+            },
+        };
+        var path = this.WriteBothWays(original);
+        var converted = FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken).Capture;
+        Assert.Equal(gpu ? 8 : 7, converted.CollectorVersion);
+        Assert.Equal(armed, converted.Options.Settings.Route);
+        var history = Assert.IsType<FrameTimingRoutes>(converted.Summary.Routes);
+        Assert.Equal<FrameTimingRouteChange>([new(201, late), new(501, fallback)], history.Changes);
+        Assert.Equal(1051, history.UncertainFromTick);
+        Assert.Equal(FrameTimingRole.Draw, converted.Details!.Records[2].Role);
+        Assert.Equal(fallback.Source, Assert.Single(converted.Recovery.Operations, row => row.Span == FrameTimingSpan.CaptureReplayEntry).Source);
+        var correlation = Assert.Single(converted.Summary.Records, row => row.Role == FrameTimingRole.Correlation);
+        Assert.Equal(FrameTimingSource.ReShadePresent, correlation.Source);
+        Assert.Equal(late.Source, Assert.Single(converted.Summary.Records, row => row.Span == FrameTimingSpan.MainDelivery).Source);
+    }
 
     [Theory]
     [InlineData(true)]
@@ -28,7 +209,7 @@ public sealed class FrameTimingSanitizedDetailTests : IDisposable
         var path = this.WriteBothWays(original);
         var document = FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken);
         Assert.True(document.IsSanitized);
-        Assert.Equal(6, document.CollectorVersion);
+        Assert.Equal(8, document.CollectorVersion);
         var capture = document.Capture;
         var details = Assert.IsType<FrameTimingDetails>(capture.Details);
         Assert.Equal(original.Options.Details, details.Groups);
@@ -154,6 +335,33 @@ public sealed class FrameTimingSanitizedDetailTests : IDisposable
     }
 
     [Fact]
+    public void SanitizedReadbackPollsRetainTheSubmissionAndElapsedTime()
+    {
+        var submission = Row(300, DetailPhase.ReadbackTexture) with { Result = DetailResult.Created };
+        var busy = Row(350, DetailPhase.ReadbackTexture) with
+        {
+            Link = submission.Id, StartTick = 1200, EndTick = 1210, Result = DetailResult.Contended,
+        };
+        var ready = Row(400, DetailPhase.ReadbackTexture) with { Link = submission.Id, StartTick = 1300, EndTick = 1320 };
+        var capture = Capture(DetailGroup.Readback, [submission, busy, ready], []);
+        var frozen = FrameTimingDetailProjection.Create(capture.Details!, capture.Summary, TestContext.Current.CancellationToken);
+        Assert.Equal(0, frozen.MissingLinks);
+        var observed = Assert.Single(frozen.Distributions, row => row.Measurement == DetailMeasurement.ReadbackLatency);
+        Assert.Equal(220, observed.Statistics.Max);
+        var document = FrameTimingCaptureFile.Read(this.WriteBothWays(capture), TestContext.Current.CancellationToken);
+        var rows = document.Capture.Details!.Records;
+        Assert.Equal([1L, 2L, 3L], rows.Select(row => row.Id));
+        Assert.Equal([0L, 1L, 1L], rows.Select(row => row.Link));
+        Assert.Equal(220, rows[2].EndTick - rows[0].StartTick);
+        var latency = Assert.Single(document.Capture.DetailView!.Distributions, row => row.Measurement == DetailMeasurement.ReadbackLatency);
+        Assert.Equal(observed.Statistics, latency.Statistics);
+        Assert.Equal(rows[2].Id, latency.Longest.Id);
+
+        var invalid = Capture(DetailGroup.Readback, [submission with { Phase = DetailPhase.ReadbackMap }, ready], []);
+        Assert.Throws<InvalidDataException>(() => FrameTimingCaptureFile.Write(this.PathFor("invalid"), invalid, sanitize: true));
+    }
+
+    [Fact]
     public void SummaryAndContributorLinksUseSeparateMapsIncludingMissingOrigins()
     {
         var rows = ImmutableArray.Create(
@@ -170,11 +378,18 @@ public sealed class FrameTimingSanitizedDetailTests : IDisposable
             Row(950, DetailPhase.Step) with { EndTick = 1300 },
             Row(970, DetailPhase.UiFinalize) with { ParentId = 950, RootId = 950 },
             Row(990, DetailPhase.ViewportReadback) with { Target = 77 });
-        var document = FrameTimingCaptureFile.Read(this.WriteBothWays(Capture(DetailGroup.All, rows, [])), TestContext.Current.CancellationToken);
-        Assert.Equal(5, document.CollectorVersion);
+        // The missing callback and the missing ExecuteAfter submission can have the same numeric ID.
+        var capture = Capture(DetailGroup.All, rows, [], records:
+        [
+            new(991, 1450, 1450, 710, FrameTimingSource.GameOverlay, FrameTimingSpan.CaptureReplayEntry,
+                FrameTimingRecordKind.Point, ReplayParentId: 530),
+        ]);
+        var document = FrameTimingCaptureFile.Read(this.WriteBothWays(capture), TestContext.Current.CancellationToken);
+        Assert.Equal(7, document.CollectorVersion);
         var mapped = document.Capture.Details!.Records;
         Assert.Equal([9L, 1L, 10L, 11L, 8L, 4L, 5L, 6L, 7L, 14L, 12L, 13L, 15L], mapped.Select(row => row.Id));
-        Assert.Equal([1L, 0L, 2L, 2L, 3L, 3L, 1L, 2L, 4L, 0L, 0L, 0L, 0L], mapped.Select(row => row.Link));
+        Assert.Equal([1L, 0L, 2L, 2L, 3L, 3L, 1L, 2L, 5L, 0L, 0L, 0L, 0L], mapped.Select(row => row.Link));
+        Assert.Equal(4L, Assert.Single(document.Capture.Recovery.Operations).ParentOperationId);
         Assert.Equal((1U, 1U), (mapped[^4].Target, mapped[^1].Target));
         var view = document.Capture.DetailView!;
         Assert.Equal(3, view.MissingLinks);
@@ -230,7 +445,7 @@ public sealed class FrameTimingSanitizedDetailTests : IDisposable
     {
         var capture = Capture(DetailGroup.All, [], [new("unused/path", 711)], gpu ? [] : default);
         var result = FrameTimingCaptureFile.Read(this.WriteBothWays(capture), TestContext.Current.CancellationToken);
-        Assert.Equal(gpu ? 6 : 5, result.CollectorVersion);
+        Assert.Equal(gpu ? 8 : 7, result.CollectorVersion);
         var details = Assert.IsType<FrameTimingDetails>(result.Capture.Details);
         Assert.Empty(details.Records);
         Assert.Empty(details.Owners);
@@ -436,6 +651,12 @@ public sealed class FrameTimingSanitizedDetailTests : IDisposable
                 new(991, 1450, 1450, 90, FrameTimingSource.None, FrameTimingSpan.CaptureReplayEntry, FrameTimingRecordKind.Point,
                     SnapshotId: 9001, SnapshotAgeTicks: 400, ReplayParentId: 700),
             ]);
+    }
+
+    private static FrameTimingFrozenCapture WithOptionalGpu(bool gpu)
+    {
+        var capture = GpuCapture(plugins: false);
+        return gpu ? capture : capture with { Options = capture.Options with { GpuTiming = false }, Gpu = null };
     }
 
     private static FrameTimingFrozenCapture Capture(

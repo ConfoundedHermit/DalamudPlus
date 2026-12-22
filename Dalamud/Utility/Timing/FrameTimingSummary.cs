@@ -40,6 +40,9 @@ internal sealed record FrameTimingSummary(
     /// <summary>Gets the frequency for all raw ticks in the view.</summary>
     internal long ClockFrequency { get; init; } = Stopwatch.Frequency;
 
+    /// <summary>Gets the retained route history, or null for collectors with raw callback cadence only.</summary>
+    internal FrameTimingRoutes? Routes { get; init; }
+
     /// <summary>Gets cutoff evidence for a frozen capture.</summary>
     internal FrameTimingRecovery Recovery { get; init; } = FrameTimingRecovery.Empty;
 
@@ -61,6 +64,19 @@ internal sealed record FrameTimingSummary(
 
     /// <summary>Gets the endpoint bounds of lost spans and events when the read validated the loss metadata.</summary>
     internal ImmutableArray<FrameTimingRecordLoss> NonCadenceLosses { get; init; } = [];
+
+    /// <summary>Separates admitted listeners from rejected and unresolved callback entries.</summary>
+    /// <param name="source">The callback's recorded source.</param>
+    /// <param name="operationId">The callback operation ID.</param>
+    /// <returns>The effective role for elapsed and contributor statistics.</returns>
+    internal FrameTimingRole DrawRole(FrameTimingSource source, long operationId)
+    {
+        // The cadence array follows source order, excluding None.
+        var index = (int)source - 1;
+        return (uint)index < this.Cadence.Length
+                   ? this.Cadence[index].Matched?.GetRole(operationId) ?? FrameTimingRole.Unknown
+                   : FrameTimingRole.Unknown;
+    }
 
     /// <summary>Checks record coverage for a selection with an inclusive start and an exclusive end.</summary>
     /// <param name="startTick">The inclusive selection start.</param>
@@ -86,6 +102,9 @@ internal sealed record FrameTimingCadence(
     ImmutableArray<FrameTimingRecord> Entries,
     ImmutableArray<FrameTimingInterval> Intervals)
 {
+    /// <summary>Gets main deliveries for route-aware overlay cadence. Raw callback entries remain available independently.</summary>
+    internal FrameTimingMatchedCadence? Matched { get; init; }
+
     /// <summary>Gets a value indicating whether the read supports checking cadence coverage of a subrange.</summary>
     internal bool ReadValidated { get; init; }
 

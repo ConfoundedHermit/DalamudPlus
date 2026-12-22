@@ -4,6 +4,8 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
+using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Utility.Timing;
 
 using Xunit;
@@ -48,7 +50,7 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
         var frozen = Assert.IsType<FrameTimingFrozenCapture>(recorder.FrozenCapture);
         Assert.Equal(frozen.Identity, armed.CaptureId);
         Assert.Equal(armed with { IsCompleted = true }, recorder.AutomaticExport);
-        Assert.Equal(Timed, FrameTimingCaptureFile.Read(this.Destination).Capture.Options);
+        Assert.Equal(Timed, FrameTimingCaptureFile.Read(this.Destination, TestContext.Current.CancellationToken).Capture.Options);
         var contents = File.ReadAllText(this.Destination);
         Assert.DoesNotContain("automatic.frametime", contents);
         Assert.DoesNotContain(this.directory.Name, contents);
@@ -59,6 +61,45 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
         await WaitForIdleAsync(recorder);
         Assert.Single(this.directory.GetFileSystemInfos());
         Assert.Equal(1, writes);
+    }
+
+    [Fact]
+    public async Task ExhaustedRouteStoragePreservesUncertaintyThroughAutomaticExportAndSharing()
+    {
+        var recorder = this.CreateRecorder();
+        var game = new ReShadeRoute(SwapChainOrder.ReShadeAboveNvPresent, PresentationRoute.Game, RouteReason.NoRuntime,
+                                    Policy: CallbackPolicy.Direct, Capability: ReShadeCapability.Full, Recognized: true,
+                                    NvPresent: NvPresentDetector.DetectionResult.Detected);
+        var late = game with { Route = PresentationRoute.Late, Reason = RouteReason.Ready };
+        recorder.SetRoute(game);
+        Assert.True(recorder.TryStartCapture(Timed, out var error, automaticExportPath: this.Destination), error);
+        for (var i = 1; i <= FrameTimingRoutes.MaximumChanges + 1; i++)
+        {
+            this.clock.SetTick(1000 + i);
+            recorder.SetRoute(i % 2 == 0 ? game : late);
+        }
+
+        this.clock.SetTick(61000);
+        recorder.StopCapture();
+        await WaitForIdleAsync(recorder);
+        Assert.Null(recorder.AutomaticExport!.Error);
+        var token = TestContext.Current.CancellationToken;
+        var (document, digest) = FrameTimingCaptureFile.ReadForInspection(this.Destination, token);
+        var routes = Assert.IsType<FrameTimingRoutes>(document.Capture.Summary.Routes);
+        Assert.Equal(FrameTimingRoutes.MaximumChanges, routes.Changes.Length);
+        Assert.Equal(1000 + FrameTimingRoutes.MaximumChanges, routes.UncertainFromTick);
+        Assert.Equal(game, document.Capture.Options.Settings.Route);
+        Assert.Equal(late, routes.Changes[1].State);
+        var shared = Path.Combine(this.directory.FullName, "shared.frametime");
+        FrameTimingCaptureFile.ConvertToSanitized(this.Destination, digest, shared, token);
+        var copy = FrameTimingCaptureFile.Read(shared, token);
+        var shifted = Assert.IsType<FrameTimingRoutes>(copy.Capture.Summary.Routes);
+        Assert.Equal(game, copy.Capture.Options.Settings.Route);
+        Assert.Equal(1, shifted.Changes[0].Tick);
+        Assert.Equal(2, shifted.Changes[1].Tick);
+        Assert.Equal(1 + FrameTimingRoutes.MaximumChanges, shifted.UncertainFromTick);
+        Assert.True(FrameTimingCaptureComparison.Inspect(shared, token).Metadata.Presentation.Uncertain);
+        Assert.True(FrameTimingCaptureComparison.Inspect(this.Destination, token).Metadata.Presentation.Uncertain);
     }
 
     [Fact]
@@ -133,7 +174,8 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
                 // Even competing stops that beat the timer worker must use the nominal deadline.
                 this.clock.SetTick(expectedCutoff + 10);
                 var token = TestContext.Current.CancellationToken;
-                await Task.WhenAll(Task.Run(recorder.StopCapture, token), Task.Run(() => recorder.SetEnabled(false), token)).WaitAsync(Timeout);
+                await Task.WhenAll(Task.Run(recorder.StopCapture, token), Task.Run(() => recorder.SetEnabled(false), token))
+                    .WaitAsync(Timeout, CancellationToken.None);
                 break;
         }
 
@@ -179,6 +221,7 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
     [InlineData(true, true)]
     public async Task ShutdownBeforeOrAfterLeaseNeverWaitsForTheWriterOrReopensReview(bool stopFirst, bool sanitize)
     {
+        var token = TestContext.Current.CancellationToken;
         var leased = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var resume = new ManualResetEventSlim(false);
         var writes = 0;
@@ -196,7 +239,7 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
             if (stopFirst)
             {
                 Assert.True(recorder.StopCapture());
-                await leased.Task.WaitAsync(Timeout);
+                await leased.Task.WaitAsync(Timeout, token);
                 Assert.Null(recorder.CaptureStatus);
                 var frozen = Assert.IsType<FrameTimingFrozenCapture>(recorder.FrozenCapture);
                 Assert.True(recorder.IsExportingCapture);
@@ -209,8 +252,9 @@ public sealed class FrameTimingAutomaticExportTests : IDisposable
                 this.clock.SetTick(90000);
             }
 
-            await Task.Run(recorder.Shutdown, TestContext.Current.CancellationToken).WaitAsync(Timeout);
-            await leased.Task.WaitAsync(Timeout);
+            // Shutdown must still stop the active capture if the test stops waiting.
+            await Task.Run(recorder.Shutdown, CancellationToken.None).WaitAsync(Timeout, token);
+            await leased.Task.WaitAsync(Timeout, token);
             Assert.True(recorder.IsExportingCapture);
             Assert.True(recorder.IsCaptureReviewClosed);
             Assert.True(recorder.CaptureReviewShutdown.IsCancellationRequested);

@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.Numerics;
+using System.Text;
+using System.Text.Json;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility;
@@ -11,6 +14,52 @@ namespace Dalamud.Interface.Internal.Windows;
 /// <summary>Capture-only probe selection and the compact per-thread evidence shown after cutoff.</summary>
 internal sealed partial class FrameTimingMonitorWindow
 {
+    /// <summary>Formats the complete local ranking, including rows outside the visible table.</summary>
+    /// <param name="callbacks">The frozen rows and counts.</param>
+    /// <param name="retainedFromTick">Start of the measured capture range.</param>
+    /// <param name="clockFrequency">Capture clock ticks per second.</param>
+    /// <returns>A JSON report with inclusive durations in milliseconds.</returns>
+    internal static string FormatSlowCallbacks(SlowCallbackSummary callbacks, long retainedFromTick, long clockFrequency)
+    {
+        var scale = 1000d / clockFrequency;
+        var buffer = new ArrayBufferWriter<byte>();
+        using var writer = new Utf8JsonWriter(buffer, new() { Indented = true });
+        writer.WriteStartObject();
+        writer.WriteNumber("capacityPerGroup", callbacks.CapacityPerGroup);
+        writer.WriteNumber("discarded", callbacks.Discarded);
+        writer.WriteNumber("lost", callbacks.Lost);
+        writer.WriteStartArray("records");
+        foreach (ref readonly var row in callbacks.Records.AsSpan())
+        {
+            writer.WriteStartObject();
+            writer.WriteString("phase", row.Phase.ToString());
+            writer.WriteString("result", row.Result.ToString());
+            writer.WriteNumber("startMs", (row.StartTick - retainedFromTick) * scale);
+            writer.WriteNumber("inclusiveMs", (row.EndTick - row.StartTick) * scale);
+            writer.WriteString("plugin", OwnerLabel(row.Owner));
+            WriteOptionalNumber("load", row.Owner.Generation);
+            WriteOptionalNumber("ordinal", row.Ordinal, minimum: 0);
+            writer.WriteNumber("id", row.Id);
+            WriteOptionalNumber("parentId", row.ParentId);
+            WriteOptionalNumber("rootId", row.RootId);
+            WriteOptionalNumber("operationId", row.OperationId);
+            writer.WriteEndObject();
+        }
+
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+        writer.Flush();
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+
+        void WriteOptionalNumber(string name, long value, long minimum = 1)
+        {
+            if (value >= minimum)
+                writer.WriteNumber(name, value);
+            else
+                writer.WriteNull(name);
+        }
+    }
+
     private static void DrawContributors(string label, FrameTimingDetailProjection? data, FrameTimingGpu? gpu)
     {
         if (gpu is not null)
@@ -60,7 +109,7 @@ internal sealed partial class FrameTimingMonitorWindow
         using var table = ImRaii.Table(
             "Contributor progress"u8, 10, TableFlags | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
             new Vector2(0, (2 + (2 * Math.Min(data.Progress.Length, 6))) * ImGui.GetTextLineHeightWithSpacing()),
-            Math.Max(ImGui.GetContentRegionAvail().X, 128 * ImGui.GetFontSize()));
+            Math.Max(ImGui.GetContentRegionAvail().X, 142 * ImGui.GetFontSize()));
         if (!table)
             return;
 
@@ -71,7 +120,7 @@ internal sealed partial class FrameTimingMonitorWindow
         ImGui.TableSetupColumn("Owner / generation"u8);
         ImGui.TableSetupColumn("Operation / parent"u8);
         ImGui.TableSetupColumn("Root / link"u8);
-        ImGui.TableSetupColumn("Source / snapshot"u8);
+        ImGui.TableSetupColumn("Source and role / snapshot"u8, ImGuiTableColumnFlags.WidthFixed, 24 * ImGui.GetFontSize());
         ImGui.TableSetupColumn("Start / end"u8);
         ImGui.TableSetupColumn("Target / possible holder"u8);
         ImGui.TableSetupColumn("Ordinal or depth / layer"u8);
@@ -108,7 +157,7 @@ internal sealed partial class FrameTimingMonitorWindow
             ImGui.TextUnformatted($"Root #{row.RootId}");
             ImGui.TextUnformatted(row.Link == 0 ? "—" : $"Link #{row.Link}");
             ImGui.TableNextColumn();
-            ImGui.TextUnformatted(SourceLabel(row.Source));
+            ImGui.TextUnformatted(PhaseSource(row.Source, row.Role));
             ImGui.TextUnformatted(row.SnapshotId == 0 ? "Unknown snapshot" : $"Snapshot #{row.SnapshotId}");
             ImGui.TableNextColumn();
             ImGui.TextUnformatted($"{(row.StartTick - data.StartTick) * scale:F3}");
@@ -132,8 +181,9 @@ internal sealed partial class FrameTimingMonitorWindow
 
         ImGui.TextWrapped("Recent Summary publications and renderer entries, newest first. Repeated replay can be normal. Advancing snapshots cannot prove a visible change."u8);
         using var table = ImRaii.Table(
-            "Recent snapshots"u8, 7, TableFlags | ImGuiTableFlags.ScrollY,
-            new Vector2(0, (2 + Math.Min(data.Snapshots.Length, 5)) * ImGui.GetTextLineHeightWithSpacing()));
+            "Recent snapshots"u8, 8, TableFlags | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
+            new Vector2(0, (2 + Math.Min(data.Snapshots.Length, 5)) * ImGui.GetTextLineHeightWithSpacing()),
+            Math.Max(ImGui.GetContentRegionAvail().X, 95 * ImGui.GetFontSize()));
         if (!table)
             return;
 
@@ -142,6 +192,7 @@ internal sealed partial class FrameTimingMonitorWindow
         ImGui.TableSetupColumn("Operation"u8);
         ImGui.TableSetupColumn("Thread"u8);
         ImGui.TableSetupColumn("Boundary"u8);
+        ImGui.TableSetupColumn("Source"u8, ImGuiTableColumnFlags.WidthFixed, 18 * ImGui.GetFontSize());
         ImGui.TableSetupColumn("Snapshot"u8);
         ImGui.TableSetupColumn("Age (ms)"u8);
         ImGui.TableSetupColumn("Outcome"u8);
@@ -159,6 +210,8 @@ internal sealed partial class FrameTimingMonitorWindow
             ImGui.TableNextColumn();
             ImGui.TextUnformatted(row.Kind == FrameTimingRecordKind.Publication ? "Publication"u8 : "Replay entry"u8);
             ImGui.TableNextColumn();
+            ImGui.TextUnformatted(OperationSource(row.Source, row.Span));
+            ImGui.TableNextColumn();
             ImGui.TextUnformatted(row.SnapshotId is { } snapshot ? $"#{snapshot}" : "Unknown");
             DrawStatistic(row.SnapshotAgeTicks * scale);
             ImGui.TableNextColumn();
@@ -174,14 +227,15 @@ internal sealed partial class FrameTimingMonitorWindow
         ImGui.TextWrapped("Contributor measurements in ms with both endpoints in range. Elapsed spans include children. Queue delay runs from request entry to execution or promotion. Secondary age starts at UI finalization in the same Step."u8);
         ImGui.TextWrapped("The final columns describe the maximum sample. Scan values show ranges and commands. Geometry copy values show vertices and indices. Readback copy counts bytes."u8);
         using var table = ImRaii.Table(
-            "Contributor distributions"u8, 13, TableFlags | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
+            "Contributor distributions"u8, 14, TableFlags | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
             new Vector2(0, (2 + Math.Min(data.Distributions.Length, 8)) * ImGui.GetTextLineHeightWithSpacing()),
-            Math.Max(ImGui.GetContentRegionAvail().X, 147 * ImGui.GetFontSize()));
+            Math.Max(ImGui.GetContentRegionAvail().X, 171 * ImGui.GetFontSize()));
         if (!table)
             return;
 
         ImGui.TableSetupScrollFreeze(1, 1);
         ImGui.TableSetupColumn("Boundary"u8);
+        ImGui.TableSetupColumn("Source and role"u8, ImGuiTableColumnFlags.WidthFixed, 24 * ImGui.GetFontSize());
         ImGui.TableSetupColumn("Measurement"u8);
         ImGui.TableSetupColumn("Pass"u8);
         ImGui.TableSetupColumn("Owner / load"u8);
@@ -197,6 +251,8 @@ internal sealed partial class FrameTimingMonitorWindow
             ImGui.TableNextRow();
             ImGui.TableNextColumn();
             ImGui.TextUnformatted(row.Phase.ToString());
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(PhaseSource(row.Source, row.Role));
             ImGui.TableNextColumn();
             ImGui.TextUnformatted(series.Measurement.ToString());
             ImGui.TableNextColumn();
@@ -216,14 +272,112 @@ internal sealed partial class FrameTimingMonitorWindow
         }, -1f);
     }
 
-    private static string OwnerLabel(FrameTimingDetailProjection data, int owner) => owner switch
+    private static void DrawSlowCallbackTable(SlowCallbackSummary callbacks, FrameTimingSummary summary)
+    {
+        ImGui.TextWrapped("Start is relative to capture start. Inclusive times overlap because they include nested calls. Handler numbers start at zero. A dash means unavailable."u8);
+        using var table = ImRaii.Table(
+            "Slow callbacks"u8, 6, TableFlags | ImGuiTableFlags.ScrollX | ImGuiTableFlags.ScrollY,
+            new Vector2(0, (2 + (2 * Math.Min(callbacks.Records.Length, 6))) * ImGui.GetTextLineHeightWithSpacing()),
+            Math.Max(ImGui.GetContentRegionAvail().X, 74 * ImGui.GetFontSize()));
+        if (!table)
+            return;
+
+        ImGui.TableSetupScrollFreeze(1, 1);
+        ImGui.TableSetupColumn("Phase / outcome"u8);
+        ImGui.TableSetupColumn("Inclusive / start (ms)"u8);
+        ImGui.TableSetupColumn("Plugin / load"u8, ImGuiTableColumnFlags.WidthFixed, 14 * ImGui.GetFontSize());
+        ImGui.TableSetupColumn("Handler"u8);
+        ImGui.TableSetupColumn("Invocation / parent"u8);
+        ImGui.TableSetupColumn("Root / Summary"u8);
+        ImGui.TableHeadersRow();
+        var scale = 1000d / summary.ClockFrequency;
+        var start = summary.RetainedFromTick;
+        ImGuiClip.ClippedDraw(callbacks.Records, row =>
+        {
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.Phase.ToString());
+            ImGui.TextUnformatted(row.Result.ToString());
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"{(row.EndTick - row.StartTick) * scale:G6} ms");
+            ImGui.TextUnformatted($"+{(row.StartTick - start) * scale:F3} ms");
+            ImGui.TableNextColumn();
+            var label = OwnerLabel(row.Owner);
+            ImGui.TextUnformatted(label);
+            if (ImGui.IsItemHovered())
+            {
+                using var tooltip = ImRaii.Tooltip();
+                ImGui.TextUnformatted(label);
+            }
+
+            ImGui.TextUnformatted(row.Owner.Generation > 0 ? $"Load {row.Owner.Generation}" : "—");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.Ordinal >= 0 ? $"#{row.Ordinal}" : "—");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted($"#{row.Id}");
+            ImGui.TextUnformatted(row.ParentId == 0 ? "—" : $"Parent #{row.ParentId}");
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(row.RootId == 0 ? "—" : $"Root #{row.RootId}");
+            ImGui.TextUnformatted(row.OperationId == 0 ? "—" : $"Summary #{row.OperationId}");
+        }, -1f);
+    }
+
+    private static string OwnerLabel(FrameTimingDetailProjection data, int owner) =>
+        OwnerLabel(owner > 0 ? data.Owners[owner - 1] : new(string.Empty, owner));
+
+    private static string OwnerLabel(DetailOwner owner) => owner.Generation switch
     {
         -3 => "Unloaded",
         -2 => "Unmapped",
         -1 => "Ambiguous",
         0 => "Unknown",
-        _ => data.Owners[owner - 1].Label.Replace('\r', ' ').Replace('\n', ' '),
+        _ => owner.Label.Replace('\r', ' ').Replace('\n', ' '),
     };
+
+    private void DrawSlowCallbacks(FrameTimingFrozenCapture capture)
+    {
+        if (capture.SlowCallbacks is not { } callbacks)
+        {
+            ImGui.TextDisabled((capture.Options.Details & DetailGroup.Plugins) == 0
+                                   ? "Slow callbacks disabled. Select Plugin Draw and Update for the next capture."u8
+                                   : "Slow callbacks unavailable for this capture."u8);
+            return;
+        }
+
+        if (callbacks.Records.IsEmpty)
+            ImGui.TextDisabled("Slow callbacks · No completed callbacks retained."u8);
+        else if (!ImGui.CollapsingHeader("Frozen capture · Slow callbacks"u8))
+            return;
+
+        ImGui.TextWrapped($"Local only · Up to {callbacks.CapacityPerGroup} calls per group, longest first (Draw dispatch, handlers, opening and framework stages).");
+        ImGui.TextWrapped($"Discarded by rank {callbacks.Discarded:N0} · Lost observations {callbacks.Lost:N0} (includes unfinished calls and contention)");
+        if (callbacks.Records.IsEmpty)
+            return;
+
+        var summary = capture.Summary;
+        if (ImGui.Button("Copy slow callbacks"u8))
+        {
+            var report = FormatSlowCallbacks(callbacks, summary.RetainedFromTick, summary.ClockFrequency);
+            try
+            {
+                this.clipboardWriter(report);
+                this.slowCallbackCopyFailed = false;
+            }
+            catch (Exception)
+            {
+                // A clipboard exception may contain the report. Keep it out of diagnostics.
+                this.slowCallbackCopyFailed = true;
+            }
+        }
+
+        if (ImGui.GetContentRegionAvail().X >= ImGui.GetItemRectSize().X + (16 * ImGui.GetFontSize()))
+            ImGui.SameLine();
+        ImGui.TextWrapped("Copies plugin names and load IDs to the clipboard. Review before sharing."u8);
+        if (this.slowCallbackCopyFailed)
+            ImGui.TextWrapped("Could not copy slow callbacks. Try again."u8);
+
+        DrawSlowCallbackTable(callbacks, summary);
+    }
 
     private void DrawContributorSelection()
     {
@@ -271,6 +425,9 @@ internal sealed partial class FrameTimingMonitorWindow
         using (ImRaii.Disabled((this.captureDetails & ~DetailGroup.Construction) != 0))
             Toggle("Construction and replay"u8, DetailGroup.Construction);
         Toggle("Plugin Draw and Update"u8, DetailGroup.Plugins);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Keeps slow callbacks, window opening stages and framework work in the local frozen capture."u8);
+
         Toggle("Renderer and callbacks"u8, DetailGroup.Renderer);
         Toggle("Synchronization"u8, DetailGroup.Synchronization);
         Toggle("Queue latency"u8, DetailGroup.Queue);

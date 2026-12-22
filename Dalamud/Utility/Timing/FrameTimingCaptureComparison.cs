@@ -53,22 +53,30 @@ internal static class FrameTimingCaptureComparison
     /// <returns>Side-by-side statistics, deltas, and limits on their interpretation.</returns>
     internal static FrameTimingCaptureComparisonResult Compare(FrameTimingCaptureProjection baseline, FrameTimingCaptureProjection candidate)
     {
-        var baselineCadence = baseline.Cadence.ToDictionary(static series => series.Source);
-        var candidateCadence = candidate.Cadence.ToDictionary(static series => series.Source);
+        var left = baseline.Metadata.Presentation;
+        var right = candidate.Metadata.Presentation;
+        var unknownRoute = (left.Measure == FrameTimingMeasure.Matched && left.Uncertain) ||
+                           (right.Measure == FrameTimingMeasure.Matched && right.Uncertain);
+        var baselineCadence = baseline.Cadence.ToDictionary(static series => (series.Source, series.Measure));
+        var candidateCadence = candidate.Cadence.ToDictionary(static series => (series.Source, series.Measure));
         var cadence = baselineCadence.Keys.Union(candidateCadence.Keys).Order()
-                                     .Select(source => new FrameTimingComparisonCadenceRow(
-                                         source, baselineCadence.GetValueOrDefault(source), candidateCadence.GetValueOrDefault(source)))
+                                     .Select(key => new FrameTimingComparisonCadenceRow(
+                                         key.Source, baselineCadence.GetValueOrDefault(key), candidateCadence.GetValueOrDefault(key),
+                                         key.Measure, key.Measure == FrameTimingMeasure.Matched && unknownRoute))
                                      .ToImmutableArray();
 
-        var baselinePhases = baseline.Phases.ToDictionary(static phase => (phase.Source, phase.Span), static phase => phase.Statistics);
-        var candidatePhases = candidate.Phases.ToDictionary(static phase => (phase.Source, phase.Span), static phase => phase.Statistics);
+        var baselinePhases = baseline.Phases.ToDictionary(static phase => (phase.Source, phase.Span, phase.Role), static phase => phase.Statistics);
+        var candidatePhases = candidate.Phases.ToDictionary(static phase => (phase.Source, phase.Span, phase.Role), static phase => phase.Statistics);
         var phases = baselinePhases.Keys.Union(candidatePhases.Keys).Order()
                                    .Select(key => new FrameTimingComparisonPhaseRow(
                                        key.Source,
                                        key.Span,
                                        new(
                                            baselinePhases.TryGetValue(key, out var a) ? a : null,
-                                           candidatePhases.TryGetValue(key, out var b) ? b : null)))
+                                           candidatePhases.TryGetValue(key, out var b) ? b : null,
+                                           SuppressDeltas: key.Source >= FrameTimingSource.DxgiPresent &&
+                                                           (key.Role is FrameTimingRole.Unknown or FrameTimingRole.Excluded || unknownRoute)),
+                                       key.Role))
                                    .ToImmutableArray();
 
         return new(
@@ -76,8 +84,8 @@ internal static class FrameTimingCaptureComparison
             candidate.Metadata,
             cadence,
             phases,
-            new(baseline.Replay, candidate.Replay),
-            GetLimits(baseline.Metadata, candidate.Metadata).ToImmutableArray())
+            new(baseline.Replay, candidate.Replay, unknownRoute || left.Mixed || right.Mixed || left.Measure != right.Measure),
+            GetLimits(baseline.Metadata, candidate.Metadata, phases).ToImmutableArray())
         {
             CandidateIsLocalOriginal = candidate.IsLocalOriginal,
         };
@@ -104,6 +112,7 @@ internal static class FrameTimingCaptureComparison
             summary.Records.Count, summary.Capacity, summary.DroppedRecords, summary.UnreadRecords)
         {
             IsSanitized = isSanitized,
+            Presentation = range.Presentation,
             DisplayPresentFailures = range.DisplayPresentFailures,
             Recovery = capture.Recovery,
             Gpu = capture.Gpu,
@@ -112,13 +121,14 @@ internal static class FrameTimingCaptureComparison
 
         // Retain only aggregate statistics and the small amount of evidence used to explain them.
         var cadence = range.Cadence.Where(view => view.Source is FrameTimingSource.FrameworkUpdate or FrameTimingSource.KernelPresent ||
-                                                 view.Source == options.Settings.EffectivePresentationSource || view.EntryCount > 0)
+                                                 view.Active || view.EntryCount > 0 ||
+                                                 (view.Measure == FrameTimingMeasure.Raw && view.Source == options.Settings.EffectivePresentationSource))
                            .Select(static view => new FrameTimingComparisonCadence(
                                view.Source, view.Samples.Statistics, view.EntryCount, view.UnconfirmedIntervalCount, view.CoverageComplete,
                                view.TrailingGapMilliseconds, view.TrailingGapIsLowerBound,
-                               view.UnfinishedEntry is { } entry ? new(entry.Span, entry.ThreadId) : null))
+                               view.UnfinishedEntry is { } entry ? new(entry.Span, entry.ThreadId) : null, view.Measure))
                            .ToImmutableArray();
-        var phases = range.Phases.Select(static phase => new FrameTimingComparisonPhase(phase.Source, phase.Span, phase.Samples.Statistics))
+        var phases = range.Phases.Select(static phase => new FrameTimingComparisonPhase(phase.Source, phase.Span, phase.Samples.Statistics, phase.Role))
                           .ToImmutableArray();
         return new(
             metadata,
@@ -128,12 +138,25 @@ internal static class FrameTimingCaptureComparison
                 range.CompletedReplays, range.UnknownReplaySnapshots));
     }
 
-    private static IEnumerable<FrameTimingComparisonLimit> GetLimits(FrameTimingComparisonMetadata a, FrameTimingComparisonMetadata b)
+    private static IEnumerable<FrameTimingComparisonLimit> GetLimits(
+        FrameTimingComparisonMetadata a, FrameTimingComparisonMetadata b, ImmutableArray<FrameTimingComparisonPhaseRow> phases)
     {
         var left = a.Settings;
         var right = b.Settings;
         if (a.CollectorVersion != b.CollectorVersion)
             yield return FrameTimingComparisonLimit.CollectorVersionsDiffer;
+
+        if (a.Presentation.Measure != b.Presentation.Measure)
+            yield return FrameTimingComparisonLimit.CadenceMeasuresDiffer;
+
+        if (a.Presentation.Mixed || b.Presentation.Mixed)
+            yield return FrameTimingComparisonLimit.MixedRoutes;
+
+        if (a.Presentation.Uncertain || b.Presentation.Uncertain)
+            yield return FrameTimingComparisonLimit.RouteUncertain;
+
+        if (phases.Any(static phase => phase.Source >= FrameTimingSource.DxgiPresent && phase.Role == FrameTimingRole.Unknown))
+            yield return FrameTimingComparisonLimit.UnknownRoles;
 
         if (a.HasReducedCollectorValidation)
             yield return FrameTimingComparisonLimit.BaselineCollectorValidationReduced;
@@ -150,7 +173,9 @@ internal static class FrameTimingCaptureComparison
         if (string.IsNullOrWhiteSpace(left.Revision) || left.Revision == "N/A" || string.IsNullOrWhiteSpace(right.Revision) || right.Revision == "N/A")
             yield return FrameTimingComparisonLimit.RevisionUnavailable;
 
-        if (left.EffectivePresentationSource != right.EffectivePresentationSource)
+        if (left.EffectivePresentationSource != right.EffectivePresentationSource ||
+            (a.Presentation.Source != FrameTimingSource.None && b.Presentation.Source != FrameTimingSource.None &&
+             a.Presentation.Source != b.Presentation.Source))
             yield return FrameTimingComparisonLimit.PresentationSourcesDiffer;
         else if (left.EffectivePresentationSource == FrameTimingSource.None)
             yield return FrameTimingComparisonLimit.PresentationSourceUnknown;

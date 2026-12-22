@@ -41,6 +41,7 @@ internal sealed class FrameTimingBuffer
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
         this.clock = clock;
+        this.Routes = new(capacity);
         this.slots = new Slot[capacity];
         this.droppedSequences = new long[capacity];
         var trackedDropCapacity = Math.Min(capacity, MaxTrackedDrops);
@@ -51,6 +52,7 @@ internal sealed class FrameTimingBuffer
     private FrameTimingBuffer(FrameTimingBuffer previous)
     {
         this.clock = previous.clock;
+        this.Routes = new(previous.slots.Length);
         this.slots = previous.slots;
         this.droppedSequences = previous.droppedSequences;
         this.cadenceDrops = previous.cadenceDrops;
@@ -61,6 +63,9 @@ internal sealed class FrameTimingBuffer
 
     /// <summary>Gets the live reservation counter used when no capture can retain the span.</summary>
     internal PendingWrites LiveWrites { get; } = new();
+
+    /// <summary>Gets the session's bounded route history, independent of CPU record eviction.</summary>
+    internal FrameTimingRouteHistory Routes { get; }
 
     private bool HasPendingWrites => Volatile.Read(ref this.captureWrites)?.HasPending == true || this.LiveWrites.HasPending;
 
@@ -358,20 +363,24 @@ internal sealed class FrameTimingBuffer
         var previous = previousSummary?.SessionId == sessionId ? previousSummary : null;
         var clockFrequency = this.clock?.TimestampFrequency ?? Stopwatch.Frequency;
         var history = FrameTimingHistory.Create(records, previous?.Records, clockFrequency);
+        var routes = this.Routes.Read(retainedFrom, cadenceCutoff, previous?.Routes);
         // Reuse intervals when both reads validate the same history without drops or a change in included entries.
         var cadence = previous is { ReadValidated: true, DroppedRecords: 0 } && readValidated && dropCount == 0 &&
                       ReferenceEquals(history, previous.Records) &&
+                      ReferenceEquals(routes, previous.Routes) &&
+                      (routes == null || previous.Cadence[0].CoverageComplete == readComplete) &&
                       (cadenceCutoff == previous.CutoffTick || records.IsEmpty ||
                        records[^1].StartTick < Math.Min(cadenceCutoff, previous.CutoffTick))
                           ? RefreshCadenceCoverage(previous.Cadence, readComplete)
                           : BuildCadence(records, cadenceCutoff, retainedFrom, canEstablishAdjacency,
-                                         readValidated, readComplete, trackedDrops, overflow);
+                                         readValidated, readComplete, trackedDrops, overflow, routes);
 
         return new(
             sessionId, startedTick, Math.Min(retainedFrom, cadenceCutoff), cadenceCutoff, confirmedThrough,
             collecting, this.slots.Length, dropCount, evicted, missing, recordCoverageComplete, history, cadence)
         {
             ClockFrequency = clockFrequency,
+            Routes = routes,
             ReadValidated = readValidated,
             NonCadenceLosses = nonCadenceLosses,
         };
@@ -398,7 +407,8 @@ internal sealed class FrameTimingBuffer
         bool readValidated,
         bool readComplete,
         ReadOnlySpan<CadenceDrop> trackedDrops,
-        ReadOnlySpan<DropRange> overflow)
+        ReadOnlySpan<DropRange> overflow,
+        FrameTimingRoutes? routes)
     {
         var lossCount = trackedDrops.Length + overflow.Length;
         Span<FrameTimingCaptureCadenceLoss> losses = lossCount > 0 ? stackalloc FrameTimingCaptureCadenceLoss[lossCount] : [];
@@ -414,7 +424,7 @@ internal sealed class FrameTimingBuffer
         }
 
         return FrameTimingCaptureSummary.BuildCadence(records, cadenceCutoff, retainedFrom, canEstablishAdjacency,
-                                                     readValidated, readComplete, losses[..count]);
+                                                     readValidated, readComplete, losses[..count], routes: routes);
     }
 
     private static DropRange[] CreateDropRanges()

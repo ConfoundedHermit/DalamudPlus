@@ -30,7 +30,7 @@ public sealed class FrameTimingGpuFileTests : IDisposable
         var path = this.Write(original);
         var cancellation = TestContext.Current.CancellationToken;
         var document = FrameTimingCaptureFile.Read(path, cancellation);
-        Assert.Equal(6, document.CollectorVersion);
+        Assert.Equal(8, document.CollectorVersion);
         Assert.False(document.HasReducedCollectorValidation);
         Assert.Equal(original.Options, document.Capture.Options);
         Assert.True(document.Capture.Summary.CoverageComplete);
@@ -58,7 +58,7 @@ public sealed class FrameTimingGpuFileTests : IDisposable
         Assert.Same(original.Gpu, frozen.Metadata.Gpu);
         var cpu = original with { Options = original.Options with { GpuTiming = false }, Gpu = null };
         var baseline = FrameTimingCaptureComparison.Read(this.Write(cpu), cancellation);
-        Assert.Equal(5, baseline.Metadata.CollectorVersion);
+        Assert.Equal(7, baseline.Metadata.CollectorVersion);
         Assert.Null(baseline.Metadata.Gpu);
         var result = FrameTimingCaptureComparison.Compare(baseline, saved);
         Assert.Contains(FrameTimingComparisonLimit.GpuTimingDiffers, result.Limits);
@@ -80,7 +80,7 @@ public sealed class FrameTimingGpuFileTests : IDisposable
         var line = File.ReadAllLines(this.WriteUncheckedRows([row]))[^1];
         var maximumBytes = (Encoding.UTF8.GetByteCount(line) + 2L) * FrameTimingGpu.Capacity;
         Assert.InRange(maximumBytes, 1, 28L * 1024 * 1024);
-        Assert.True(((403L + 78) * 1024 * 1024) + maximumBytes <= FrameTimingCaptureFile.MaximumFileBytes);
+        Assert.True(((403L + 79 + 2) * 1024 * 1024) + maximumBytes <= FrameTimingCaptureFile.MaximumFileBytes);
     }
 
     [Fact]
@@ -90,9 +90,9 @@ public sealed class FrameTimingGpuFileTests : IDisposable
         Assert.Throws<InvalidDataException>(() => Read(lines[..^1]));
         Assert.Throws<InvalidDataException>(() => Read([.. lines, lines[^1]]));
         var header = JsonNode.Parse(lines[1])!;
-        header["collectorVersion"] = 5;
+        header["collectorVersion"] = 7;
         Assert.Throws<InvalidDataException>(() => ReadWithHeader(header));
-        header["collectorVersion"] = 6;
+        header["collectorVersion"] = 8;
         header["gpu"] = null;
         Assert.Throws<InvalidDataException>(() => ReadWithHeader(header));
         header = JsonNode.Parse(lines[1])!;

@@ -18,8 +18,10 @@ public partial class SecondaryViewportPresentationTests
 {
     // Run alone in Release with DALAMUD_FRAME_TIMING_COST=1 and detailed output for matched
     // WARP trials in both orders. The external clock covers Step and two main replays.
-    [Fact]
-    public void GpuGraphicsTimingPreservesCallbackPixelsAndPipelineAcrossRepeatedReplays()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GpuGraphicsTimingPreservesCallbackPixelsAndPipelineAcrossRepeatedReplays(bool bounded)
     {
         var measure = Environment.GetEnvironmentVariable("DALAMUD_FRAME_TIMING_COST") == "1";
         var output = TestContext.Current.TestOutputHelper;
@@ -27,7 +29,7 @@ public partial class SecondaryViewportPresentationTests
         {
             using var fixture = new BackendFixture();
             var backend = fixture.Backend;
-            SetField(backend, "enableMultithreadProtection", true);
+            SetField(backend, "forceGameThreadCallbackCapture", true);
             using var pipeline = fixture.BindPipelineState();
             var owner = Environment.CurrentManagedThreadId;
             var wrongThread = false;
@@ -41,10 +43,15 @@ public partial class SecondaryViewportPresentationTests
             var blur = GC.AllocateArray<BlurCallbackData>(1, pinned: true);
             backend.BuildUi += () =>
             {
-                var list = NativeAddress(ImGui.GetForegroundDrawList(ImGui.GetMainViewport()));
-                AddCallback(list, address, 1);
-                AddCallback(list, (nint)CustomImDrawCallbackEnum.Blur, Marshal.UnsafeAddrOfPinnedArrayElement(blur, 0));
-                AddCallback(list, address, 2);
+                var viewport = ImGui.GetMainViewport();
+                var list = ImGui.GetForegroundDrawList(viewport);
+                AddCallback(NativeAddress(list), address, 1);
+                if (bounded)
+                    list.PushClipRect(viewport.Pos, viewport.Pos + new Vector2(28, 26), false);
+                AddCallback(NativeAddress(list), (nint)CustomImDrawCallbackEnum.Blur, Marshal.UnsafeAddrOfPinnedArrayElement(blur, 0));
+                if (bounded)
+                    list.PopClipRect();
+                AddCallback(NativeAddress(list), address, 2);
             };
 
             var recorder = FrameTimingRecorder.Instance;
@@ -115,7 +122,7 @@ public partial class SecondaryViewportPresentationTests
                 var scale = 1_000_000d / Stopwatch.Frequency;
                 var statuses = capture.Gpu?.Records.GroupBy(row => row.Status).Select(g => $"{g.Key}={g.Count()}");
                 var phases = capture.Gpu?.Records.GroupBy(row => row.Phase).Select(g => $"{g.Key}={g.Count()}");
-                output?.WriteLine($"WARP gpu={gpu} cycles={cycles} allocated_bytes={allocated} mean_us={samples.Average() * scale:F2} " +
+                output?.WriteLine($"WARP gpu={gpu} bounded={bounded} cycles={cycles} allocated_bytes={allocated} mean_us={samples.Average() * scale:F2} " +
                                   $"p50_us={samples[(cycles - 1) / 2] * scale:F2} p99_us={samples[((cycles * 99 + 99) / 100) - 1] * scale:F2} " +
                                   $"{string.Join(" ", statuses ?? [])} {string.Join(" ", phases ?? [])}");
             }

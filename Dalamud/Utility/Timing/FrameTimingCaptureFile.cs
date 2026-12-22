@@ -16,21 +16,22 @@ namespace Dalamud.Utility.Timing;
 /// <summary>A versioned, streaming capture file for recorder exports and saved comparisons.</summary>
 internal static partial class FrameTimingCaptureFile
 {
-    /// <summary>The CPU collector, unchanged for captures with GPU timing off.</summary>
-    internal const int CollectorVersion = 5;
+    /// <summary>The CPU collector with measured presentation routes and callback roles.</summary>
+    internal const int CollectorVersion = 7;
 
     /// <summary>The aggregate byte limit for an imported capture.</summary>
     /// <remarks>
     /// The JSON writer emits at most 640 bytes per timing row and 128 for its single loss row, including CRLF.
     /// All 655,360 timing rows, 4,096 lead-in rows, the loss, the signature and a full 64 Ki-character
-    /// UTF-8 header fit below 403 MiB. Collector 5 adds at most 655,360 detail records encoded in
-    /// 1,280 base64 blocks, plus 512 bounded owner labels (under 78 MiB together).
-    /// Collector 6 adds up to 8,192 GPU rows including 128 poll ticks each (under 28 MiB).
+    /// UTF-8 header fit below 403 MiB. There are at most 655,360 detail records encoded in
+    /// 1,280 base64 blocks, plus 512 bounded owner labels (under 79 MiB together).
+    /// GPU timing adds up to 8,192 rows including 128 poll ticks each (under 28 MiB).
+    /// The 4,096 route changes have separate lines and fit in 2 MiB.
     /// The import limit also applies to unknown collectors.
     /// </remarks>
     internal const long MaximumFileBytes = 512L * 1024 * 1024;
 
-    private const int GpuCollectorVersion = 6;
+    private const int GpuCollectorVersion = 8;
     private const string Signature = "Dalamud Frame Timing Capture 1";
     private const int MetricVersion = 1;
     private const int MaximumRecordCount = FrameTimingCaptureLimits.MaximumRecords;
@@ -50,10 +51,18 @@ internal static partial class FrameTimingCaptureFile
         Converters = { new DeclaredEnumNameConverterFactory() },
     };
 
+    private static readonly JsonSerializerOptions LegacyRecordOptions = CreateLegacyOptions();
+
     /// <summary>Returns the version of the selected collector for both frozen and exported captures.</summary>
     /// <param name="capture">The capture to inspect.</param>
     /// <returns>The CPU collector version or the version that adds GPU observations.</returns>
-    internal static int VersionFor(FrameTimingFrozenCapture capture) => capture.Options.GpuTiming ? GpuCollectorVersion : CollectorVersion;
+    internal static int VersionFor(FrameTimingFrozenCapture capture) =>
+        capture.CollectorVersion != 0 ? capture.CollectorVersion : capture.Options.GpuTiming ? GpuCollectorVersion : CollectorVersion;
+
+    /// <summary>Identifies CPU and GPU formats with full sharing support.</summary>
+    /// <param name="collectorVersion">The original collector, including when converting an inspected file.</param>
+    /// <returns>Whether the collector can be sanitized without changing its evidence model.</returns>
+    internal static bool SupportsSanitization(int collectorVersion) => collectorVersion is 5 or 6 or CollectorVersion or GpuCollectorVersion;
 
     /// <summary>Streams the capture to a sibling temporary file, then publishes it without replacing an existing file.</summary>
     /// <remarks>Call on a background worker while holding an export lease.</remarks>
@@ -210,7 +219,8 @@ internal static partial class FrameTimingCaptureFile
             cadenceUncertainty,
             !summary.ReadValidated && summary.CompletionReadValidated ? true : null,
             DetailHeader.FromCapture(capture),
-            GpuHeader.FromCapture(capture));
+            GpuHeader.FromCapture(capture),
+            Routes: RouteHeader.FromSummary(summary));
         ValidateHeader(header);
 
         var temporaryCreated = false;
@@ -263,7 +273,7 @@ internal static partial class FrameTimingCaptureFile
             {
                 var row = mapping is null ? record : mapping.Map(record);
                 if (mapping is not null)
-                    ValidateRecord(row, output.ArmedTick, output.StartTick);
+                    ValidateRecord(row, output.ArmedTick, output.StartTick, output.CollectorVersion);
                 WriteLine(row);
             }
 
@@ -273,8 +283,20 @@ internal static partial class FrameTimingCaptureFile
                 {
                     var row = mapping is null ? record : mapping.Map(record);
                     if (mapping is not null)
-                        ValidateRecord(row, output.StartTick, output.CutoffTick);
+                        ValidateRecord(row, output.StartTick, output.CutoffTick, output.CollectorVersion);
                     WriteLine(row);
+                }
+            }
+
+            if (summary.Routes is { } routes)
+            {
+                var previous = output.StartTick - 1;
+                foreach (var change in routes.Changes)
+                {
+                    var row = mapping is null ? change : mapping.Map(change);
+                    ValidateRouteChange(row, output, previous);
+                    WriteLine(row);
+                    previous = row.Tick;
                 }
             }
 
@@ -336,7 +358,7 @@ internal static partial class FrameTimingCaptureFile
             throw new InvalidDataException("Unrecognized or unsupported frame timing capture file version.");
         }
 
-        var header = ReadLine<CaptureHeader>(lines);
+        var header = ReadHeader(lines);
         ValidateHeader(header);
         if (header.MetricVersion != MetricVersion)
         {
@@ -344,7 +366,7 @@ internal static partial class FrameTimingCaptureFile
         }
 
         // Even without quoting, padding or any Summary rows, the declared blocks must fit.
-        if (header.Details is { } section && section.RecordCount * DetailRowBytes * 4L > length * 3)
+        if (header.Details is { } section && section.RecordCount * DetailRowBytes(header) * 4L > length * 3)
             throw new InvalidDataException("The declared contributor blocks exceed the capture file length.");
 
         var hasCollectorValidation = SupportsCollectorValidation(header.CollectorVersion);
@@ -367,19 +389,21 @@ internal static partial class FrameTimingCaptureFile
         var leadIn = ImmutableArray.CreateBuilder<FrameTimingRecord>(header.LeadInCount);
         for (var i = 0; i < header.LeadInCount; i++)
         {
-            leadIn.Add(ReadRecord(lines, header.ArmedTick, header.StartTick));
+            leadIn.Add(ReadRecord(lines, header.ArmedTick, header.StartTick, header.CollectorVersion));
         }
 
         var records = new FrameTimingRecord[header.RecordCount];
         for (var i = 0; i < records.Length; i++)
         {
-            records[i] = ReadRecord(lines, header.StartTick, header.CutoffTick);
+            records[i] = ReadRecord(lines, header.StartTick, header.CutoffTick, header.CollectorVersion);
         }
 
+        var routes = ReadRoutes(lines, header);
         var details = ReadDetails(lines, header, out var detailIndex, cancellationToken);
         var gpu = ReadGpu(lines, header, details, detailIndex);
         // Only the linked contributor projections still need the validation index.
-        if (!projectDetails || details is null || (details.Groups & (DetailGroup.Queue | DetailGroup.Retirement | DetailGroup.Secondary)) == 0)
+        if (!projectDetails || details is null ||
+            (!SupportsRoutes(header.CollectorVersion) && (details.Groups & (DetailGroup.Queue | DetailGroup.Retirement | DetailGroup.Secondary)) == 0))
             detailIndex = null;
 
         if (lines.TryReadLine(out _))
@@ -393,7 +417,7 @@ internal static partial class FrameTimingCaptureFile
         var unverifiedReplayInRange = hasCollectorValidation &&
                                       ValidateCollectorRows(leadInEvidence.AsSpan(), records, cadenceReadValidated, localizedCadenceLoss,
                                                             header.CadenceUncertainFromTick, header.CadenceUncertainty,
-                                                            header.ArmedTick, header.StartTick, header.CollectorVersion, cancellationToken);
+                                                            header.ArmedTick, header.StartTick, header.CollectorVersion, details, cancellationToken);
 
         cancellationToken.ThrowIfCancellationRequested();
         var summary = FrameTimingCaptureSummary.CreateOwned(
@@ -412,7 +436,7 @@ internal static partial class FrameTimingCaptureFile
             header.CadenceUncertainFromTick,
             header.CadenceUncertainty is { } bounds ? ImmutableArray.Create(bounds) : default,
             cancellationToken, hasReplayEvidence: hasCollectorValidation && header.CollectorVersion >= 4,
-            completionReadValidated: header.CompletionReadValidated == true);
+            completionReadValidated: header.CompletionReadValidated == true, routes: routes);
         if (summary.CoverageComplete != header.CoverageComplete)
         {
             throw new InvalidDataException("Recorded frame timing coverage does not match the stored evidence.");
@@ -426,6 +450,7 @@ internal static partial class FrameTimingCaptureFile
             options, header.StopReason, summary, header.ArmedTick, leadInEvidence, header.LeadInCoverageComplete,
             EffectiveQualification(entryOnlyQualification, unverifiedReplayInRange))
         {
+            CollectorVersion = header.CollectorVersion,
             Details = details,
             Gpu = gpu,
         };
@@ -453,7 +478,7 @@ internal static partial class FrameTimingCaptureFile
             capture = capture with { DetailView = FrameTimingDetailProjection.Create(details, summary, cancellationToken, detailIndex) };
 
         cancellationToken.ThrowIfCancellationRequested();
-        return new(capture, header.CollectorVersion, HasReducedCollectorValidation: !hasCollectorValidation) { IsSanitized = sanitized };
+        return new(capture, HasReducedCollectorValidation: !hasCollectorValidation) { IsSanitized = sanitized };
     }
 
     // Both the reader and the sharing writer must explain the effective result, including missing entry evidence.
@@ -500,8 +525,9 @@ internal static partial class FrameTimingCaptureFile
             throw new InvalidDataException("Invalid frame timing capture metadata.");
         }
 
+        ValidateRouteHeader(header);
         header.Details?.Validate(header);
-        if ((header.CollectorVersion == GpuCollectorVersion) != (header.Gpu is not null))
+        if ((header.CollectorVersion is 6 or GpuCollectorVersion) != (header.Gpu is not null))
             throw new InvalidDataException("GPU metadata does not match the capture collector.");
 
         header.Gpu?.Validate(header);
@@ -513,7 +539,7 @@ internal static partial class FrameTimingCaptureFile
             var seen = new HashSet<FrameTimingSource>();
             foreach (var bound in bounds)
             {
-                if (bound.Source == FrameTimingSource.None || !Enum.IsDefined(bound.Source) || !seen.Add(bound.Source) ||
+                if (bound.Source == FrameTimingSource.None || !SupportsSource(header.CollectorVersion, bound.Source) || !seen.Add(bound.Source) ||
                     bound.FromTick < header.StartTick || bound.FromTick >= header.CutoffTick)
                     throw new InvalidDataException("Invalid source-specific cadence uncertainty.");
             }
@@ -561,7 +587,7 @@ internal static partial class FrameTimingCaptureFile
 
     private static void ValidateLoss(FrameTimingCaptureCadenceLoss loss, CaptureHeader header)
     {
-        if (loss.Source == FrameTimingSource.None || loss.StartTick < header.StartTick ||
+        if (loss.Source == FrameTimingSource.None || !SupportsSource(header.CollectorVersion, loss.Source) || loss.StartTick < header.StartTick ||
             loss.EndTick < loss.StartTick || loss.EndTick >= header.CutoffTick)
             throw new InvalidDataException("A lost cadence entry lies outside the capture range.");
 
@@ -573,7 +599,7 @@ internal static partial class FrameTimingCaptureFile
         ReadOnlySpan<FrameTimingRecord> leadIn, ReadOnlySpan<FrameTimingRecord> records, bool cadenceReadValidated,
         FrameTimingCaptureCadenceLoss? localizedLoss, long? cadenceUncertainFromTick,
         ReadOnlySpan<FrameTimingCadenceBound> cadenceUncertainty, long armedTick, long measuredStartTick,
-        int collectorVersion, CancellationToken cancellationToken, Sanitization? mapping = null)
+        int collectorVersion, FrameTimingDetails? details, CancellationToken cancellationToken, Sanitization? mapping = null)
     {
         var separateCallbackBoundaries = collectorVersion >= 2;
         // A source is assigned to an operation before any child rows are issued, even when the root
@@ -583,7 +609,7 @@ internal static partial class FrameTimingCaptureFile
         List<(long EntryTick, long EndTick, long SnapshotId, int ThreadId, bool HasExplicitEntry)>? elapsedReplays = null;
         var hasUnidentifiedReplay = false;
         List<(long Tick, int ThreadId, long SnapshotId)>? replayEntries = null;
-        Dictionary<long, (int ThreadId, long? SnapshotId, long Tick, FrameTimingOutcome Outcome)>? linkedEntries = null;
+        Dictionary<long, (int ThreadId, long? SnapshotId, long Tick, FrameTimingOutcome Outcome, FrameTimingSource Source)>? linkedEntries = null;
         Dictionary<long, PublicationMarker>? stepPublications = null;
         Dictionary<long, (long? SnapshotId, long Tick)>? hiddenPublications = null;
         Dictionary<long, long>? uiFinalizations = null;
@@ -595,18 +621,59 @@ internal static partial class FrameTimingCaptureFile
 
         if (linkedEntries is not null)
         {
-            foreach (ref readonly var source in records)
+            if (SupportsRoutes(collectorVersion))
+                ValidateReplayParents(leadIn);
+            ValidateReplayParents(records);
+        }
+
+        // A callback that crossed the measurement boundary may survive only as a contributor.
+        // Only callback roots and renderer entries link to Summary operations. Queue and retirement links use contributor IDs.
+        if (SupportsRoutes(collectorVersion) && details is not null)
+        {
+            foreach (ref readonly var detail in details.Records.AsSpan())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (detail.Link == 0 || detail.Phase is not (DetailPhase.FrameworkUpdate or DetailPhase.KernelPresent or
+                                                            DetailPhase.OverlayCallback or DetailPhase.MainReplay))
+                    continue;
+
+                var contributor = mapping is null ? detail : mapping.Map(detail);
+                var link = contributor.Link;
+                if (operations.TryGetValue(link, out var operation) &&
+                    (operation.HasReplayEntry != (detail.Phase == DetailPhase.MainReplay) ||
+                     (detail.Source != FrameTimingSource.None && operation.Source != FrameTimingSource.None && detail.Source != operation.Source) ||
+                     (detail.Role != FrameTimingRole.Unknown && operation.Role != FrameTimingRole.Unknown && detail.Role != operation.Role)))
+                    throw new InvalidDataException("Contributor disagrees with the linked presentation operation.");
+
+                if (linkedEntries != null && linkedEntries.TryGetValue(link, out var entry) &&
+                    (detail.Phase != DetailPhase.OverlayCallback ||
+                     (detail.Source != FrameTimingSource.None && !IsOverlay(detail.Source)) ||
+                     contributor.ThreadId != entry.ThreadId || contributor.StartTick > entry.Tick ||
+                     (contributor.EndTick != 0 && contributor.EndTick < entry.Tick) ||
+                     detail.Role is FrameTimingRole.Observation or FrameTimingRole.Correlation ||
+                     (entry.Source != FrameTimingSource.None && detail.Source != FrameTimingSource.None && entry.Source != detail.Source)))
+                    throw new InvalidDataException("Renderer entry disagrees with its parent contributor.");
+            }
+        }
+
+        void ValidateReplayParents(ReadOnlySpan<FrameTimingRecord> rows)
+        {
+            foreach (ref readonly var source in rows)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var record = mapping is null ? source : mapping.Map(source);
-                if (!linkedEntries.TryGetValue(record.OperationId, out var entry))
+                if (!linkedEntries!.TryGetValue(record.OperationId, out var entry))
                     continue;
 
                 // The parent can cross either boundary. Check only the rows retained for it.
                 if (record.ThreadId != entry.ThreadId ||
                     record.Source is FrameTimingSource.FrameworkUpdate or FrameTimingSource.KernelPresent ||
+                    (entry.Source != FrameTimingSource.None && record.Source != entry.Source) ||
+                    record.Role is FrameTimingRole.Observation or FrameTimingRole.Correlation ||
                     record.Span == FrameTimingSpan.CaptureReplayEntry ||
                     (record.Kind == FrameTimingRecordKind.Cadence && record.StartTick > entry.Tick) ||
+                    (SupportsRoutes(collectorVersion) && record is { Span: FrameTimingSpan.OverlayCallback, Kind: FrameTimingRecordKind.Elapsed } &&
+                     (record.StartTick > entry.Tick || record.EndTick < entry.Tick)) ||
                     (record.Span == FrameTimingSpan.MainReplay &&
                      (record.SnapshotId != entry.SnapshotId || record.Outcome != entry.Outcome ||
                       record.StartTick < entry.Tick || (record.SnapshotId.HasValue && record.EffectiveSnapshotAgeSampleTick != entry.Tick))))
@@ -883,7 +950,7 @@ internal static partial class FrameTimingCaptureFile
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!operations.TryGetValue(record.OperationId, out var operation))
-                operation = new(record.Source);
+                operation = new(record.Source, record.Role);
 
             var isEntry = record.Kind == FrameTimingRecordKind.Cadence;
             var isElapsed = record.Kind == FrameTimingRecordKind.Elapsed;
@@ -895,23 +962,32 @@ internal static partial class FrameTimingCaptureFile
                  beforeCapture > measuredStartTick || (beforeCapture == measuredStartTick && measuredStartTick != armedTick)))
                 throw new InvalidDataException("Invalid pre-capture cadence evidence.");
 
-            // The v1 elapsed span IDs fit in one mask. Only the viewport loop can emit a child span more than once.
-            var elapsedSpanBit = isElapsed && !isCompletion && record.Span is not (FrameTimingSpan.SecondaryDraw or FrameTimingSpan.SecondaryPresent)
-                                     ? 1UL << (int)record.Span
-                                     : 0;
+            // Each callback has at most one target decision. Contention is separate from delivery.
+            var singleton = record.Span switch
+            {
+                FrameTimingSpan.MainDelivery or FrameTimingSpan.MainDuplicate or FrameTimingSpan.MainAmbiguousRepeat or
+                FrameTimingSpan.MainRejected => FrameTimingSpan.MainDelivery,
+                FrameTimingSpan.MainContention or FrameTimingSpan.MainMiss => record.Span,
+                FrameTimingSpan.SecondaryDraw or FrameTimingSpan.SecondaryPresent => FrameTimingSpan.None,
+                _ when isElapsed && !isCompletion => record.Span,
+                _ => FrameTimingSpan.None,
+            };
+            var spanBit = singleton == FrameTimingSpan.None ? 0 : 1UL << (int)singleton;
             var isReadyAttempt = record.Span == FrameTimingSpan.MainReadyAttempt;
             var isReplayEntry = record.Span == FrameTimingSpan.CaptureReplayEntry;
             if (record.ReplayParentId != 0 &&
                 (!isReplayEntry || collectorVersion < 4 || record.ReplayParentId < 0 || record.ReplayParentId >= record.OperationId ||
-                 !(linkedEntries ??= []).TryAdd(record.ReplayParentId, (record.ThreadId, record.SnapshotId, record.StartTick, record.Outcome))))
+                 !(linkedEntries ??= []).TryAdd(record.ReplayParentId, (record.ThreadId, record.SnapshotId, record.StartTick, record.Outcome, record.Source))))
                 throw new InvalidDataException("Invalid renderer entry parent operation.");
             if (isReplayEntry && collectorVersion >= 4 &&
                 record.Outcome is not (FrameTimingOutcome.Unknown or FrameTimingOutcome.Completed or FrameTimingOutcome.Failed))
                 throw new InvalidDataException("Invalid renderer entry outcome.");
             if ((isEntry && operation.CadenceTick is not null) || (isCompletion && hasCompletion))
                 throw new InvalidDataException("Duplicate callback entry or completion for one operation.");
-            if ((operation.SingletonElapsedSpans & elapsedSpanBit) != 0)
+            if ((operation.SingletonSpans & spanBit) != 0)
             {
+                if (!isElapsed)
+                    throw new InvalidDataException("Duplicate presentation decision for one operation.");
                 throw new InvalidDataException(record.Span == FrameTimingSpan.MainReplay
                                                    ? "Duplicate main replay for one operation."
                                                    : $"Duplicate elapsed span {record.Span} for one operation.");
@@ -923,6 +999,8 @@ internal static partial class FrameTimingCaptureFile
                 throw new InvalidDataException("Duplicate renderer entry for one operation.");
             if (record.Source != operation.Source)
                 throw new InvalidDataException("Rows for one operation disagree on their source.");
+            if (record.Role != operation.Role)
+                throw new InvalidDataException("Rows for one operation disagree on their callback role.");
             var cadenceTick = isEntry ? record.StartTick : operation.CadenceTick;
             var callbackStartTick = isCompletion ? record.StartTick : operation.CallbackStartTick;
             if (cadenceTick is { } cadence && callbackStartTick is { } start &&
@@ -951,7 +1029,7 @@ internal static partial class FrameTimingCaptureFile
                 throw new InvalidDataException("Duplicate hidden publication for one Step.");
 
             var elapsedBounds = operation.ElapsedBounds;
-            if (isElapsed)
+            if (isElapsed || singleton >= FrameTimingSpan.MainDelivery)
             {
                 if (record.Span == FrameTimingSpan.UiFinalize)
                     (uiFinalizations ??= []).Add(record.OperationId, record.EndTick);
@@ -973,7 +1051,7 @@ internal static partial class FrameTimingCaptureFile
                 CallbackEndTick = isCompletion ? record.EndTick : operation.CallbackEndTick,
                 HasCadenceBeforeCapture = operation.HasCadenceBeforeCapture || record.CadenceBeforeCaptureTick.HasValue,
                 ReplayReaderGuardEndTick = record.Span == FrameTimingSpan.ReplayReaderGuard ? record.EndTick : operation.ReplayReaderGuardEndTick,
-                SingletonElapsedSpans = operation.SingletonElapsedSpans | elapsedSpanBit,
+                SingletonSpans = operation.SingletonSpans | spanBit,
                 HasReadyAttempt = isReadyAttempt || operation.HasReadyAttempt,
                 HasReplayEntry = isReplayEntry || operation.HasReplayEntry,
                 ElapsedBounds = elapsedBounds,
@@ -1088,14 +1166,14 @@ internal static partial class FrameTimingCaptureFile
         _ => FrameTimingSpan.None,
     };
 
-    private static FrameTimingRecord ReadRecord(CaptureLines lines, long startTick, long cutoffTick)
+    private static FrameTimingRecord ReadRecord(CaptureLines lines, long startTick, long cutoffTick, int collectorVersion)
     {
-        var record = ReadLine<FrameTimingRecord>(lines);
-        ValidateRecord(record, startTick, cutoffTick);
+        var record = ReadLine<FrameTimingRecord>(lines, SupportsRoutes(collectorVersion) ? JsonOptions : LegacyRecordOptions);
+        ValidateRecord(record, startTick, cutoffTick, collectorVersion);
         return record;
     }
 
-    private static void ValidateRecord(in FrameTimingRecord record, long startTick, long cutoffTick)
+    private static void ValidateRecord(in FrameTimingRecord record, long startTick, long cutoffTick, int collectorVersion)
     {
         if (record.StartTick < startTick || record.EndTick < record.StartTick || record.EndTick >= cutoffTick ||
             (record.Kind != FrameTimingRecordKind.Elapsed && record.EndTick != record.StartTick))
@@ -1103,7 +1181,8 @@ internal static partial class FrameTimingCaptureFile
             throw new InvalidDataException("Invalid timing record or record outside the declared range.");
         }
 
-        if (!HasValidRecordBoundary(record))
+        if (!SupportsSource(collectorVersion, record.Source) || !ValidRole(record.Source, record.Role) ||
+            !HasValidRecordBoundary(record, SupportsRoutes(collectorVersion)))
         {
             throw new InvalidDataException("Invalid timing record kind, span, or source.");
         }
@@ -1124,18 +1203,24 @@ internal static partial class FrameTimingCaptureFile
         }
     }
 
-    private static bool HasValidRecordBoundary(in FrameTimingRecord record)
+    private static bool HasValidRecordBoundary(in FrameTimingRecord record, bool supportsRoutes)
     {
         // Callback entries and their elapsed spans share a boundary. Treating an entry as a
         // point instead could silently omit it from cadence without reducing reported coverage.
         var kind = record.Kind;
         var source = record.Source;
-        var fromOverlay = source is FrameTimingSource.DxgiPresent or FrameTimingSource.LegacyReShadePresent or
-            FrameTimingSource.ReShadePresent or FrameTimingSource.ReShadeOverlay;
+        var fromOverlay = IsOverlay(source);
         var fromStep = source is FrameTimingSource.KernelPresent or FrameTimingSource.None;
         var elapsed = kind == FrameTimingRecordKind.Elapsed;
         var point = kind == FrameTimingRecordKind.Point;
         var callback = kind is FrameTimingRecordKind.Cadence or FrameTimingRecordKind.Elapsed;
+        if (record.Role == FrameTimingRole.Correlation && record.Span != FrameTimingSpan.OverlayCallback)
+            return false;
+        if (record.Role == FrameTimingRole.Observation &&
+            record.Span is not (FrameTimingSpan.OverlayCallback or FrameTimingSpan.MainDelivery or FrameTimingSpan.MainDuplicate or
+                                FrameTimingSpan.MainAmbiguousRepeat or FrameTimingSpan.MainRejected))
+            return false;
+
         return record.Span switch
         {
             FrameTimingSpan.FrameworkUpdate => source == FrameTimingSource.FrameworkUpdate && callback,
@@ -1148,6 +1233,13 @@ internal static partial class FrameTimingCaptureFile
             FrameTimingSpan.MainAdmission or FrameTimingSpan.MainFrameworkGuard or FrameTimingSpan.MainRenderGuard or
             FrameTimingSpan.MainPreQueue or FrameTimingSpan.MainPostQueue => fromOverlay && elapsed,
             FrameTimingSpan.MainReadyAttempt => fromOverlay && point,
+            FrameTimingSpan.MainContention when source == FrameTimingSource.KernelPresent =>
+                supportsRoutes && point && record.Target == FrameTimingTarget.Display,
+            FrameTimingSpan.MainDelivery or FrameTimingSpan.MainDuplicate or FrameTimingSpan.MainAmbiguousRepeat or
+            FrameTimingSpan.MainRejected or FrameTimingSpan.MainContention =>
+                supportsRoutes && fromOverlay && point &&
+                (record.Span == FrameTimingSpan.MainRejected || record.Target == FrameTimingTarget.Display),
+            FrameTimingSpan.MainMiss => supportsRoutes && source == FrameTimingSource.KernelPresent && point && record.Target == FrameTimingTarget.Display,
             FrameTimingSpan.DxgiNativePresent => source == FrameTimingSource.DxgiPresent && elapsed,
             FrameTimingSpan.LegacyReShadeContinuation => source == FrameTimingSource.LegacyReShadePresent && elapsed,
             FrameTimingSpan.Step => fromStep && (elapsed || kind == FrameTimingRecordKind.Publication),
@@ -1158,20 +1250,22 @@ internal static partial class FrameTimingCaptureFile
             FrameTimingSpan.MainRender or FrameTimingSpan.ReplayDeviceGuard or FrameTimingSpan.ReplayRenderGuard or
             FrameTimingSpan.ReplayReaderGuard or FrameTimingSpan.MainReplay => (fromOverlay || source == FrameTimingSource.None) && elapsed,
             FrameTimingSpan.CaptureControlsVisible or FrameTimingSpan.CaptureHiddenPublication => fromStep && point,
-            FrameTimingSpan.CaptureControlsHidden or FrameTimingSpan.CaptureMonitorActivity or FrameTimingSpan.CaptureReplayEntry or
+            FrameTimingSpan.CaptureReplayEntry =>
+                point && record.Role == FrameTimingRole.Unknown && (source == FrameTimingSource.None || (supportsRoutes && fromOverlay)),
+            FrameTimingSpan.CaptureControlsHidden or FrameTimingSpan.CaptureMonitorActivity or
             FrameTimingSpan.CaptureLiveAnalysisActive or FrameTimingSpan.CaptureLiveAnalysisIdle => source == FrameTimingSource.None && point,
             _ => false,
         };
     }
 
-    private static T ReadLine<T>(CaptureLines lines)
+    private static T ReadLine<T>(CaptureLines lines, JsonSerializerOptions? options = null)
     {
         if (!lines.TryReadLine(out var line))
             throw new InvalidDataException("The frame timing capture is truncated.");
 
         try
         {
-            return JsonSerializer.Deserialize<T>(line, JsonOptions) ?? throw new InvalidDataException("Missing frame timing capture data.");
+            return JsonSerializer.Deserialize<T>(line, options ?? JsonOptions) ?? throw new InvalidDataException("Missing frame timing capture data.");
         }
         catch (JsonException ex)
         {
@@ -1200,8 +1294,9 @@ internal static partial class FrameTimingCaptureFile
     }
 
     private readonly record struct OperationRows(
-        FrameTimingSource Source, long? CadenceTick = null, long? CallbackStartTick = null, long? CallbackEndTick = null, long? ReplayReaderGuardEndTick = null,
-        ulong SingletonElapsedSpans = 0, bool HasReadyAttempt = false, bool HasReplayEntry = false, bool HasCadenceBeforeCapture = false,
+        FrameTimingSource Source, FrameTimingRole Role, long? CadenceTick = null, long? CallbackStartTick = null, long? CallbackEndTick = null,
+        long? ReplayReaderGuardEndTick = null,
+        ulong SingletonSpans = 0, bool HasReadyAttempt = false, bool HasReplayEntry = false, bool HasCadenceBeforeCapture = false,
         FrameTimingInterval? ElapsedBounds = null);
 
     private readonly record struct PublicationMarker(long SnapshotId, long Tick);
@@ -1238,7 +1333,8 @@ internal static partial class FrameTimingCaptureFile
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DetailHeader? Details = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GpuHeader? Gpu = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonConverter(typeof(SanitizationVersionConverter))]
-        int? SanitizationVersion = null);
+        int? SanitizationVersion = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RouteHeader? Routes = null);
 
     // An absent marker is standard. A present marker, including an explicit null, must pass this converter.
     private sealed class SanitizationVersionConverter : JsonConverter<int?>
@@ -1347,11 +1443,14 @@ internal static partial class FrameTimingCaptureFile
 }
 
 /// <summary>A frozen capture reconstructed from disk with its collector provenance and validation status.</summary>
-internal sealed record FrameTimingCaptureDocument(FrameTimingFrozenCapture Capture, int CollectorVersion, bool HasReducedCollectorValidation)
+internal sealed record FrameTimingCaptureDocument(FrameTimingFrozenCapture Capture, bool HasReducedCollectorValidation)
 {
+    /// <summary>Gets the original collector version retained by the imported capture.</summary>
+    internal int CollectorVersion => this.Capture.CollectorVersion;
+
     /// <summary>Gets a value indicating whether this file passed all sanitized v1 checks.</summary>
     internal bool IsSanitized { get; init; }
 
     /// <summary>Gets a value indicating whether the file has a fully supported, original collector format.</summary>
-    internal bool CanSanitize => !this.IsSanitized && !this.HasReducedCollectorValidation && this.CollectorVersion is 5 or 6;
+    internal bool CanSanitize => !this.IsSanitized && !this.HasReducedCollectorValidation && FrameTimingCaptureFile.SupportsSanitization(this.CollectorVersion);
 }

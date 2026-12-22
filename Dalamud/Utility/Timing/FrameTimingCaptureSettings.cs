@@ -1,3 +1,7 @@
+using System.Text.Json.Serialization;
+
+using Dalamud.Interface.Internal.ReShadeHandling;
+
 namespace Dalamud.Utility.Timing;
 
 /// <summary>Analysis, presentation, legacy tracking and build metadata sampled for a capture.</summary>
@@ -15,7 +19,12 @@ internal sealed partial record FrameTimingCaptureSettings(
     bool FrameworkTrackingEnabled,
     string BuildVersion,
     string? Revision,
-    string? ScmVersion);
+    string? ScmVersion)
+{
+    /// <summary>Gets the session state at arming, independent of later measured changes.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ReShadeRoute? Route { get; init; }
+}
 
 /// <summary>Operator notes for matching capture conditions and recording deliberate control closure.</summary>
 /// <param name="Workload">The workload, including settings and warmup as appropriate.</param>

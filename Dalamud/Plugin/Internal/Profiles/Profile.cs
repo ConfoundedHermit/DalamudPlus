@@ -154,14 +154,17 @@ internal class Profile
         if (this.IsDefaultProfile)
             throw new InvalidOperationException("Cannot set state of default profile");
 
+        if (apply)
+        {
+            await this.manager.ApplyAllWantStatesAsync("SetStateAsync", () => this.SetStateAsync(enabled, apply: false));
+            return;
+        }
+
         Debug.Assert(this.IsEnabled != enabled, "Trying to set state of a profile to the same state");
         this.IsEnabled = this.modelV1.IsEnabled = enabled;
         Log.Verbose("Set state {State} for {Guid}", enabled, this.modelV1.Guid);
 
         Service<DalamudConfiguration>.Get().QueueSave();
-
-        if (apply)
-            await this.manager.ApplyAllWantStatesAsync("SetStateAsync");
     }
 
     /// <summary>
@@ -192,13 +195,11 @@ internal class Profile
     /// <exception cref="PluginNotFoundException">Thrown if the plugin is not present in the profile.</exception>
     public void SetEphemeralOverride(Guid workingPluginId, bool state)
     {
+        using var scope = this.profileLock.EnterScope();
         if (this.modelV1.Plugins.All(x => x.WorkingPluginId != workingPluginId))
             throw new PluginNotFoundException(workingPluginId);
 
-        lock (this.ephemeralWantOverrides)
-        {
-            this.ephemeralWantOverrides[workingPluginId] = state;
-        }
+        this.ephemeralWantOverrides[workingPluginId] = state;
     }
 
     /// <summary>
@@ -209,13 +210,23 @@ internal class Profile
     /// <param name="internalName">The internal name of the plugin, if available.</param>
     /// <param name="state">Whether the plugin should be enabled.</param>
     /// <param name="apply">Whether the current state should immediately be applied.</param>
+    /// <param name="removal">Guards the default assignment against concurrent plugin replacement.</param>
     /// <returns>A <see cref="Task"/> representing the asynchronous operation.</returns>
-    public async Task AddOrUpdateAsync(Guid workingPluginId, string? internalName, bool state, bool apply = true)
+    public async Task AddOrUpdateAsync(Guid workingPluginId, string? internalName, bool state, bool apply = true, ProfileRemoval? removal = null)
     {
         Debug.Assert(workingPluginId != Guid.Empty, "Trying to add plugin with empty guid");
 
+        if (apply)
+        {
+            await this.manager.ApplyAllWantStatesAsync(
+                "AddOrUpdateAsync", () => this.AddOrUpdateAsync(workingPluginId, internalName, state, apply: false, removal));
+            return;
+        }
+
+        bool clearedOverride;
         using (this.profileLock.EnterScope())
         {
+            using var edit = removal == null ? default : removal.EnterEdit();
             var existing = this.modelV1.Plugins.FirstOrDefault(x => x.WorkingPluginId == workingPluginId);
             if (existing != null)
             {
@@ -230,11 +241,13 @@ internal class Profile
                     IsEnabled = state,
                 });
             }
+
+            clearedOverride = this.ephemeralWantOverrides.Remove(workingPluginId);
         }
 
         Log.Information("Adding plugin {Plugin}({Guid}) to profile {Profile} with state {State}", internalName, workingPluginId, this.Guid, state);
-
-        this.ClearEphemeralOverride(workingPluginId);
+        if (clearedOverride)
+            Log.Information("=> Removing ephemeral override for plugin {Guid} in profile {Profile}", workingPluginId, this.Guid);
 
         // We need to remove this plugin from the default profile, if it declares it.
         if (!this.IsDefaultProfile && this.manager.DefaultProfile.WantsPlugin(workingPluginId) != null)
@@ -244,9 +257,6 @@ internal class Profile
         }
 
         Service<DalamudConfiguration>.Get().QueueSave();
-
-        if (apply)
-            await this.manager.ApplyAllWantStatesAsync("AddOrUpdateAsync");
     }
 
     /// <summary>
@@ -259,21 +269,36 @@ internal class Profile
     /// Whether to throw when a plugin is removed from the default profile, without being in another profile.
     /// Used to prevent orphan plugins, but can be ignored when cleaning up old entries.
     /// </param>
+    /// <param name="removal">For bulk removal, require the selected plugin instance, name and ID.</param>
     /// <returns>A <see cref="Task"/> representing the asynchronous operation.</returns>
-    public async Task RemoveAsync(Guid workingPluginId, bool apply = true, bool checkDefault = true)
+    public async Task RemoveAsync(Guid workingPluginId, bool apply = true, bool checkDefault = true, ProfileRemoval? removal = null)
     {
-        ProfileModelV1.ProfileModelV1Plugin entry;
+        if (apply)
+        {
+            await this.manager.ApplyAllWantStatesAsync(
+                "RemoveAsync", () => this.RemoveAsync(workingPluginId, apply: false, checkDefault, removal));
+            return;
+        }
+
+        ProfileModelV1.ProfileModelV1Plugin? entry;
+        bool clearedOverride;
         using (this.profileLock.EnterScope())
         {
-            entry = this.modelV1.Plugins.FirstOrDefault(x => x.WorkingPluginId == workingPluginId)
-                ?? throw new PluginNotFoundException(workingPluginId);
+            using var edit = removal == null ? default : removal.EnterEdit();
+            entry = this.modelV1.Plugins.FirstOrDefault(x => x.WorkingPluginId == workingPluginId);
+            if (removal != null && entry?.InternalName != removal.InternalName)
+                return;
+            if (entry == null)
+                throw new PluginNotFoundException(workingPluginId);
             if (!this.modelV1.Plugins.Remove(entry))
                 throw new Exception("Couldn't remove plugin from model collection");
+
+            clearedOverride = this.ephemeralWantOverrides.Remove(workingPluginId);
         }
 
         Log.Information("Removing plugin {Plugin}({Guid}) from profile {Profile}", entry.InternalName, entry.WorkingPluginId, this.Guid);
-
-        this.ClearEphemeralOverride(workingPluginId);
+        if (clearedOverride)
+            Log.Information("=> Removing ephemeral override for plugin {Guid} in profile {Profile}", workingPluginId, this.Guid);
 
         // We need to add this plugin back to the default profile, if we were the last profile to have it.
         if (!this.manager.IsInAnyProfile(workingPluginId))
@@ -290,9 +315,6 @@ internal class Profile
         }
 
         Service<DalamudConfiguration>.Get().QueueSave();
-
-        if (apply)
-            await this.manager.ApplyAllWantStatesAsync("RemoveAsync");
     }
 
     /// <summary>
@@ -339,17 +361,6 @@ internal class Profile
 
     /// <inheritdoc/>
     public override string ToString() => $"{this.Guid} ({this.Name})";
-
-    private void ClearEphemeralOverride(Guid workingPluginId)
-    {
-        lock (this.ephemeralWantOverrides)
-        {
-            if (this.ephemeralWantOverrides.Remove(workingPluginId))
-            {
-                Log.Information("=> Removing ephemeral override for plugin {Guid} in profile {Profile}", workingPluginId, this.Guid);
-            }
-        }
-    }
 }
 
 /// <summary>

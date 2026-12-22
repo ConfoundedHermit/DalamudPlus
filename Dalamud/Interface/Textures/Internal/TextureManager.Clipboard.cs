@@ -28,221 +28,12 @@ internal sealed partial class TextureManager
         bool leaveWrapOpen = false,
         CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(this.disposeCts.IsCancellationRequested, this);
-
-        using var wrapAux = new WrapAux(wrap, leaveWrapOpen);
-        bool hasAlphaChannel;
-        switch (wrapAux.Desc.Format)
-        {
-            case DXGI_FORMAT.DXGI_FORMAT_B8G8R8X8_UNORM:
-            case DXGI_FORMAT.DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-                hasAlphaChannel = false;
-                break;
-            case DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM:
-            case DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-            case DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM:
-            case DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-                hasAlphaChannel = true;
-                break;
-            default:
-                await this.CopyToClipboardAsync(
-                    await this.CreateFromExistingTextureAsync(
-                        wrap,
-                        new() { Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM },
-                        cancellationToken: cancellationToken),
-                    preferredFileNameWithoutExtension,
-                    false,
-                    cancellationToken);
-                return;
-        }
-
-        // https://stackoverflow.com/questions/15689541/win32-clipboard-and-alpha-channel-images
-        // https://learn.microsoft.com/en-us/windows/win32/shell/clipboard
-        using var pdo = default(ComPtr<IDataObject>);
-        unsafe
-        {
-            fixed (Guid* piid = &IID.IID_IDataObject)
-                SHCreateDataObject(null, 1, null, null, piid, (void**)pdo.GetAddressOf()).ThrowOnError();
-        }
-
-        var ms = new MemoryStream();
-        {
-            ms.SetLength(ms.Position = 0);
-            await this.SaveToStreamAsync(
-                wrap,
-                GUID.GUID_ContainerFormatPng,
-                ms,
-                new Dictionary<string, object> { ["InterlaceOption"] = true },
-                true,
-                true,
-                cancellationToken);
-
-            unsafe
-            {
-                using var ims = default(ComPtr<IStream>);
-                fixed (byte* p = ms.GetBuffer())
-                    ims.Attach(SHCreateMemStream(p, (uint)ms.Length));
-                if (ims.IsEmpty())
-                    throw new OutOfMemoryException();
-
-                AddToDataObject(
-                    pdo,
-                    ClipboardFormats.Png,
-                    new()
-                    {
-                        tymed = (uint)TYMED.TYMED_ISTREAM,
-                        pstm = ims.Get(),
-                    });
-                AddToDataObject(
-                    pdo,
-                    ClipboardFormats.FileContents,
-                    new()
-                    {
-                        tymed = (uint)TYMED.TYMED_ISTREAM,
-                        pstm = ims.Get(),
-                    });
-                ims.Get()->AddRef();
-                ims.Detach();
-            }
-
-            if (preferredFileNameWithoutExtension is not null)
-            {
-                unsafe
-                {
-                    preferredFileNameWithoutExtension += ".png";
-                    if (preferredFileNameWithoutExtension.Length >= 260)
-                        preferredFileNameWithoutExtension = preferredFileNameWithoutExtension[..^4] + ".png";
-                    var namea = (CodePagesEncodingProvider.Instance.GetEncoding(0) ?? Encoding.UTF8)
-                        .GetBytes(preferredFileNameWithoutExtension);
-                    if (namea.Length > 260)
-                    {
-                        namea.AsSpan()[^4..].CopyTo(namea.AsSpan(256, 4));
-                        Array.Resize(ref namea, 260);
-                    }
-
-                    var fgda = new FILEGROUPDESCRIPTORA
-                    {
-                        cItems = 1,
-                        fgd = new()
-                        {
-                            e0 = new()
-                            {
-                                dwFlags = unchecked((uint)FD_FLAGS.FD_FILESIZE | (uint)FD_FLAGS.FD_UNICODE),
-                                nFileSizeHigh = (uint)(ms.Length >> 32),
-                                nFileSizeLow = (uint)ms.Length,
-                            },
-                        },
-                    };
-                    namea.AsSpan().CopyTo(new(Unsafe.AsPointer(ref fgda.fgd.e0.cFileName[0]), 260));
-
-                    AddToDataObject(
-                        pdo,
-                        ClipboardFormats.FileDescriptorA,
-                        new()
-                        {
-                            tymed = (uint)TYMED.TYMED_HGLOBAL,
-                            hGlobal = CreateHGlobalFromMemory<FILEGROUPDESCRIPTORA>(new(ref fgda)),
-                        });
-
-                    var fgdw = new FILEGROUPDESCRIPTORW
-                    {
-                        cItems = 1,
-                        fgd = new()
-                        {
-                            e0 = new()
-                            {
-                                dwFlags = unchecked((uint)FD_FLAGS.FD_FILESIZE | (uint)FD_FLAGS.FD_UNICODE),
-                                nFileSizeHigh = (uint)(ms.Length >> 32),
-                                nFileSizeLow = (uint)ms.Length,
-                            },
-                        },
-                    };
-                    preferredFileNameWithoutExtension.AsSpan().CopyTo(new(Unsafe.AsPointer(ref fgdw.fgd.e0.cFileName[0]), 260));
-
-                    AddToDataObject(
-                        pdo,
-                        ClipboardFormats.FileDescriptorW,
-                        new()
-                        {
-                            tymed = (uint)TYMED.TYMED_HGLOBAL,
-                            hGlobal = CreateHGlobalFromMemory<FILEGROUPDESCRIPTORW>(new(ref fgdw)),
-                        });
-                }
-            }
-        }
-
-        {
-            ms.SetLength(ms.Position = 0);
-            await this.SaveToStreamAsync(
-                wrap,
-                GUID.GUID_ContainerFormatBmp,
-                ms,
-                new Dictionary<string, object> { ["EnableV5Header32bppBGRA"] = false },
-                true,
-                true,
-                cancellationToken);
-            AddToDataObject(
-                pdo,
-                CF.CF_DIB,
-                new()
-                {
-                    tymed = (uint)TYMED.TYMED_HGLOBAL,
-                    hGlobal = CreateHGlobalFromMemory<byte>(
-                        ms.GetBuffer().AsSpan(0, (int)ms.Length)[Unsafe.SizeOf<BITMAPFILEHEADER>()..]),
-                });
-        }
-
-        if (hasAlphaChannel)
-        {
-            ms.SetLength(ms.Position = 0);
-            await this.SaveToStreamAsync(
-                wrap,
-                GUID.GUID_ContainerFormatBmp,
-                ms,
-                new Dictionary<string, object> { ["EnableV5Header32bppBGRA"] = true },
-                true,
-                true,
-                cancellationToken);
-            AddToDataObject(
-                pdo,
-                CF.CF_DIBV5,
-                new()
-                {
-                    tymed = (uint)TYMED.TYMED_HGLOBAL,
-                    hGlobal = CreateHGlobalFromMemory<byte>(
-                        ms.GetBuffer().AsSpan(0, (int)ms.Length)[Unsafe.SizeOf<BITMAPFILEHEADER>()..]),
-                });
-        }
-
-        var omts = await Service<StaThreadService>.GetAsync();
-        await omts.Run(() => StaThreadService.OleSetClipboard(pdo), cancellationToken);
-
-        return;
-
-        static unsafe void AddToDataObject(ComPtr<IDataObject> pdo, uint clipboardFormat, STGMEDIUM stg)
-        {
-            var fec = new FORMATETC
-            {
-                cfFormat = (ushort)clipboardFormat,
-                ptd = null,
-                dwAspect = (uint)DVASPECT.DVASPECT_CONTENT,
-                lindex = 0,
-                tymed = stg.tymed,
-            };
-            pdo.Get()->SetData(&fec, &stg, true).ThrowOnError();
-        }
-
-        static unsafe HGLOBAL CreateHGlobalFromMemory<T>(ReadOnlySpan<T> data) where T : unmanaged
-        {
-            var h = GlobalAlloc(GMEM.GMEM_MOVEABLE, (nuint)(data.Length * sizeof(T)));
-            if (h == 0)
-                throw new OutOfMemoryException("Failed to allocate.");
-
-            var p = GlobalLock(h);
-            data.CopyTo(new(p, data.Length));
-            GlobalUnlock(h);
-            return h;
-        }
+        using var ownedWrap = leaveWrapOpen ? null : wrap;
+        ArgumentNullException.ThrowIfNull(wrap);
+        cancellationToken.ThrowIfCancellationRequested();
+        using var retained = wrap.CreateWrapSharingLowLevelResource();
+        await this.CopyRetainedToClipboardAsync(retained, preferredFileNameWithoutExtension, cancellationToken)
+                  .ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -260,8 +51,8 @@ internal sealed partial class TextureManager
         string? debugName = null,
         CancellationToken cancellationToken = default)
     {
-        var omts = await Service<StaThreadService>.GetAsync();
-        var (stgm, clipboardFormat) = await omts.Run(GetSupportedClipboardData, cancellationToken);
+        var omts = await Service<StaThreadService>.GetAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+        var (stgm, clipboardFormat) = await omts.Run(GetSupportedClipboardData, cancellationToken).ConfigureAwait(false);
 
         try
         {
@@ -272,7 +63,7 @@ internal sealed partial class TextureManager
                         clipboardFormat is CF.CF_DIB or CF.CF_DIBV5
                             ? CreateTextureFromStorageMediumDib(this, stgm, ct)
                             : CreateTextureFromStorageMedium(this, stgm, ct),
-                    cancellationToken),
+                    cancellationToken).ConfigureAwait(false),
                 debugName ?? $"{nameof(this.CreateFromClipboardAsync)}({(TYMED)stgm.tymed})");
         }
         finally
@@ -493,6 +284,236 @@ internal sealed partial class TextureManager
             }
 
             throw new InvalidOperationException("No compatible clipboard format found.");
+        }
+    }
+
+    /// <summary>Copies a retained view to the clipboard. The caller owns the view.</summary>
+    /// <inheritdoc cref="CopyToClipboardAsync"/>
+    internal async Task CopyRetainedToClipboardAsync(
+        IDalamudTextureWrap wrap,
+        string? preferredFileNameWithoutExtension,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(this.disposeCts.IsCancellationRequested, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        using var source = new WrapAux(wrap, true);
+        var format = source.Desc.Format switch
+        {
+            DXGI_FORMAT.DXGI_FORMAT_B8G8R8X8_UNORM or DXGI_FORMAT.DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+                or DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM or DXGI_FORMAT.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                or DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM or DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                => source.Desc.Format,
+            _ => DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
+        // All clipboard formats must describe the same pixels, even if the wrap updates during encoding.
+        var (specs, bytes) = await this.GetRawImageAsync(source, new() { Format = format }, cancellationToken)
+                                       .ConfigureAwait(false);
+        await Task.Run(
+            () => this.CopyRawToClipboardAsync(specs, bytes, preferredFileNameWithoutExtension, cancellationToken),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task CopyRawToClipboardAsync(
+        RawImageSpecification specs,
+        byte[] bytes,
+        string? preferredFileNameWithoutExtension,
+        CancellationToken cancellationToken)
+    {
+        // https://stackoverflow.com/questions/15689541/win32-clipboard-and-alpha-channel-images
+        // https://learn.microsoft.com/en-us/windows/win32/shell/clipboard
+        using var pdo = default(ComPtr<IDataObject>);
+        unsafe
+        {
+            fixed (Guid* piid = &IID.IID_IDataObject)
+                SHCreateDataObject(null, 1, null, null, piid, (void**)pdo.GetAddressOf()).ThrowOnError();
+        }
+
+        using var ms = new MemoryStream();
+        {
+            this.EncodeImage(
+                ms,
+                specs,
+                bytes,
+                GUID.GUID_ContainerFormatPng,
+                new Dictionary<string, object> { ["InterlaceOption"] = true },
+                cancellationToken);
+
+            unsafe
+            {
+                using var ims = default(ComPtr<IStream>);
+                fixed (byte* p = ms.GetBuffer())
+                    ims.Attach(SHCreateMemStream(p, (uint)ms.Length));
+                if (ims.IsEmpty())
+                    throw new OutOfMemoryException();
+
+                AddToDataObject(
+                    pdo,
+                    ClipboardFormats.Png,
+                    new()
+                    {
+                        tymed = (uint)TYMED.TYMED_ISTREAM,
+                        pstm = ims.Get(),
+                    });
+                AddToDataObject(
+                    pdo,
+                    ClipboardFormats.FileContents,
+                    new()
+                    {
+                        tymed = (uint)TYMED.TYMED_ISTREAM,
+                        pstm = ims.Get(),
+                    });
+            }
+
+            if (preferredFileNameWithoutExtension is not null)
+            {
+                unsafe
+                {
+                    preferredFileNameWithoutExtension += ".png";
+                    if (preferredFileNameWithoutExtension.Length >= 260)
+                        preferredFileNameWithoutExtension = preferredFileNameWithoutExtension[..^4] + ".png";
+                    var namea = (CodePagesEncodingProvider.Instance.GetEncoding(0) ?? Encoding.UTF8)
+                        .GetBytes(preferredFileNameWithoutExtension);
+                    if (namea.Length > 260)
+                    {
+                        namea.AsSpan()[^4..].CopyTo(namea.AsSpan(256, 4));
+                        Array.Resize(ref namea, 260);
+                    }
+
+                    var fgda = new FILEGROUPDESCRIPTORA
+                    {
+                        cItems = 1,
+                        fgd = new()
+                        {
+                            e0 = new()
+                            {
+                                dwFlags = unchecked((uint)FD_FLAGS.FD_FILESIZE | (uint)FD_FLAGS.FD_UNICODE),
+                                nFileSizeHigh = (uint)(ms.Length >> 32),
+                                nFileSizeLow = (uint)ms.Length,
+                            },
+                        },
+                    };
+                    namea.AsSpan().CopyTo(new(Unsafe.AsPointer(ref fgda.fgd.e0.cFileName[0]), 260));
+
+                    AddToDataObject(
+                        pdo,
+                        ClipboardFormats.FileDescriptorA,
+                        new()
+                        {
+                            tymed = (uint)TYMED.TYMED_HGLOBAL,
+                            hGlobal = CreateHGlobalFromMemory<FILEGROUPDESCRIPTORA>(new(ref fgda)),
+                        });
+
+                    var fgdw = new FILEGROUPDESCRIPTORW
+                    {
+                        cItems = 1,
+                        fgd = new()
+                        {
+                            e0 = new()
+                            {
+                                dwFlags = unchecked((uint)FD_FLAGS.FD_FILESIZE | (uint)FD_FLAGS.FD_UNICODE),
+                                nFileSizeHigh = (uint)(ms.Length >> 32),
+                                nFileSizeLow = (uint)ms.Length,
+                            },
+                        },
+                    };
+                    preferredFileNameWithoutExtension.AsSpan().CopyTo(new(Unsafe.AsPointer(ref fgdw.fgd.e0.cFileName[0]), 260));
+
+                    AddToDataObject(
+                        pdo,
+                        ClipboardFormats.FileDescriptorW,
+                        new()
+                        {
+                            tymed = (uint)TYMED.TYMED_HGLOBAL,
+                            hGlobal = CreateHGlobalFromMemory<FILEGROUPDESCRIPTORW>(new(ref fgdw)),
+                        });
+                }
+            }
+        }
+
+        {
+            ms.SetLength(ms.Position = 0);
+            this.EncodeImage(
+                ms,
+                specs,
+                bytes,
+                GUID.GUID_ContainerFormatBmp,
+                new Dictionary<string, object> { ["EnableV5Header32bppBGRA"] = false },
+                cancellationToken);
+            AddToDataObject(
+                pdo,
+                CF.CF_DIB,
+                new()
+                {
+                    tymed = (uint)TYMED.TYMED_HGLOBAL,
+                    hGlobal = CreateHGlobalFromMemory<byte>(
+                        ms.GetBuffer().AsSpan(0, (int)ms.Length)[Unsafe.SizeOf<BITMAPFILEHEADER>()..]),
+                });
+        }
+
+        if (specs.Format is not (DXGI_FORMAT.DXGI_FORMAT_B8G8R8X8_UNORM or DXGI_FORMAT.DXGI_FORMAT_B8G8R8X8_UNORM_SRGB))
+        {
+            ms.SetLength(ms.Position = 0);
+            this.EncodeImage(
+                ms,
+                specs,
+                bytes,
+                GUID.GUID_ContainerFormatBmp,
+                new Dictionary<string, object> { ["EnableV5Header32bppBGRA"] = true },
+                cancellationToken);
+            AddToDataObject(
+                pdo,
+                CF.CF_DIBV5,
+                new()
+                {
+                    tymed = (uint)TYMED.TYMED_HGLOBAL,
+                    hGlobal = CreateHGlobalFromMemory<byte>(
+                        ms.GetBuffer().AsSpan(0, (int)ms.Length)[Unsafe.SizeOf<BITMAPFILEHEADER>()..]),
+                });
+        }
+
+        var omts = await Service<StaThreadService>.GetAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+        await omts.Run(() => StaThreadService.OleSetClipboard(pdo), cancellationToken).ConfigureAwait(false);
+
+        return;
+
+        static unsafe void AddToDataObject(ComPtr<IDataObject> pdo, uint clipboardFormat, STGMEDIUM stg)
+        {
+            var fec = new FORMATETC
+            {
+                cfFormat = (ushort)clipboardFormat,
+                ptd = null,
+                dwAspect = (uint)DVASPECT.DVASPECT_CONTENT,
+                lindex = 0,
+                tymed = stg.tymed,
+            };
+            // Each format takes ownership of one reference to the shared stream.
+            if (stg.tymed == (uint)TYMED.TYMED_ISTREAM)
+                stg.pstm->AddRef();
+            var result = pdo.Get()->SetData(&fec, &stg, true);
+            if (result.FAILED)
+            {
+                StaThreadService.ReleaseStgMedium(ref stg);
+                result.ThrowOnError();
+            }
+        }
+
+        static unsafe HGLOBAL CreateHGlobalFromMemory<T>(ReadOnlySpan<T> data) where T : unmanaged
+        {
+            var h = GlobalAlloc(GMEM.GMEM_MOVEABLE, (nuint)(data.Length * sizeof(T)));
+            if (h == 0)
+                throw new OutOfMemoryException("Failed to allocate.");
+
+            var p = GlobalLock(h);
+            if (p == null)
+            {
+                GlobalFree(h);
+                throw new OutOfMemoryException("Failed to lock clipboard data.");
+            }
+
+            data.CopyTo(new(p, data.Length));
+            GlobalUnlock(h);
+            return h;
         }
     }
 }

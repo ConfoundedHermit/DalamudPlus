@@ -2,10 +2,9 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 using Dalamud.Utility;
-
-using Serilog;
 
 namespace Dalamud.Hooking.Internal;
 
@@ -17,11 +16,14 @@ internal unsafe class ObjectVTableHook : IDisposable
 
     private readonly nint* pVtblOriginal;
     private readonly nint[] vtblOverriden;
+    private readonly nint[] expectedEntries;
 
     /// <summary>Extra data for overriden vtable entries, primarily for keeping references to delegates that are used
     /// with <see cref="Marshal.GetFunctionPointerForDelegate"/>.</summary>
     private readonly object?[] vtblOverridenTag;
 
+    private bool installed;
+    private bool slotsReserved;
     private bool released;
 
     /// <summary>Initializes a new instance of the <see cref="ObjectVTableHook"/> class.</summary>
@@ -34,7 +36,8 @@ internal unsafe class ObjectVTableHook : IDisposable
         this.vtblOverridenTag = new object?[numMethods];
         this.pVtblOriginal = *this.ppVtbl;
         this.vtblOverriden = GC.AllocateArray<nint>(numMethods, true);
-        this.OriginalVTableSpan.CopyTo(this.vtblOverriden);
+        this.expectedEntries = this.OriginalVTableSpan.ToArray();
+        this.expectedEntries.CopyTo(this.vtblOverriden, 0);
     }
 
     /// <summary>Initializes a new instance of the <see cref="ObjectVTableHook"/> class.</summary>
@@ -63,21 +66,32 @@ internal unsafe class ObjectVTableHook : IDisposable
     /// <summary>Gets the address of the overriden vtable.</summary>
     public nint OverridenVTableAddress => (nint)Unsafe.AsPointer(ref this.vtblOverriden[0]);
 
+    /// <summary>Gets a value indicating whether another owner may retain this table or copies of its detours.</summary>
+    internal bool WasDisplaced { get; private set; }
+
+    /// <summary>Gets a value indicating whether every slot still belongs to this installation.</summary>
+    internal bool EntriesMatch => this.OverridenVTableSpan.SequenceEqual(this.expectedEntries);
+
     /// <summary>Disables the hook.</summary>
     public void Disable()
     {
-        // already disabled
-        if (*this.ppVtbl == this.pVtblOriginal)
+        using var guard = HookManager.HookEnableSyncRoot.EnterScope();
+        if (!this.installed)
             return;
 
-        if (*this.ppVtbl != Unsafe.AsPointer(ref this.vtblOverriden[0]))
+        this.installed = false;
+        // Another owner can patch a single slot without changing the object's table pointer.
+        // Leave the entire table in place, including the detours it may forward to.
+        if (!this.EntriesMatch)
         {
-            Log.Warning(
-                "[{who}]: the object was hooked by something else; disabling may result in a crash.",
-                this.GetType().Name);
+            this.WasDisplaced = true;
+            return;
         }
 
-        *this.ppVtbl = this.pVtblOriginal;
+        // A later hook may retain this table for restoration or copy its detours.
+        var previous = Interlocked.CompareExchange(ref *(nint*)this.ppVtbl, this.OriginalVTableAddress, this.OverridenVTableAddress);
+        if (previous != this.OverridenVTableAddress && previous != this.OriginalVTableAddress)
+            this.WasDisplaced = true;
     }
 
     /// <inheritdoc />
@@ -90,18 +104,25 @@ internal unsafe class ObjectVTableHook : IDisposable
     /// <summary>Enables the hook.</summary>
     public void Enable()
     {
-        // already enabled
-        if (*this.ppVtbl == Unsafe.AsPointer(ref this.vtblOverriden[0]))
-            return;
+        using var guard = HookManager.HookEnableSyncRoot.EnterScope();
+        ObjectDisposedException.ThrowIf(this.released, this);
+        if (this.WasDisplaced || !this.EntriesMatch)
+            throw new InvalidOperationException("The replacement vtable has been modified by another hook.");
 
-        if (*this.ppVtbl != this.pVtblOriginal)
+        // Pointer hooks keep a process-wide backup even after disposal. Protect every address
+        // in the pinned array from before publication through the last tracked callback.
+        if (!this.slotsReserved)
         {
-            Log.Warning(
-                "[{who}]: the object was hooked by something else; enabling may result in a crash.",
-                this.GetType().Name);
+            for (var i = 0; i < this.numMethods; i++)
+                HookManager.TemporaryTargets.Add(this.OverridenVTableAddress + i * nint.Size);
+            this.slotsReserved = true;
         }
 
-        *this.ppVtbl = (nint*)Unsafe.AsPointer(ref this.vtblOverriden[0]);
+        var previous = Interlocked.CompareExchange(ref *(nint*)this.ppVtbl, this.OverridenVTableAddress, this.OriginalVTableAddress);
+        if (previous != this.OriginalVTableAddress && previous != this.OverridenVTableAddress)
+            throw new InvalidOperationException("The target object's vtable changed during hook setup.");
+
+        this.installed = true;
     }
 
     /// <summary>Gets the original method address of the given method index.</summary>
@@ -126,12 +147,8 @@ internal unsafe class ObjectVTableHook : IDisposable
 
     /// <summary>Resets a method to the original function.</summary>
     /// <param name="methodIndex">Index of the method.</param>
-    public void ResetVtableEntry(int methodIndex)
-    {
-        this.EnsureMethodIndex(methodIndex);
-        this.vtblOverriden[methodIndex] = this.pVtblOriginal[methodIndex];
-        this.vtblOverridenTag[methodIndex] = null;
-    }
+    public void ResetVtableEntry(int methodIndex) =>
+        this.SetVtableEntry(methodIndex, this.GetOriginalMethodAddress(methodIndex), null);
 
     /// <summary>Sets a method in vtable to the given address of function.</summary>
     /// <param name="methodIndex">Index of the method.</param>
@@ -140,6 +157,7 @@ internal unsafe class ObjectVTableHook : IDisposable
     public void SetVtableEntry(int methodIndex, nint pfn, object? refkeep)
     {
         this.EnsureMethodIndex(methodIndex);
+        this.expectedEntries[methodIndex] = pfn;
         this.vtblOverriden[methodIndex] = pfn;
         this.vtblOverridenTag[methodIndex] = refkeep;
     }
@@ -182,9 +200,16 @@ internal unsafe class ObjectVTableHook : IDisposable
 
     private void ReleaseUnmanagedResources()
     {
+        using var guard = HookManager.HookEnableSyncRoot.EnterScope();
         if (!this.released)
         {
             this.Disable();
+            if (this.slotsReserved)
+            {
+                for (var i = 0; i < this.numMethods; i++)
+                    HookManager.TemporaryTargets.Remove(this.OverridenVTableAddress + i * nint.Size);
+            }
+
             this.released = true;
         }
     }

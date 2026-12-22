@@ -1,9 +1,6 @@
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Numerics;
-
-using Dalamud.Utility;
 
 namespace Dalamud.Interface.ImGuiFileDialog;
 
@@ -12,14 +9,25 @@ namespace Dalamud.Interface.ImGuiFileDialog;
 /// </summary>
 public partial class FileDialog
 {
-    private struct FileStruct
+    /// <summary>One row of the directory listing.</summary>
+    internal struct FileStruct
     {
+        /// <summary>The kind of entry.</summary>
         public FileStructType Type;
-        public string FilePath;
+
+        /// <summary>The name displayed in the listing.</summary>
         public string FileName;
+
+        /// <summary>The extension without the leading dot.</summary>
         public string Ext;
+
+        /// <summary>The size in bytes used for sorting.</summary>
         public long FileSize;
+
+        /// <summary>The size displayed for files, empty for directories.</summary>
         public string FormattedFileSize;
+
+        /// <summary>The formatted last write time.</summary>
         public string FileModifiedDate;
     }
 
@@ -37,9 +45,6 @@ public partial class FileDialog
         public string Location { get; init; }
 
         public FontAwesomeIcon Icon { get; init; }
-
-        public bool CheckExistence()
-            => !this.Location.IsNullOrEmpty() && Directory.Exists(this.Location);
     }
 
     private struct FilterStruct

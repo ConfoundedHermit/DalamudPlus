@@ -12,7 +12,7 @@ internal class SafetyHookHook<T> : Hook<T> where T : Delegate
     private readonly T detour;
 
     // SH does not write the hook until the first enable, so we have to store the unhooker
-    private readonly Unhooker unhooker;
+    private readonly Unhooker? unhooker;
 
     private nint handle;
 
@@ -22,13 +22,18 @@ internal class SafetyHookHook<T> : Hook<T> where T : Delegate
     /// <param name="address">A memory address to install a hook.</param>
     /// <param name="detour">Callback function. Delegate must have a same original function prototype.</param>
     /// <param name="callingAssembly">Calling assembly.</param>
-    internal SafetyHookHook(IntPtr address, T detour, Assembly callingAssembly)
+    /// <param name="registerUnhooker">Keep a process-wide backup of the target code. Disable for unloadable
+    /// module targets whose owner drains and disposes the hook before releasing the module.</param>
+    internal SafetyHookHook(IntPtr address, T detour, Assembly callingAssembly, bool registerUnhooker = true)
         : base(address)
     {
         using var scope = HookManager.HookEnableSyncRoot.EnterScope();
 
         HookManager.ThrowIfDuplicateDetour(address, detour);
-        this.unhooker = HookManager.RegisterUnhooker(address);
+        if (registerUnhooker)
+            this.unhooker = HookManager.RegisterUnhooker(address);
+        else if (HookManager.Unhookers.ContainsKey(address))
+            throw new InvalidOperationException("A process-wide hook already owns this presentation target.");
 
         this.detour = detour;
         this.handle = SafetyHookNative.Create(address, Marshal.GetFunctionPointerForDelegate(detour), out var error);
@@ -39,6 +44,8 @@ internal class SafetyHookHook<T> : Hook<T> where T : Delegate
         this.Original = Marshal.GetDelegateForFunctionPointer<T>(SafetyHookNative.GetTrampoline(this.handle));
 
         HookManager.TrackedHooks.TryAdd(this.HookId, new HookInfo(this, detour, callingAssembly));
+        if (!registerUnhooker)
+            HookManager.TemporaryTargets.Add(address);
     }
 
     /// <inheritdoc/>
@@ -69,6 +76,8 @@ internal class SafetyHookHook<T> : Hook<T> where T : Delegate
 
         // Restores the target function and frees the trampoline, so nothing may touch the handle afterwards
         SafetyHookNative.Destroy(this.handle);
+        if (this.unhooker == null)
+            HookManager.TemporaryTargets.Remove(this.Address);
         this.handle = 0;
 
         // The detour must outlive the hook that jumps to it, and nothing else references it past this point
@@ -89,7 +98,7 @@ internal class SafetyHookHook<T> : Hook<T> where T : Delegate
 
         // SH only patches the target function now, so this is the first point at which the unhooker can tell
         // how many bytes it would have to restored
-        this.unhooker.TrimAfterHook();
+        this.unhooker?.TrimAfterHook();
     }
 
     /// <inheritdoc/>

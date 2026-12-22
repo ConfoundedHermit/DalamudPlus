@@ -26,9 +26,9 @@ public class BackendConstructionTests
     private static readonly Action<Dx11Win32Backend, nint, bool> InitializeBackend = CreateConstructorAdapter();
 
     [Theory]
-    [InlineData("GetDevice", 2, 0, 0, 0)]
-    [InlineData("GetBuffer", 2, 1, 1, 0)]
-    [InlineData("GetDesc", 2, 1, 1, 1)]
+    [InlineData("GetDevice", 1, 0, 0, 0)]
+    [InlineData("GetBuffer", 1, 1, 1, 0)]
+    [InlineData("GetDesc", 1, 1, 1, 1)]
     public void FailedConstructionPreservesInitializationErrorAndReleasesAcquiredReferences(
         string failure,
         int swapChainReleases,
@@ -39,7 +39,8 @@ public class BackendConstructionTests
         using var fixture = new ConstructionFixture(failure);
         var backend = NewBackendWithoutFinalization();
 
-        var exception = Assert.ThrowsAny<Exception>(() => InitializeBackend(backend, fixture.SwapChain.Address, false));
+        // A missing ID3D11Multithread interface must not prevent setup from reaching the injected failure.
+        var exception = Assert.ThrowsAny<Exception>(() => InitializeBackend(backend, fixture.SwapChain.Address, true));
 
         Assert.Equal(InitializationError, exception.HResult);
         fixture.AssertReleased(swapChainReleases, deviceReleases, contextReleases, bufferReleases);
@@ -48,6 +49,59 @@ public class BackendConstructionTests
         backend.Dispose();
         backend.Dispose();
         fixture.AssertReleased(swapChainReleases, deviceReleases, contextReleases, bufferReleases);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void ConstructionRollbackUsesThePreviousSetterState(bool initial, bool protectedOnEntry)
+    {
+        using var fixture = new ConstructionFixture("GetBuffer");
+        using var gate = new NativeComObject(7);
+        fixture.ExposeMultithread(gate);
+        var backend = NewBackendWithoutFinalization();
+        var reads = new List<bool>();
+        var writes = new List<bool>();
+        var current = initial;
+        var held = false;
+        var enabledInsideGate = false;
+        gate.SetMultithreadCallbacks(
+            enter: () =>
+            {
+                // Middleware can change the shared setting between observation and acquisition.
+                current = protectedOnEntry;
+                held = true;
+            },
+            leave: () => held = false,
+            set: enabled =>
+            {
+                var previous = current;
+                current = enabled;
+                writes.Add(enabled);
+                if (enabled)
+                    enabledInsideGate = held;
+                return previous;
+            },
+            get: () =>
+            {
+                reads.Add(current);
+                return current;
+            });
+
+        var exception = Assert.ThrowsAny<Exception>(() => InitializeBackend(backend, fixture.SwapChain.Address, true));
+        Assert.Equal(InitializationError, exception.HResult);
+        Assert.Equal(protectedOnEntry, current);
+        Assert.True(enabledInsideGate);
+        Assert.False(held);
+        Assert.Equal<bool>([initial, true], reads);
+        backend.Dispose();
+        backend.Dispose();
+        Assert.Equal<bool>(protectedOnEntry ? [true] : [true, false], writes);
+        Assert.Equal(1, gate.ReferenceCount);
+        Assert.Equal(1, gate.ReleaseCalls);
+        fixture.AssertReleased(1, 1, 1, 0);
     }
 
     [Theory]
@@ -73,9 +127,9 @@ public class BackendConstructionTests
 
             // Main-viewport creation queries the descriptor after the renderer acquires its references.
             var rendererReferences = failedDescCall == 3 ? 2 : 1;
-            fixture.AssertReleased(2, rendererReferences, rendererReferences, 1);
+            fixture.AssertReleased(1, rendererReferences, rendererReferences, 1);
             backend.Dispose();
-            fixture.AssertReleased(2, rendererReferences, rendererReferences, 1);
+            fixture.AssertReleased(1, rendererReferences, rendererReferences, 1);
         }
         finally
         {
@@ -283,6 +337,13 @@ public class BackendConstructionTests
 
         private NativeComObject Buffer { get; } = new(3);
 
+        public void ExposeMultithread(NativeComObject gate) =>
+            this.Context.SetCallback(0, new GetDeviceCallback((nint _, nint iid, out nint value) =>
+            {
+                value = Marshal.PtrToStructure<Guid>(iid) == typeof(ID3D11Multithread).GUID ? gate.Acquire() : 0;
+                return value == 0 ? unchecked((int)0x80004002) : 0;
+            }));
+
         public void AssertReleased(int swapChain, int device, int context, int buffer)
         {
             // The fixture retains the initial reference to each controlled COM object.
@@ -335,6 +396,15 @@ public class BackendConstructionTests
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate uint ReferenceCallback(nint self);
 
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void GateCallback(nint self);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int SetProtectionCallback(nint self, int enabled);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int GetProtectionCallback(nint self);
+
         public nint Address { get; }
 
         public int ReferenceCount { get; private set; } = 1;
@@ -353,6 +423,14 @@ public class BackendConstructionTests
             Marshal.WriteIntPtr(this.vtable, slot * nint.Size, Marshal.GetFunctionPointerForDelegate(callback));
         }
 
+        public void SetMultithreadCallbacks(Action enter, Action leave, Func<bool, bool> set, Func<bool> get)
+        {
+            this.SetCallback(3, new GateCallback(_ => enter()));
+            this.SetCallback(4, new GateCallback(_ => leave()));
+            this.SetCallback(5, new SetProtectionCallback((_, enabled) => set(enabled != 0) ? 1 : 0));
+            this.SetCallback(6, new GetProtectionCallback(_ => get() ? 1 : 0));
+        }
+
         public void Dispose()
         {
             Marshal.FreeHGlobal(this.Address);
@@ -361,7 +439,7 @@ public class BackendConstructionTests
         }
     }
 
-    private sealed class RegisteredInputWindowClass : IDisposable
+    internal sealed class RegisteredInputWindowClass : IDisposable
     {
         private readonly string name = typeof(Win32InputHandler).GetNestedType("ViewportHandler", BindingFlags.NonPublic)!.FullName!;
         private readonly nint instance = Marshal.GetHINSTANCE(typeof(Win32InputHandler).Module);

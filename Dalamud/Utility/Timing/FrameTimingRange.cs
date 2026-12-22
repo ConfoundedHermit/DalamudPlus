@@ -10,7 +10,8 @@ namespace Dalamud.Utility.Timing;
 /// <summary>A plotted timing measurement and its associated boundary.</summary>
 /// <remarks>Cadence intervals have no operation ID. An elapsed measurement carries the ID of its root operation.</remarks>
 internal readonly record struct FrameTimingHitch(
-    FrameTimingSource Source, long StartTick, long EndTick, FrameTimingSpan Span = FrameTimingSpan.None, long OperationId = 0);
+    FrameTimingSource Source, long StartTick, long EndTick, FrameTimingSpan Span = FrameTimingSpan.None, long OperationId = 0,
+    FrameTimingRole Role = FrameTimingRole.Unknown);
 
 /// <summary>Nearest-rank percentiles and sample counts for an observed timing series.</summary>
 internal readonly record struct FrameTimingStatistics(int Count, double? P50, double? P95, double? P99, double? Max, int OverBudget);
@@ -49,7 +50,9 @@ internal sealed class FrameTimingRange
         this.DurationSeconds = (double)(this.EndTick - this.StartTick) / summary.ClockFrequency;
 
         var completedOperations = this.CoverageComplete ? new HashSet<long>() : null;
-        var phaseCounts = new Dictionary<(FrameTimingSpan Span, FrameTimingSource Source), int>();
+        var phaseCounts = new Dictionary<(FrameTimingSpan Span, FrameTimingSource Source, FrameTimingRole Role), int>();
+        var presentation = summary.Routes is { } routes && summary.Cadence.Any(static series => series.Matched != null)
+                               ? new FrameTimingPresentation.Builder(routes) : null;
         var overlayOutcomes = new Dictionary<(FrameTimingSource Source, FrameTimingOutcome Outcome), int>();
         var failedPresents = 0;
         var firstFailureTick = this.EndTick;
@@ -73,12 +76,13 @@ internal sealed class FrameTimingRange
                 switch (record.Kind)
                 {
                     case FrameTimingRecordKind.Elapsed:
-                        var phase = (record.Span, record.Source);
+                        var role = this.GetRole(record);
+                        var phase = (record.Span, record.Source, role);
                         phaseCounts[phase] = phaseCounts.GetValueOrDefault(phase) + 1;
                         if (completedOperations is not null && IsRootSpan(record.Span))
                             completedOperations.Add(record.OperationId);
 
-                        if (record.Span == FrameTimingSpan.OverlayCallback)
+                        if (record.Span == FrameTimingSpan.OverlayCallback && (role == FrameTimingRole.Draw || presentation is null))
                         {
                             var outcome = (record.Source, record.Outcome);
                             overlayOutcomes[outcome] = overlayOutcomes.GetValueOrDefault(outcome) + 1;
@@ -132,8 +136,10 @@ internal sealed class FrameTimingRange
                             reuse.TryAdd(publishedId, 0);
 
                         break;
-                    case FrameTimingRecordKind.Point when record.Span == FrameTimingSpan.MainReadyAttempt:
-                        this.ReadyAttempts++;
+                    case FrameTimingRecordKind.Point:
+                        presentation?.Add(record);
+                        if (record.Span == FrameTimingSpan.MainReadyAttempt)
+                            this.ReadyAttempts++;
                         break;
                 }
             }
@@ -142,7 +148,7 @@ internal sealed class FrameTimingRange
         if (failedPresents > 0)
             this.DisplayPresentFailures = new(failedPresents, firstFailureStatus, this.SecondsFromStart(firstFailureTick));
 
-        var phasePlots = new Dictionary<(FrameTimingSpan Span, FrameTimingSource Source), PlotBuilder>(phaseCounts.Count);
+        var phasePlots = new Dictionary<(FrameTimingSpan Span, FrameTimingSource Source, FrameTimingRole Role), PlotBuilder>(phaseCounts.Count);
         using var agePlot = new PlotBuilder(knownReplayAges, this.DurationSeconds, plotBuckets?.Age, plottedReplayAges, recordSampleTicks: true);
         // Elapsed start ties can be ordered by callback ID rather than renderer entry. Sort only when needed.
         List<(FrameTimingHitch Hitch, long Tick, double Milliseconds)>? unsortedAges = ageSamplesOutOfOrder ? new(plottedReplayAges) : null;
@@ -160,9 +166,10 @@ internal sealed class FrameTimingRange
                     if (record.Kind != FrameTimingRecordKind.Elapsed || !this.Includes(record.StartTick, record.EndTick))
                         continue;
 
-                    var hitch = new FrameTimingHitch(record.Source, record.StartTick, record.EndTick, record.Span, record.OperationId);
+                    var role = this.GetRole(record);
+                    var hitch = new FrameTimingHitch(record.Source, record.StartTick, record.EndTick, record.Span, record.OperationId, role);
                     var seconds = this.SecondsFromStart(record.StartTick);
-                    phasePlots[(record.Span, record.Source)].Add(hitch, seconds, this.ToMilliseconds(record.EndTick - record.StartTick));
+                    phasePlots[(record.Span, record.Source, role)].Add(hitch, seconds, this.ToMilliseconds(record.EndTick - record.StartTick));
                     if (record.Span == FrameTimingSpan.MainReplay && HasReplayAge(record))
                     {
                         var ageTick = record.EffectiveSnapshotAgeSampleTick;
@@ -194,7 +201,7 @@ internal sealed class FrameTimingRange
             this.MainUiAge = agePlot.Build(cancellationToken: cancellationToken);
             this.Phases = phasePlots.OrderBy(static item => item.Key)
                                     .Select(item => new FrameTimingPhaseView(
-                                        item.Key.Source, item.Key.Span, item.Value.Build(cancellationToken: cancellationToken)))
+                                        item.Key.Source, item.Key.Span, item.Value.Build(cancellationToken: cancellationToken), item.Key.Role))
                                     .ToImmutableArray();
         }
         finally
@@ -206,6 +213,7 @@ internal sealed class FrameTimingRange
         this.Cadence = summary.Cadence.Select(series =>
                                   this.AnalyzeCadence(series, completedOperations, targetRate, plotBuckets?.Cadence, cancellationToken))
                               .ToImmutableArray();
+        this.Presentation = presentation?.Build(this.StartTick, this.EndTick, this.Cadence) ?? FrameTimingPresentation.Legacy;
         this.OverlayOutcomes = overlayOutcomes.OrderBy(static item => item.Key)
                                               .Select(static item => new FrameTimingOverlayOutcomeCount(item.Key.Source, item.Key.Outcome, item.Value))
                                               .ToImmutableArray();
@@ -236,6 +244,9 @@ internal sealed class FrameTimingRange
 
     /// <summary>Gets the cadence statistics, plot samples and coverage for each callback source.</summary>
     internal ImmutableArray<FrameTimingCadenceView> Cadence { get; }
+
+    /// <summary>Gets the route evidence within this selection regardless of the active session's current state.</summary>
+    internal FrameTimingPresentation Presentation { get; }
 
     /// <summary>Gets inclusive elapsed measurements grouped by measured boundary and source.</summary>
     internal ImmutableArray<FrameTimingPhaseView> Phases { get; }
@@ -321,6 +332,12 @@ internal sealed class FrameTimingRange
         return new(summary, startTick, endTick, targetRate, plotBuckets, default);
     }
 
+    /// <summary>Identifies the selected listener role, excluding unrelated targets and repeats from draw timings.</summary>
+    /// <param name="record">A measured callback or child.</param>
+    /// <returns>The effective role for grouping.</returns>
+    internal FrameTimingRole GetRole(in FrameTimingRecord record) =>
+        record.Role == FrameTimingRole.Draw ? this.Summary.DrawRole(record.Source, record.OperationId) : record.Role;
+
     /// <summary>Finds spans and events associated with the hitch's operations or overlapping its time window.</summary>
     /// <remarks>Related records can come from anywhere in retained history, including outside the selected range.</remarks>
     /// <param name="hitch">The selected cadence interval or measured span.</param>
@@ -330,7 +347,7 @@ internal sealed class FrameTimingRange
         var isCadence = hitch.OperationId == 0;
         var operationIds = isCadence
                                ? this.Summary.Cadence.Where(series => series.Source == hitch.Source)
-                                     .SelectMany(static series => series.Entries)
+                                     .SelectMany(static series => series.Matched?.Entries ?? series.Entries)
                                      .Where(entry => entry.StartTick == hitch.StartTick || entry.StartTick == hitch.EndTick)
                                      .Select(static entry => entry.OperationId)
                                      .ToHashSet()
@@ -459,6 +476,10 @@ internal sealed class FrameTimingRange
         if (start >= end || end > admissionConfirmedThrough || end > cadence.UncertainFromTick)
             return false;
 
+        if (cadence.Matched is { } matched &&
+            matched.AttributionLosses.Any(loss => loss.StartTick < end && loss.EndTick >= start))
+            return false;
+
         if (cadence.CoverageComplete)
             return true;
 
@@ -498,7 +519,10 @@ internal sealed class FrameTimingRange
         FrameTimingRecord? lastEntry = null;
         FrameTimingRecord? unfinished = null;
         var entryCount = 0;
-        var entries = series.Entries.AsSpan();
+        var expectedPairs = 0;
+        var period = 0;
+        var matched = series.Matched;
+        var entries = (matched?.Entries ?? series.Entries).AsSpan();
         for (var i = 0; i < entries.Length; i++)
         {
             if ((i & CancellationCheckMask) == 0)
@@ -508,6 +532,15 @@ internal sealed class FrameTimingRange
             if (entry.StartTick < this.StartTick || entry.StartTick >= this.EndTick)
                 continue;
 
+            if (matched != null)
+            {
+                while (matched.Periods[period].EndTick <= entry.StartTick)
+                    period++;
+            }
+
+            if (lastEntry is { } previous && (matched is null || previous.StartTick >= matched.Periods[period].StartTick))
+                expectedPairs++;
+
             entryCount++;
             lastEntry = entry;
             if (completedOperations is not null && !completedOperations.Contains(entry.OperationId))
@@ -515,7 +548,7 @@ internal sealed class FrameTimingRange
         }
 
         var intervalCount = 0;
-        var intervals = series.Intervals.AsSpan();
+        var intervals = (matched?.Intervals ?? series.Intervals).AsSpan();
         for (var i = 0; i < intervals.Length; i++)
         {
             if ((i & CancellationCheckMask) == 0)
@@ -539,7 +572,7 @@ internal sealed class FrameTimingRange
                 continue;
 
             var ticks = interval.EndTick - interval.StartTick;
-            plot.Add(new(series.Source, interval.StartTick, interval.EndTick),
+            plot.Add(new(series.Source, interval.StartTick, interval.EndTick, Role: matched is null ? FrameTimingRole.Unknown : FrameTimingRole.Draw),
                 this.SecondsFromStart(interval.EndTick), this.ToMilliseconds(ticks));
             if (ticks > budgetTicks)
                 overBudget++;
@@ -548,11 +581,19 @@ internal sealed class FrameTimingRange
         var samples = plot.Build(overBudget, cancellationToken);
         var confirmedThrough = this.Summary.AdmissionConfirmedThroughTick;
         var coverageComplete = HasCadenceCoverage(series, this.StartTick, this.EndTick, confirmedThrough);
-        var trailingGap = lastEntry is { } last ? this.ToMilliseconds(this.EndTick - last.StartTick) : (double?)null;
+        if (matched != null && this.Summary.Routes is { } routes)
+            coverageComplete &= !routes.Changes.IsEmpty && routes.Changes[0].Tick <= this.StartTick && !(this.EndTick > routes.UncertainFromTick);
+
+        var gapEnd = matched != null && lastEntry.HasValue ? Math.Min(this.EndTick, matched.Periods[period].EndTick) : this.EndTick;
+        var trailingGap = lastEntry is { } last ? this.ToMilliseconds(gapEnd - last.StartTick) : (double?)null;
         var trailingGapIsLowerBound = lastEntry is { } endpoint &&
-                                      HasCadenceCoverage(series, endpoint.StartTick, this.EndTick, confirmedThrough);
+                                      HasCadenceCoverage(series, endpoint.StartTick, gapEnd, confirmedThrough) &&
+                                      !(matched != null && gapEnd == this.Summary.Routes?.UncertainFromTick && gapEnd < this.EndTick);
         return new(series.Source, samples, entryCount, coverageComplete, trailingGap, trailingGapIsLowerBound, unfinished,
-            Math.Max(0, entryCount - 1 - samples.Statistics.Count));
+                   Math.Max(0, expectedPairs - samples.Statistics.Count), matched is null ? FrameTimingMeasure.Raw : FrameTimingMeasure.Matched)
+        {
+            Active = matched != null && matched.Periods.Any(active => active.StartTick < this.EndTick && active.EndTick > this.StartTick),
+        };
     }
 
     private double SecondsFromStart(long tick) => (double)(tick - this.StartTick) / this.Summary.ClockFrequency;
@@ -751,7 +792,7 @@ internal sealed record FrameTimingPlotSeries(
 
 /// <summary>Confirmed cadence intervals, trailing gap, and coverage for one callback source in the selected range.</summary>
 /// <remarks>
-/// The trailing gap runs from the last observed entry to the range end. It is a lower bound when cadence coverage
+/// The trailing gap ends at deactivation or the range end, whichever comes first. It is a lower bound when cadence coverage
 /// is complete between those ticks. <c>UnfinishedEntry</c> is the latest entry without a matching completion in a range
 /// with complete record coverage. <c>UnconfirmedIntervalCount</c> counts consecutive observed entry pairs without
 /// a confirmed interval.
@@ -764,7 +805,13 @@ internal sealed record FrameTimingCadenceView(
     double? TrailingGapMilliseconds,
     bool TrailingGapIsLowerBound,
     FrameTimingRecord? UnfinishedEntry,
-    int UnconfirmedIntervalCount);
+    int UnconfirmedIntervalCount,
+    FrameTimingMeasure Measure = FrameTimingMeasure.Raw)
+{
+    /// <summary>Gets a value indicating whether the route was selected at any point in the range.</summary>
+    internal bool Active { get; init; }
+}
 
 /// <summary>Completed elapsed measurements for a phase and callback source.</summary>
-internal sealed record FrameTimingPhaseView(FrameTimingSource Source, FrameTimingSpan Span, FrameTimingPlotSeries Samples);
+internal sealed record FrameTimingPhaseView(
+    FrameTimingSource Source, FrameTimingSpan Span, FrameTimingPlotSeries Samples, FrameTimingRole Role = FrameTimingRole.Unknown);

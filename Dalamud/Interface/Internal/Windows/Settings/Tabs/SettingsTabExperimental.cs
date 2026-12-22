@@ -33,6 +33,9 @@ internal sealed class SettingsTabExperimental : SettingsTab
             c => c.DevMode ?? false,
             (v, c) => c.DevMode = v);
 
+        // EnumSettingsEntry draws the description before the pending-choice warning. Use one
+        // immutable decision for both, including when the entry appears in search results.
+        ReShadeRoute? displayedRoute = null;
         this.Entries =
         [
             new SettingsEntry<bool>(
@@ -123,27 +126,12 @@ internal sealed class SettingsTabExperimental : SettingsTab
                 c => c.ReShadeHandlingMode,
                 (v, c) => c.ReShadeHandlingMode = v,
                 fallbackValue: ReShadeHandlingMode.Default,
-                warning: static rshm =>
-                {
-                    var warning = string.Empty;
-                    warning += rshm is ReShadeHandlingMode.UnwrapReShade or ReShadeHandlingMode.None ||
-                               Service<DalamudConfiguration>.Get().SwapChainHookMode ==
-                               SwapChainHelper.HookMode.ByteCode
-                                   ? string.Empty
-                                   : "Current option will be ignored and no special ReShade handling will be done, because SwapChain vtable hook mode is set.";
-
-                    if (ReShadeAddonInterface.ReShadeIsSignedByReShade)
-                    {
-                        warning += warning.Length > 0 ? "\n" : string.Empty;
-                        warning += Loc.Localize(
-                            "ReShadeNoAddonSupportNotificationContent",
-                            "Your installation of ReShade does not have full addon support, and may not work with Dalamud and/or the game.\n" +
-                            "Download and install ReShade with full addon-support.");
-                    }
-
-                    return warning.Length > 0 ? warning : null;
-                })
+                warning: pending =>
+                    displayedRoute?.WarnVTable(pending, Service<DalamudConfiguration>.Get().SwapChainHookMode) == true
+                        ? Loc.Localize("ReShadeLegacyVTableWarning", "VTable mode uses DXGI Present for this legacy request.")
+                        : null)
             {
+                FriendlyEnumDescriptionGetter = _ => DescribePresentation(displayedRoute = Service<InterfaceManager>.Get().RouteStatus),
                 FriendlyEnumNameGetter = x => x switch
                 {
                     ReShadeHandlingMode.Default => "Default",
@@ -195,5 +183,48 @@ internal sealed class SettingsTabExperimental : SettingsTab
             ImGuiColors.DalamudGrey,
             "Total memory used by Dalamud & Plugins: " + Util.FormatBytes(GC.GetTotalMemory(false)));
         ImGuiHelpers.ScaledDummy(15);
+    }
+
+    internal static string DescribePresentation(ReShadeRoute? active)
+    {
+        if (active == null)
+            return string.Empty;
+
+        var text = active.Route switch
+        {
+            PresentationRoute.Late => Loc.Localize("ReShadeActiveLate", "Dalamud draws at ReShade’s late event, after the normal effects stage."),
+            PresentationRoute.Present => Loc.Localize("ReShadeActivePresent", "Dalamud draws at ReShade Present (event 74), before the normal effects stage. Effects may include the UI."),
+            PresentationRoute.Overlay => Loc.Localize("ReShadeActiveOverlay", "Dalamud draws during ReShade’s overlay (event 81). A later copy can affect visibility."),
+            PresentationRoute.Unwrap => Loc.Localize("ReShadeActiveUnwrap", "Dalamud draws at the system swap chain after ReShade."),
+            PresentationRoute.Legacy => Loc.Localize("ReShadeActiveLegacy", "Dalamud draws in ReShade’s legacy handler before effects."),
+            PresentationRoute.Dxgi => Loc.Localize("ReShadeActiveDxgi", "Dalamud draws at DXGI Present on the ReShade proxy. Effects may include the UI."),
+            _ => active.Reason switch
+            {
+                RouteReason.NoProxy => Loc.Localize("ReShadeReasonNoProxy", "The game presents without a verified ReShade proxy."),
+                RouteReason.AmbiguousModules => Loc.Localize("ReShadeReasonAmbiguousModules", "Multiple possible ReShade modules are loaded."),
+                RouteReason.UnknownOrder => Loc.Localize("ReShadeReasonUnknownOrder", "The order of the graphics layers is unknown."),
+                RouteReason.UnverifiedBuild => Loc.Localize("ReShadeReasonUnverifiedBuild", "The ReShade build or add-on interface could not be verified."),
+                RouteReason.UnsafeTarget => Loc.Localize("ReShadeReasonUnsafeTarget", "The selected presentation target could not be verified."),
+                RouteReason.AvoidNvidia => Loc.Localize("ReShadeReasonAvoidNvidia", "Dalamud draws in the game to avoid hooking NVIDIA’s presentation layer. ReShade effects may include the UI."),
+                RouteReason.Limited => Loc.Localize("ReShadeReasonLimited", "This ReShade edition has limited add-on support."),
+                RouteReason.UnsafeRegistration => Loc.Localize("ReShadeReasonUnsafeRegistration", "Exclusive access for ReShade registration was unavailable at startup."),
+                RouteReason.NoRegistration => Loc.Localize("ReShadeReasonNoRegistration", "A compatible ReShade registration was unavailable. Check the Boot log for the native startup result."),
+                RouteReason.UnsupportedLegacy => Loc.Localize("ReShadeReasonUnsupportedLegacy", "The legacy ReShade handler could not be verified."),
+                RouteReason.SetupFailed => Loc.Localize("ReShadeReasonSetupFailed", "The requested display hooks could not be installed safely."),
+                RouteReason.Changed => Loc.Localize("ReShadeReasonChanged", "The game’s swap chain changed."),
+                RouteReason.Observing => Loc.Localize("ReShadeReasonObserving", "Checking ReShade event delivery."),
+                RouteReason.NoCapability => Loc.Localize("ReShadeReasonNoCapability", "Full add-on delivery has yet to be confirmed."),
+                RouteReason.NoRuntime => Loc.Localize("ReShadeReasonNoRuntime", "No matching ReShade runtime event arrived on the last observed frame."),
+                RouteReason.AmbiguousDelivery => Loc.Localize("ReShadeReasonAmbiguousDelivery", "ReShade event delivery was ambiguous."),
+                RouteReason.InsufficientCoverage => Loc.Localize("ReShadeReasonInsufficientCoverage", "The presentation region could not be verified."),
+                RouteReason.Strike => Loc.Localize("ReShadeReasonStrike", "One event draw was unreliable. Checking delivery again."),
+                RouteReason.Disabled => Loc.Localize("ReShadeReasonDisabled", "Two event draws were unreliable. Game drawing will continue until the target or runtime is replaced."),
+                _ => string.Empty,
+            },
+        };
+        if (active.Route == PresentationRoute.Game && active.Reason != RouteReason.AvoidNvidia)
+            text = Loc.Localize("ReShadeGameDraw", "Dalamud draws in the game.") + " " + text;
+
+        return Loc.Localize("ReShadeActiveSession", "Active this session") + " — " + text;
     }
 }

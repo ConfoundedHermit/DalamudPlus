@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.ManagedFontAtlas;
+using Dalamud.Utility.Timing;
 
 using TerraFX.Interop.DirectX;
 using TerraFX.Interop.Windows;
@@ -21,18 +22,14 @@ namespace Dalamud.Test.Interface;
 /// Exercises presentation admission with a minimal swap chain and controlled backend failures.
 /// </summary>
 /// <remarks>
-/// Replaces the cached display swap chain; callers must use the native framework render synchronization collection.
+/// Callers must use the native framework render synchronization collection.
 /// </remarks>
 internal sealed class PresentationTestFixture : IDisposable
 {
     public const int InitializationError = unchecked((int)0x887A0001);
 
     private const BindingFlags PrivateInstance = BindingFlags.NonPublic | BindingFlags.Instance;
-    private static readonly FieldInfo DisplaySwapChain = typeof(SwapChainHelper)
-        .GetField("foundGameDisplaySwapChain", BindingFlags.NonPublic | BindingFlags.Static)!;
-    private static readonly Func<nint> ReadDisplaySwapChain = CreateDisplayReader();
-    private static readonly Action<nint> WriteDisplaySwapChain = CreateDisplayWriter();
-    private readonly nint previousDisplaySwapChain;
+    private static readonly Func<InterfaceManager, nint, uint, InterfaceManager.DisplayHooks, FrameTimingOutcome> Draw = CreateDraw();
     private readonly nint vtable;
     private readonly nint swapChain;
     private readonly nint foreignSwapChain;
@@ -41,36 +38,34 @@ internal sealed class PresentationTestFixture : IDisposable
     private readonly ReferenceCallback addRef;
     private readonly ReferenceCallback release;
     private readonly QueryInterfaceCallback queryInterface;
-    private readonly Action<InterfaceManager, nint, uint> present;
+    private readonly Lazy<InterfaceManager.DisplayHooks> route;
+    private readonly ReaderWriterLockSlim? snapshotLock;
+    private readonly BackendConstructionTests.NativeComObject? texture;
+    private readonly BackendConstructionTests.NativeComObject? device;
     private int references = 1;
     private int descriptorCalls;
+    private int getDeviceCalls;
     private int constructorCalls;
 
     /// <summary>
     /// Creates a presentation target without starting game services or submitting graphics work.
     /// </summary>
-    /// <param name="initialized">
-    /// Whether to bypass backend construction. When enabled, unset configuration causes rendering to fail
-    /// after queue dispatch and before native ImGui access; otherwise, construction fails at GetDevice.
-    /// </param>
+    /// <param name="initialized">Supply a game backend awaiting its first snapshot.</param>
     /// <param name="manager">An optional manager whose callback state the fixture reuses.</param>
-    public PresentationTestFixture(bool initialized = false, InterfaceManager? manager = null)
+    /// <param name="gameSetup">Offer a game texture whose device fails render-target view creation.</param>
+    public PresentationTestFixture(bool initialized = false, InterfaceManager? manager = null, bool gameSetup = false)
     {
         // Supply only the manager state used by admission and queued presentation work.
         this.Manager = manager ?? (InterfaceManager)RuntimeHelpers.GetUninitializedObject(typeof(InterfaceManager));
         GC.SuppressFinalize(this.Manager);
         this.SetField("renderDalamudLock", this.RenderLock);
         this.SetField("runBeforeImGuiRender", this.BeforeRender);
-        this.SetField("dalamudAtlas", DispatchProxy.Create<IFontAtlas, ReadyAtlasProxy>());
+        this.SetField("runAfterImGuiRender", new ConcurrentQueue<Action>());
+        var atlas = DispatchProxy.Create<IFontAtlas, ReadyAtlasProxy>();
+        this.Atlas = (ReadyAtlasProxy)atlas;
+        this.SetField("dalamudAtlas", atlas);
 
-        if (initialized)
-        {
-            var backend = (Dx11Win32Backend)RuntimeHelpers.GetUninitializedObject(typeof(Dx11Win32Backend));
-            GC.SuppressFinalize(backend);
-            this.SetField("backend", backend);
-        }
-
-        // Both chains share a minimal COM vtable; their window handles distinguish eligible targets.
+        // An unrelated swap chain can use the same vtable and output window as the main chain.
         this.vtable = Marshal.AllocHGlobal(18 * nint.Size);
         for (var i = 0; i < 18; i++)
             Marshal.WriteIntPtr(this.vtable, i * nint.Size, 0);
@@ -78,26 +73,16 @@ internal sealed class PresentationTestFixture : IDisposable
         Marshal.WriteIntPtr(this.swapChain, this.vtable);
         this.foreignSwapChain = Marshal.AllocHGlobal(nint.Size);
         Marshal.WriteIntPtr(this.foreignSwapChain, this.vtable);
-        this.getDesc = (self, desc) =>
+        this.getDesc = (_, desc) =>
         {
             Interlocked.Increment(ref this.descriptorCalls);
-            Marshal.StructureToPtr(new DXGI_SWAP_CHAIN_DESC { OutputWindow = (HWND)(self == this.foreignSwapChain ? 43 : 42) }, desc, false);
+            Marshal.StructureToPtr(new DXGI_SWAP_CHAIN_DESC { OutputWindow = (HWND)42 }, desc, false);
             return 0;
         };
         this.getDevice = (nint _, nint _, out nint device) =>
         {
             device = 0;
-            Interlocked.Increment(ref this.constructorCalls);
-            try
-            {
-                this.DuringConstruction?.Invoke();
-            }
-            catch (Exception exception)
-            {
-                // Capture assertions for rethrow after returning across the COM boundary.
-                this.CallbackFailure = ExceptionDispatchInfo.Capture(exception);
-            }
-
+            Interlocked.Increment(ref this.getDeviceCalls);
             return InitializationError;
         };
         this.addRef = _ => (uint)Interlocked.Increment(ref this.references);
@@ -112,19 +97,41 @@ internal sealed class PresentationTestFixture : IDisposable
         this.SetSlot(2, this.release);
         this.SetSlot(7, this.getDevice);
         this.SetSlot(12, this.getDesc);
-        this.previousDisplaySwapChain = ReadDisplaySwapChain();
-        WriteDisplaySwapChain(this.swapChain);
+        this.route = new(() => InterfaceShutdownTests.ShutdownFixture.CreateDisplayRoute(this.Manager, this.swapChain));
+        if (gameSetup)
+        {
+            this.texture = new(11);
+            this.device = new(10);
+            this.texture.SetCallback(10, new TextureDescriptionCallback((nint _, out D3D11_TEXTURE2D_DESC desc) =>
+                desc = new()
+                {
+                    Width = 160, Height = 100, MipLevels = 1, ArraySize = 1, SampleDesc = new(1, 0),
+                    Format = DXGI_FORMAT.DXGI_FORMAT_R8G8B8A8_UNORM,
+                    BindFlags = (uint)D3D11_BIND_FLAG.D3D11_BIND_RENDER_TARGET,
+                }));
+            this.texture.SetCallback(3, new TextureDeviceCallback((nint _, out nint device) => device = this.device.Acquire()));
+            this.device.SetCallback(9, new CreateViewCallback(this.FailViewCreation));
+            this.SetField("gameSetupStarted", true);
+            this.SetField("gameAcquisitionLock", new Lock());
+        }
 
-        // Bridge native-sized handles to the private pointer-based presentation entry point.
-        var method = new DynamicMethod("PresentTestSwapChain", typeof(void), [typeof(InterfaceManager), typeof(nint), typeof(uint)], typeof(PresentationTestFixture), true);
-        var il = method.GetILGenerator();
-        il.Emit(OpCodes.Ldarg_0);
-        il.Emit(OpCodes.Ldarg_1);
-        il.Emit(OpCodes.Conv_U);
-        il.Emit(OpCodes.Ldarg_2);
-        il.Emit(OpCodes.Call, typeof(InterfaceManager).GetMethod("RenderDalamudDraw", PrivateInstance)!);
-        il.Emit(OpCodes.Ret);
-        this.present = method.CreateDelegate<Action<InterfaceManager, nint, uint>>();
+        Func<(nint, nint, nint)> target = () => (1, this.swapChain, this.texture?.Address ?? 1);
+        this.SetField("getGameTarget", target);
+        if (gameSetup || initialized)
+            this.SetField<Func<bool>>("hasFullFramePresent", () => true);
+
+        if (initialized)
+        {
+            var type = typeof(Dx11Win32Backend);
+            var backend = (Dx11Win32Backend)RuntimeHelpers.GetUninitializedObject(type);
+            GC.SuppressFinalize(backend);
+            this.snapshotLock = new();
+            type.GetField("drawDataLock", PrivateInstance)!.SetValue(backend, this.snapshotLock);
+            type.GetField("getGameTarget", PrivateInstance)!.SetValue(backend, target);
+            type.GetField("gameTextureId", PrivateInstance)!.SetValue(backend, target().Item3);
+            SecondaryViewportPresentationTests.PointerWriter(type, "swapChain")(backend, this.swapChain);
+            this.SetField("backend", backend);
+        }
     }
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -134,12 +141,23 @@ internal sealed class PresentationTestFixture : IDisposable
     private delegate int GetDeviceCallback(nint self, nint iid, out nint device);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void TextureDescriptionCallback(nint self, out D3D11_TEXTURE2D_DESC desc);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void TextureDeviceCallback(nint self, out nint device);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CreateViewCallback(nint self, nint resource, nint description, out nint view);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate uint ReferenceCallback(nint self);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int QueryInterfaceCallback(nint self, nint iid, out nint value);
 
     public InterfaceManager Manager { get; }
+
+    public ReadyAtlasProxy Atlas { get; }
 
     public Lock RenderLock { get; } = new();
 
@@ -151,21 +169,35 @@ internal sealed class PresentationTestFixture : IDisposable
 
     public int DescriptorCalls => Volatile.Read(ref this.descriptorCalls);
 
+    public int GetDeviceCalls => Volatile.Read(ref this.getDeviceCalls);
+
     public int ConstructorCalls => Volatile.Read(ref this.constructorCalls);
 
     public int ReferenceCount => Volatile.Read(ref this.references);
+
+    public int TextureReferences => this.texture!.ReferenceCount;
+
+    public int DeviceReferences => this.device!.ReferenceCount;
 
     public nint SwapChain => this.swapChain;
 
     public nint ForeignSwapChain => this.foreignSwapChain;
 
-    public void Present(uint flags = 0) => this.present(this.Manager, this.swapChain, flags);
+    public FrameTimingOutcome Present(uint flags = 0) => Draw(this.Manager, this.swapChain, flags, this.route.Value);
 
-    public void PresentForeignTarget() => this.present(this.Manager, this.foreignSwapChain, 0);
+    public void PresentForeignTarget() => Draw(this.Manager, this.foreignSwapChain, 0, this.route.Value);
+
+    internal static void Drain(ConcurrentQueue<Action> queue)
+    {
+        while (queue.TryDequeue(out var action))
+            action();
+    }
 
     public void Dispose()
     {
-        WriteDisplaySwapChain(this.previousDisplaySwapChain);
+        this.snapshotLock?.Dispose();
+        this.texture?.Dispose();
+        this.device?.Dispose();
         Marshal.FreeHGlobal(this.swapChain);
         Marshal.FreeHGlobal(this.foreignSwapChain);
         Marshal.FreeHGlobal(this.vtable);
@@ -177,25 +209,43 @@ internal sealed class PresentationTestFixture : IDisposable
         GC.KeepAlive(this.queryInterface);
     }
 
-    private static Func<nint> CreateDisplayReader()
+    private int FailViewCreation(nint self, nint resource, nint description, out nint view)
     {
-        var method = new DynamicMethod("ReadTestDisplaySwapChain", typeof(nint), Type.EmptyTypes, typeof(PresentationTestFixture), true);
-        var il = method.GetILGenerator();
-        il.Emit(OpCodes.Ldsfld, DisplaySwapChain);
-        il.Emit(OpCodes.Conv_I);
-        il.Emit(OpCodes.Ret);
-        return method.CreateDelegate<Func<nint>>();
+        view = 0;
+        Interlocked.Increment(ref this.constructorCalls);
+        try
+        {
+            this.DuringConstruction?.Invoke();
+        }
+        catch (Exception exception)
+        {
+            // Capture assertions for rethrow after returning across the COM boundary.
+            this.CallbackFailure = ExceptionDispatchInfo.Capture(exception);
+        }
+
+        return InitializationError;
     }
 
-    private static Action<nint> CreateDisplayWriter()
+    private static Func<InterfaceManager, nint, uint, InterfaceManager.DisplayHooks, FrameTimingOutcome> CreateDraw()
     {
-        var method = new DynamicMethod("WriteTestDisplaySwapChain", typeof(void), [typeof(nint)], typeof(PresentationTestFixture), true);
+        // Bridge the native chain pointer and supply the same route as a DXGI callback.
+        var method = new DynamicMethod(
+            "PresentTestSwapChain", typeof(FrameTimingOutcome),
+            [typeof(InterfaceManager), typeof(nint), typeof(uint), typeof(InterfaceManager.DisplayHooks)],
+            typeof(PresentationTestFixture), true);
         var il = method.GetILGenerator();
+        var timing = il.DeclareLocal(typeof(FrameTimingProbe));
+        var target = il.DeclareLocal(typeof(FrameTimingTarget));
         il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldarg_1);
         il.Emit(OpCodes.Conv_U);
-        il.Emit(OpCodes.Stsfld, DisplaySwapChain);
+        il.Emit(OpCodes.Ldarg_2);
+        il.Emit(OpCodes.Ldloc, timing);
+        il.Emit(OpCodes.Ldloca, target);
+        il.Emit(OpCodes.Ldarg_3);
+        il.Emit(OpCodes.Call, typeof(InterfaceManager).GetMethod("RenderTimedDalamudDraw", PrivateInstance)!);
         il.Emit(OpCodes.Ret);
-        return method.CreateDelegate<Action<nint>>();
+        return method.CreateDelegate<Func<InterfaceManager, nint, uint, InterfaceManager.DisplayHooks, FrameTimingOutcome>>();
     }
 
     private void SetField<T>(string name, T value) =>
@@ -209,11 +259,19 @@ internal sealed class PresentationTestFixture : IDisposable
     /// </summary>
     public class ReadyAtlasProxy : DispatchProxy
     {
+        public Action? OnReadiness { get; set; }
+
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod?.Name switch
         {
-            "get_HasBuiltAtlas" => true,
+            "get_HasBuiltAtlas" => this.IsReady(),
             "get_BuildTask" => Task.CompletedTask,
             _ => throw new NotSupportedException(targetMethod?.Name),
         };
+
+        private bool IsReady()
+        {
+            this.OnReadiness?.Invoke();
+            return true;
+        }
     }
 }

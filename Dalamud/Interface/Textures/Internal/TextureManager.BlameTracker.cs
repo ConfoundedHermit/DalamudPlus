@@ -6,6 +6,7 @@ using System.Threading;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.TextureWraps;
+using Dalamud.Interface.Textures.TextureWraps.Internal;
 using Dalamud.Plugin.Internal.Types;
 using Dalamud.Plugin.Services;
 using Dalamud.Storage.Assets;
@@ -38,17 +39,24 @@ internal sealed partial class TextureManager
         /// <summary>Gets the raw image specification.</summary>
         RawImageSpecification RawSpecs { get; }
 
-        /// <summary>Tests whether the tag and the underlying resource are released or should be released.</summary>
-        /// <returns><c>true</c> if there are no more remaining references to this instance.</returns>
-        bool TestIsReleasedOrShouldRelease();
+        /// <summary>Gets a value indicating whether the resource has released its tag.</summary>
+        bool IsReleased { get; }
+
+        /// <summary>Gets or sets the texture window's row position, independent of sweep compaction.</summary>
+        int DisplayIndex { get; set; }
+
+        /// <summary>Acquires the tracked preview for export, without substituting a placeholder.</summary>
+        /// <returns>An owned view, or null if the original resource is no longer available.</returns>
+        IDalamudTextureWrap? TrySharePreview();
+
+        /// <summary>Retires the current preview if its deadline has passed.</summary>
+        /// <remarks>Called under <see cref="TextureTracker.BlameTrackerLock"/>.</remarks>
+        /// <param name="now">The tick count, or <see cref="long.MaxValue"/> to force retirement.</param>
+        void RetirePreview(long now);
     }
 
-    /// <summary>Gets the list containing all the loaded textures from plugins.</summary>
-    /// <remarks>Returned value must be used inside a lock.</remarks>
-    public List<IBlameableDalamudTextureWrap> BlameTracker { get; } = [];
-
-    /// <summary>Gets the lock for the list containing all the loaded textures from plugins.</summary>
-    public Lock BlameTrackerLock { get; } = new();
+    /// <summary>Gets the tracked textures and their preview lifetime.</summary>
+    internal TextureTracker BlameTracker { get; } = new();
 
     /// <summary>Gets the blame for a texture wrap.</summary>
     /// <param name="textureWrap">The texture wrap.</param>
@@ -79,7 +87,7 @@ internal sealed partial class TextureManager
         }
 
         using var wrapAux = new WrapAux(textureWrap, true);
-        var blame = BlameTag.GetOrCreate(wrapAux.ResPtr, out var isNew);
+        var blame = BlameTag.GetOrCreate(wrapAux.ResPtr, textureWrap, this.BlameTracker, out var isNew);
 
         if (ownerPlugin is not null)
         {
@@ -88,10 +96,7 @@ internal sealed partial class TextureManager
         }
 
         if (isNew)
-        {
-            using (this.BlameTrackerLock.EnterScope())
-                this.BlameTracker.Add(blame);
-        }
+            this.BlameTracker.Add(blame);
 
         return textureWrap;
     }
@@ -116,35 +121,87 @@ internal sealed partial class TextureManager
         }
 
         using var wrapAux = new WrapAux(textureWrap, true);
-        var blame = BlameTag.GetOrCreate(wrapAux.ResPtr, out var isNew);
+        var blame = BlameTag.GetOrCreate(wrapAux.ResPtr, textureWrap, this.BlameTracker, out var isNew);
         blame.Name = name.Length <= 1024 ? name : $"{name[..1024]}...";
 
         if (isNew)
-        {
-            using (this.BlameTrackerLock.EnterScope())
-                this.BlameTracker.Add(blame);
-        }
+            this.BlameTracker.Add(blame);
 
         return textureWrap;
     }
 
-    private void BlameTrackerUpdate(IFramework unused)
+    private void BlameTrackerUpdate(IFramework unused) => this.BlameTracker.Update(Environment.TickCount64);
+
+    /// <summary>Maintains a finite sweep independently of arrivals and diagnostic sorting.</summary>
+    internal sealed class TextureTracker
     {
-        using (this.BlameTrackerLock.EnterScope())
+        /// <summary>Maximum number of entries examined in one framework update.</summary>
+        internal const int VisitsPerUpdate = 256;
+
+        private readonly List<IBlameableDalamudTextureWrap> entries = [];
+        private int cursor;
+        private int end;
+
+        /// <summary>Gets the lock protecting membership, sweep position and preview ownership.</summary>
+        internal Lock BlameTrackerLock { get; } = new();
+
+        /// <summary>Gets the tracked entries. Read only while holding <see cref="BlameTrackerLock"/>.</summary>
+        internal IReadOnlyList<IBlameableDalamudTextureWrap> Entries => this.entries;
+
+        /// <summary>Gets a value indicating whether the tracker has stopped accepting entries and previews.</summary>
+        internal bool Closed { get; private set; }
+
+        /// <summary>Registers a new tag for the next sweep.</summary>
+        /// <param name="entry">The newly attached tag.</param>
+        internal void Add(IBlameableDalamudTextureWrap entry)
         {
-            for (var i = 0; i < this.BlameTracker.Count;)
+            using var scope = this.BlameTrackerLock.EnterScope();
+            if (!this.Closed)
+                this.entries.Add(entry);
+        }
+
+        /// <summary>Visits each of N stable entries once every ceiling(N / limit) updates.</summary>
+        /// <param name="now">The current tick count.</param>
+        /// <param name="limit">The visit allowance, including removals.</param>
+        internal void Update(long now, int limit = VisitsPerUpdate)
+        {
+            using var scope = this.BlameTrackerLock.EnterScope();
+            if (this.cursor == this.end)
             {
-                var entry = this.BlameTracker[i];
-                if (entry.TestIsReleasedOrShouldRelease())
-                {
-                    this.BlameTracker[i] = this.BlameTracker[^1];
-                    this.BlameTracker.RemoveAt(this.BlameTracker.Count - 1);
-                }
-                else
-                {
-                    ++i;
-                }
+                this.cursor = 0;
+                this.end = this.entries.Count;
             }
+
+            for (var visits = 0; visits < limit && this.cursor < this.end; visits++)
+            {
+                var entry = this.entries[this.cursor];
+                var released = entry.IsReleased;
+                entry.RetirePreview(released ? long.MaxValue : now);
+                if (!released)
+                {
+                    this.cursor++;
+                    continue;
+                }
+
+                // Revisit the last unswept entry in this slot. Keep arrivals beyond the
+                // shrinking boundary so even a stream of dead tags cannot extend the sweep.
+                this.entries[this.cursor] = this.entries[--this.end];
+                this.entries[this.end] = this.entries[^1];
+                this.entries.RemoveAt(this.entries.Count - 1);
+            }
+        }
+
+        /// <summary>Stops tracking and retires every preview without waiting for another update.</summary>
+        internal void Close()
+        {
+            using var scope = this.BlameTrackerLock.EnterScope();
+            this.Closed = true;
+            foreach (var entry in this.entries)
+                entry.RetirePreview(long.MaxValue);
+            // A native resource may keep its tag and this tracker alive after shutdown.
+            this.entries.Clear();
+            this.entries.TrimExcess();
+            this.cursor = this.end = 0;
         }
     }
 
@@ -156,6 +213,9 @@ internal sealed partial class TextureManager
     {
         private static readonly Guid MyGuid = typeof(BlameTag).GUID;
 
+        private readonly TextureTracker tracker;
+        private readonly UnknownTextureWrap.TrackedView? trackedView;
+        private readonly WeakReference<IDalamudTextureWrap>? source;
         private readonly nint[] comObject;
         private readonly IUnknown.Vtbl<IUnknown> vtbl;
         private readonly D3D11_TEXTURE2D_DESC desc;
@@ -169,8 +229,13 @@ internal sealed partial class TextureManager
         private ComPtr<ID3D11ShaderResourceView> srvDebugPreview;
         private long srvDebugPreviewExpiryTick;
 
-        private BlameTag(IUnknown* trackWhat)
+        private BlameTag(IUnknown* trackWhat, IDalamudTextureWrap source, TextureTracker tracker)
         {
+            this.tracker = tracker;
+            if (source is UnknownTextureWrap immutable)
+                this.trackedView = immutable.TrackView();
+            else
+                this.source = new(source);
             try
             {
                 fixed (Guid* piid = &IID.IID_ID3D11Texture2D)
@@ -241,6 +306,12 @@ internal sealed partial class TextureManager
         public List<LocalPlugin> OwnerPlugins { get; } = [];
 
         /// <inheritdoc/>
+        public bool IsReleased => Volatile.Read(ref this.refCount) == 0;
+
+        /// <inheritdoc/>
+        public int DisplayIndex { get; set; } = -1;
+
+        /// <inheritdoc/>
         public nint ResourceAddress => (nint)this.tex2D;
 
         /// <inheritdoc/>
@@ -261,26 +332,14 @@ internal sealed partial class TextureManager
         {
             get
             {
-                if (this.refCount == 0)
-                    return Service<DalamudAssetManager>.Get().Empty4X4.Handle;
+                using (this.tracker.BlameTrackerLock.EnterScope())
+                {
+                    if (this.TryRefreshPreview())
+                        return new ImTextureID(this.srvDebugPreview.Get());
+                }
 
-                this.srvDebugPreviewExpiryTick = Environment.TickCount64 + 1000;
-                if (!this.srvDebugPreview.IsEmpty())
-                    return new ImTextureID(this.srvDebugPreview.Get());
-                var srvDesc = new D3D11_SHADER_RESOURCE_VIEW_DESC(
-                    this.tex2D,
-                    D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D);
-
-                using var device = default(ComPtr<ID3D11Device>);
-                this.tex2D->GetDevice(device.GetAddressOf());
-
-                using var srv = default(ComPtr<ID3D11ShaderResourceView>);
-                if (device.Get()->CreateShaderResourceView((ID3D11Resource*)this.tex2D, &srvDesc, srv.GetAddressOf())
-                    .FAILED)
-                    return Service<DalamudAssetManager>.Get().Empty4X4.Handle;
-
-                srv.Swap(ref this.srvDebugPreview);
-                return new ImTextureID(this.srvDebugPreview.Get());
+                // Loading a cold placeholder can itself register a texture.
+                return Service<DalamudAssetManager>.Get().Empty4X4.Handle;
             }
         }
 
@@ -294,10 +353,13 @@ internal sealed partial class TextureManager
 
         /// <summary>Gets or creates an instance of <see cref="BlameTag"/> for the given resource.</summary>
         /// <param name="trackWhat">The COM object to track.</param>
+        /// <param name="source">The wrap from which a preview can acquire a live reference.</param>
+        /// <param name="tracker">The tracker that owns preview maintenance.</param>
         /// <param name="isNew"><c>true</c> if the tracker is new.</param>
         /// <typeparam name="T">A COM object type.</typeparam>
         /// <returns>A new instance of <see cref="BlameTag"/>.</returns>
-        public static BlameTag GetOrCreate<T>(T* trackWhat, out bool isNew) where T : unmanaged, IUnknown.Interface
+        public static BlameTag GetOrCreate<T>(
+            T* trackWhat, IDalamudTextureWrap source, TextureTracker tracker, out bool isNew) where T : unmanaged, IUnknown.Interface
         {
             if (Get(trackWhat) is { } v)
             {
@@ -306,7 +368,7 @@ internal sealed partial class TextureManager
             }
 
             isNew = true;
-            return new((IUnknown*)trackWhat);
+            return new((IUnknown*)trackWhat, source, tracker);
         }
 
         /// <summary>Gets an existing instance of <see cref="BlameTag"/> for the given resource.</summary>
@@ -337,20 +399,27 @@ internal sealed partial class TextureManager
         }
 
         /// <inheritdoc/>
-        public bool TestIsReleasedOrShouldRelease()
+        public IDalamudTextureWrap? TrySharePreview()
         {
-            if (!this.srvDebugPreview.IsEmpty() && this.srvDebugPreviewExpiryTick <= Environment.TickCount64)
-            {
-                // Snapshots may still borrow the expired view; cleanup must not release a replacement preview.
-                var retiredSrv = this.srvDebugPreview;
-                if (Service<InterfaceManager>.GetNullable() is { } im)
-                    im.DeferUntilFrameRetired(() => retiredSrv.Dispose());
-                else
-                    retiredSrv.Dispose();
-                this.srvDebugPreview.Detach();
-            }
+            using var scope = this.tracker.BlameTrackerLock.EnterScope();
+            return this.TryRefreshPreview()
+                       ? new UnknownTextureWrap((IUnknown*)this.srvDebugPreview.Get(), this.Width, this.Height, true)
+                       : null;
+        }
 
-            return this.refCount == 0;
+        /// <inheritdoc/>
+        public void RetirePreview(long now)
+        {
+            if (this.srvDebugPreview.IsEmpty() || this.srvDebugPreviewExpiryTick > now)
+                return;
+
+            // A snapshot may still borrow this view when Handle creates its replacement.
+            var retiredSrv = this.srvDebugPreview;
+            this.srvDebugPreview.Detach();
+            if (Service<InterfaceManager>.GetNullable(ExceptionPropagationMode.None) is { } im)
+                im.DeferUntilFrameRetired(retiredSrv.Dispose);
+            else
+                retiredSrv.Dispose();
         }
 
         /// <inheritdoc/>
@@ -397,6 +466,8 @@ internal sealed partial class TextureManager
                     return newRefCount;
 
                 case IRefCountable.RefCountResult.FinalRelease:
+                    // The zero count signals retirement. Native release must not take the
+                    // tracker lock or write the preview deadline while Handle refreshes it.
                     this.gchThis.Free();
                     this.gchComObject.Free();
                     this.gchVtbl.Free();
@@ -426,7 +497,6 @@ internal sealed partial class TextureManager
         /// <inheritdoc/>
         uint IUnknown.Interface.Release()
         {
-            this.srvDebugPreviewExpiryTick = 0;
             try
             {
                 return (uint)this.Release();
@@ -440,5 +510,53 @@ internal sealed partial class TextureManager
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static BlameTag? ToManagedObject(void* pThis) =>
             GCHandle.FromIntPtr(((nint*)pThis)[1]).Target as BlameTag;
+
+        private bool TryRefreshPreview()
+        {
+            if (this.tracker.Closed || this.IsReleased ||
+                (this.srvDebugPreview.IsEmpty() && !this.TryCreatePreview()))
+                return false;
+
+            this.srvDebugPreviewExpiryTick = Environment.TickCount64 + 1000;
+            return true;
+        }
+
+        private bool TryCreatePreview()
+        {
+            if (this.trackedView is { } tracked)
+            {
+                this.srvDebugPreview.Attach((ID3D11ShaderResourceView*)tracked.TryAcquire());
+                return !this.srvDebugPreview.IsEmpty();
+            }
+
+            // A live tag alone cannot pin the borrowed texture against its owner's finalizer.
+            if (this.source is null || !this.source.TryGetTarget(out var owner))
+                return false;
+
+            try
+            {
+                // Mutable wraps capture their current view under their own guard and may
+                // already have changed targets since this tag was registered.
+                using var retained = owner.CreateWrapSharingLowLevelResource();
+                using var view = new WrapAux(retained, true);
+                GC.KeepAlive(owner);
+                if (Get(view.ResPtr) != this)
+                    return false;
+
+                var desc = new D3D11_SHADER_RESOURCE_VIEW_DESC(
+                    view.TexPtr,
+                    D3D_SRV_DIMENSION.D3D11_SRV_DIMENSION_TEXTURE2D);
+                using var srv = default(ComPtr<ID3D11ShaderResourceView>);
+                if (view.DevPtr->CreateShaderResourceView(view.ResPtr, &desc, srv.GetAddressOf()).FAILED)
+                    return false;
+
+                srv.Swap(ref this.srvDebugPreview);
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
     }
 }

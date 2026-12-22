@@ -24,6 +24,8 @@ internal partial class StaThreadService : IInternalDisposableService
     private readonly TaskCompletionSource<HWND> messageReceiverHwndTask =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private bool stopping;
+
     [ServiceManager.ServiceConstructor]
     private StaThreadService()
     {
@@ -97,6 +99,10 @@ internal partial class StaThreadService : IInternalDisposableService
     /// <inheritdoc/>
     void IInternalDisposableService.DisposeService()
     {
+        // WM_CLOSE runs the last queue drain. Do not let a racing StartNew publish after that drain.
+        lock (this.taskFactory)
+            this.stopping = true;
+
         this.cancellationTokenSource.Cancel();
         if (this.messageReceiverHwndTask.Task.IsCompletedSuccessfully)
             SendMessageW(this.messageReceiverHwndTask.Task.Result, WM.WM_CLOSE, 0, 0);
@@ -108,13 +114,12 @@ internal partial class StaThreadService : IInternalDisposableService
     /// <param name="action">Delegate to run.</param>
     /// <param name="cancellationToken">Optional cancellation token.</param>
     /// <returns>A <see cref="Task"/> representating the state of the operation.</returns>
-    public async Task Run(Action action, CancellationToken cancellationToken = default)
-    {
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(
-            this.cancellationTokenSource.Token,
-            cancellationToken);
-        await this.taskFactory.StartNew(action, cts.Token).ConfigureAwait(true);
-    }
+    public Task Run(Action action, CancellationToken cancellationToken = default) =>
+        this.Run(() =>
+        {
+            action();
+            return true;
+        }, cancellationToken);
 
     /// <summary>Runs a given delegate in the messaging thread.</summary>
     /// <typeparam name="T">Type of the return value.</typeparam>
@@ -126,32 +131,7 @@ internal partial class StaThreadService : IInternalDisposableService
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(
             this.cancellationTokenSource.Token,
             cancellationToken);
-        return await this.taskFactory.StartNew(func, cts.Token).ConfigureAwait(true);
-    }
-
-    /// <summary>Runs a given delegate in the messaging thread.</summary>
-    /// <param name="func">Delegate to run.</param>
-    /// <param name="cancellationToken">Optional cancellation token.</param>
-    /// <returns>A <see cref="Task{T}"/> representating the state of the operation.</returns>
-    public async Task Run(Func<Task> func, CancellationToken cancellationToken = default)
-    {
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(
-            this.cancellationTokenSource.Token,
-            cancellationToken);
-        await await this.taskFactory.StartNew(func, cts.Token).ConfigureAwait(true);
-    }
-
-    /// <summary>Runs a given delegate in the messaging thread.</summary>
-    /// <typeparam name="T">Type of the return value.</typeparam>
-    /// <param name="func">Delegate to run.</param>
-    /// <param name="cancellationToken">Optional cancellation token.</param>
-    /// <returns>A <see cref="Task{T}"/> representating the state of the operation.</returns>
-    public async Task<T> Run<T>(Func<Task<T>> func, CancellationToken cancellationToken = default)
-    {
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(
-            this.cancellationTokenSource.Token,
-            cancellationToken);
-        return await await this.taskFactory.StartNew(func, cts.Token).ConfigureAwait(true);
+        return await this.StartOnSta(func, cts.Token).ConfigureAwait(false);
     }
 
     [LibraryImport("ole32.dll")]
@@ -162,6 +142,16 @@ internal partial class StaThreadService : IInternalDisposableService
 
     [LibraryImport("ole32.dll")]
     private static partial int OleFlushClipboard();
+
+    private Task<T> StartOnSta<T>(Func<T> func, CancellationToken cancellationToken)
+    {
+        lock (this.taskFactory)
+        {
+            if (this.stopping)
+                return Task.FromCanceled<T>(new(true));
+            return this.taskFactory.StartNew(func, cancellationToken);
+        }
+    }
 
     private void TaskSchedulerOnTaskQueued() =>
         PostMessageW(this.messageReceiverHwndTask.Task.Result, WM.WM_NULL, 0, 0);

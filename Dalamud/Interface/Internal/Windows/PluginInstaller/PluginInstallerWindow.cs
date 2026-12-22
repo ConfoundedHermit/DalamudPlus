@@ -51,11 +51,19 @@ internal class PluginInstallerWindow : Window, IDisposable
     private readonly PluginImageCache imageCache;
     private readonly PluginCategoryManager categoryManager = new();
 
-    private readonly List<int> openPluginCollapsibles = [];
+    private readonly PluginExpansions openPluginCollapsibles = new();
 
     private readonly DateTime timeLoaded;
 
     private readonly Lock listLock = new();
+    private readonly PluginAssociationIndex<LocalPlugin, RemotePluginManifest, AvailablePluginUpdate> associations = new(
+        static p => new(p.InternalName, p.Manifest.InstalledFromUrl, p.IsDev),
+        static m => new(
+            m.InternalName, m.RepoUrl, m.SourceRepo.IsThirdParty, m.SourceRepo.PluginMasterUrl, m.IsAvailableForTesting, m.AcceptsFeedback),
+        static u => u.InstalledPlugin);
+
+    private readonly PluginSearch search;
+    private readonly ChangelogFilter changelogFilter = new();
 
     private readonly ProfileManagerWidget profileManagerWidget;
 
@@ -66,6 +74,11 @@ internal class PluginInstallerWindow : Window, IDisposable
         Point2 = Vector2.One,
     };
 
+    private List<int> matchingPluginPositions = [];
+    private List<LocalPlugin>? matchingInstalled;
+    private ProfileRemoval? profileRemoval;
+
+    private bool disposed;
     private DalamudChangelogManager? dalamudChangelogManager;
     private Task? dalamudChangelogRefreshTask;
     private CancellationTokenSource? dalamudChangelogRefreshTaskCts;
@@ -116,7 +129,6 @@ internal class PluginInstallerWindow : Window, IDisposable
 
     [SuppressMessage("StyleCop.CSharp.OrderingRules", "SA1201:Elements should appear in the correct order", Justification = "Makes sense like this")]
     private List<RemotePluginManifest> pluginListAvailable = [];
-    private List<RemotePluginManifest> pluginListAvailableLastResort = [];
     private List<LocalPlugin> pluginListInstalled = [];
     private List<AvailablePluginUpdate> pluginListUpdatable = [];
     private bool hasDevPlugins = false;
@@ -151,13 +163,15 @@ internal class PluginInstallerWindow : Window, IDisposable
     /// </summary>
     /// <param name="imageCache">An instance of <see cref="PluginImageCache"/> class.</param>
     /// <param name="configuration">An instance of <see cref="DalamudConfiguration"/>.</param>
-    public PluginInstallerWindow(PluginImageCache imageCache, DalamudConfiguration configuration)
+    /// <param name="runSearch">Optional executor for background catalog searches.</param>
+    public PluginInstallerWindow(PluginImageCache imageCache, DalamudConfiguration configuration, Func<Action, Task>? runSearch = null)
         : base(
             Locs.WindowTitle + (configuration.DoPluginTest ? Locs.WindowTitleMod_Testing : string.Empty) + "###XlPluginInstaller",
             ImGuiWindowFlags.NoScrollbar)
     {
         this.IsOpen = true;
         this.imageCache = imageCache;
+        this.search = new(runSearch);
 
         this.Size = new Vector2(830, 570);
         this.SizeCondition = ImGuiCond.FirstUseEver;
@@ -171,24 +185,55 @@ internal class PluginInstallerWindow : Window, IDisposable
         {
             var pluginManager = pluginManagerTask.Result;
 
-            // For debugging
+            using (this.listLock.EnterScope())
+            {
+                if (this.disposed)
+                    return;
+
+                this.dalamudChangelogManager = new(pluginManager);
+                pluginManager.OnAvailablePluginsChanged += this.OnAvailablePluginsChanged;
+                pluginManager.OnInstalledPluginsChanged += this.OnInstalledPluginsChanged;
+
+                for (var i = 0; i < this.testerImagePaths.Length; i++)
+                {
+                    this.testerImagePaths[i] = string.Empty;
+                }
+            }
+
+            // Subscribe before checking readiness so boot cannot finish unnoticed.
+            // The callback takes the manager scope before listLock.
             if (pluginManager.PluginsReady)
                 this.OnInstalledPluginsChanged();
-
-            this.dalamudChangelogManager = new(pluginManager);
-
-            pluginManager.OnAvailablePluginsChanged += this.OnAvailablePluginsChanged;
-            pluginManager.OnInstalledPluginsChanged += this.OnInstalledPluginsChanged;
-
-            for (var i = 0; i < this.testerImagePaths.Length; i++)
-            {
-                this.testerImagePaths[i] = string.Empty;
-            }
         });
 
         this.timeLoaded = DateTime.Now;
 
         this.profileManagerWidget = new(this);
+    }
+
+    /// <summary>Sort order for the installer's plugin lists.</summary>
+    internal enum PluginSortKind
+    {
+        /// <summary>Sort by display name.</summary>
+        Alphabetical,
+
+        /// <summary>Show the most downloaded plugins first.</summary>
+        DownloadCount,
+
+        /// <summary>Show the most recently updated plugins first.</summary>
+        LastUpdate,
+
+        /// <summary>Show unseen plugins first.</summary>
+        NewOrNot,
+
+        /// <summary>Prioritize installed plugins in the available list and loaded plugins in the installed list.</summary>
+        EnabledDisabled,
+
+        /// <summary>Group installed plugins by default profile membership.</summary>
+        ProfileOrNot,
+
+        /// <summary>Sort by descending search score, breaking ties by display name.</summary>
+        SearchScore,
     }
 
     private enum OperationStatus
@@ -208,17 +253,6 @@ internal class PluginInstallerWindow : Window, IDisposable
         Installing,
         Manager,
         ProfilesLoading,
-    }
-
-    private enum PluginSortKind
-    {
-        Alphabetical,
-        DownloadCount,
-        LastUpdate,
-        NewOrNot,
-        EnabledDisabled,
-        ProfileOrNot,
-        SearchScore,
     }
 
     [Flags]
@@ -258,11 +292,20 @@ internal class PluginInstallerWindow : Window, IDisposable
         this.dalamudChangelogRefreshTaskCts?.Cancel();
 
         var pluginManager = Service<PluginManager>.GetNullable();
+        using var scope = this.listLock.EnterScope();
+        this.disposed = true;
+        this.profileRemoval = null;
+        this.associations.Dispose();
         if (pluginManager != null)
         {
             pluginManager.OnAvailablePluginsChanged -= this.OnAvailablePluginsChanged;
             pluginManager.OnInstalledPluginsChanged -= this.OnInstalledPluginsChanged;
         }
+
+        this.search.Dispose();
+        this.matchingInstalled = null;
+        this.openPluginCollapsibles.Clear();
+        this.changelogFilter.Dispose();
     }
 
     /// <summary>
@@ -332,6 +375,14 @@ internal class PluginInstallerWindow : Window, IDisposable
     {
         Service<DalamudConfiguration>.Get().QueueSave();
 
+        using var scope = this.listLock.EnterScope();
+        this.associations.Close();
+        this.search.InvalidateCatalog();
+        this.changelogFilter.Close();
+        this.matchingInstalled = null;
+        this.matchingPluginPositions.Clear();
+        this.categoryManager.SetCategoryHighlightsForPlugins([]);
+        this.openPluginCollapsibles.Clear();
         if (this.isSearchTextPrefilled)
         {
             this.isSearchTextPrefilled = false;
@@ -342,17 +393,35 @@ internal class PluginInstallerWindow : Window, IDisposable
     /// <inheritdoc/>
     public override void Draw()
     {
-        using var scope = this.listLock.EnterScope();
+        try
+        {
+            using var scope = this.listLock.EnterScope();
+            if (this.disposed)
+                return;
 
-        this.DrawHeader();
-        this.DrawPluginCategories();
-        this.DrawFooter();
-        this.DrawErrorModal();
-        this.DrawUpdateModal();
-        this.DrawTestingWarningModal();
-        this.DrawDeletePluginConfigWarningModal();
-        this.DrawFeedbackModal();
-        this.DrawProgressOverlay();
+            // Even disabled rows read profile membership under the manager's locks.
+            if (!this.RefreshProfileRemoval())
+            {
+                this.DrawProgressOverlay(removingFromProfiles: true);
+                return;
+            }
+
+            this.DrawHeader();
+            this.RefreshVisiblePlugins();
+            this.DrawPluginCategories();
+            this.DrawFooter();
+            this.DrawErrorModal();
+            this.DrawUpdateModal();
+            this.DrawTestingWarningModal();
+            this.DrawDeletePluginConfigWarningModal();
+            this.DrawFeedbackModal();
+            this.DrawProgressOverlay(this.profileRemoval != null);
+        }
+        finally
+        {
+            if (this.profileRemoval is { Completion: null } request)
+                request.Start();
+        }
     }
 
     /// <summary>
@@ -369,6 +438,7 @@ internal class PluginInstallerWindow : Window, IDisposable
     /// <param name="text">The search term.</param>
     public void SetSearchText(string text)
     {
+        using var scope = this.listLock.EnterScope();
         if (string.IsNullOrEmpty(text))
         {
             this.isSearchTextPrefilled = false;
@@ -380,7 +450,6 @@ internal class PluginInstallerWindow : Window, IDisposable
             this.searchText = text;
             this.sortKind = PluginSortKind.SearchScore;
             this.filterText = Locs.SortBy_SearchScore;
-            this.ResortPlugins();
         }
     }
 
@@ -513,22 +582,34 @@ internal class PluginInstallerWindow : Window, IDisposable
     }
 
     /// <summary>
-    /// Clear the search text and reset all associated state (sort mode, category highlights, open collapsibles).
+    /// Clear the input and restore unfiltered rows immediately.
     /// </summary>
-    private void ClearSearch()
+    /// <param name="keyboardEdit">Whether the user edited the query down to an empty string.</param>
+    private void ClearSearch(bool keyboardEdit = false)
     {
-        var prevSearchText = this.searchText;
+        using var scope = this.listLock.EnterScope();
         this.searchText = string.Empty;
+        this.search.Clear();
+        this.matchingInstalled = null;
+        this.categoryManager.SetCategoryHighlightsForPlugins([]);
 
         if (this.adaptiveSort || this.sortKind == PluginSortKind.SearchScore)
         {
+            if (keyboardEdit)
+                this.adaptiveSort = true;
+
             this.sortKind = PluginSortKind.Alphabetical;
             this.filterText = Locs.SortBy_Alphabetical;
         }
+        else if (keyboardEdit)
+        {
+            // Manual sorts already have a complete, indexed catalog in display order.
+            this.matchingPluginPositions.Clear();
+            this.matchingPluginPositions.AddRange(Enumerable.Range(0, this.pluginListAvailable.Count));
+            return;
+        }
 
         this.ResortPlugins();
-
-        this.UpdateCategoriesOnSearchChange(prevSearchText);
     }
 
     private void SetOpenPage(PluginInstallerOpenKind kind)
@@ -570,19 +651,70 @@ internal class PluginInstallerWindow : Window, IDisposable
         }
     }
 
-    private void DrawProgressOverlay()
+    private bool TryRemoveFromAllProfiles(ProfileManager manager, LocalPlugin plugin)
+    {
+        if (this.disposed || this.profileRemoval != null || this.AnyOperationInProgress || manager.IsBusy)
+            return false;
+
+        this.profileRemoval = new(manager, plugin);
+        return true;
+    }
+
+    private bool RefreshProfileRemoval()
+    {
+        if (Service<ProfileManager>.Get().IsRemovingFromProfiles)
+            return false;
+
+        if (this.profileRemoval is not { } request)
+            return true;
+        if (request.Completion is not { IsCompletedSuccessfully: true } completed)
+            return false;
+
+        this.profileRemoval = null;
+        if (!request.IsCurrent(this.pluginListInstalled))
+            return true;
+
+        // Only the selected plugin moved to the default group, which sorts last.
+        // Keep other rows in order and reapply pins without scanning profiles in Draw.
+        if (this.sortKind == PluginSortKind.ProfileOrNot &&
+            completed.Result is ProfileRemoval.Result.Success or ProfileRemoval.Result.Partial or ProfileRemoval.Result.ApplyFailed)
+        {
+            this.search.InvalidateOrder();
+            this.pluginListInstalled.Remove(request.Plugin);
+            this.pluginListInstalled.Add(request.Plugin);
+            this.RefreshSortedPlugins();
+        }
+
+        switch (completed.Result)
+        {
+            case ProfileRemoval.Result.Busy:
+                this.ShowErrorModal(Locs.Profiles_Busy);
+                break;
+            case ProfileRemoval.Result.EditFailed:
+            case ProfileRemoval.Result.Partial:
+                this.ShowErrorModal(Locs.Profiles_RemoveAllFailed);
+                break;
+            case ProfileRemoval.Result.ApplyFailed:
+                this.ShowErrorModal(Locs.ErrorModal_ProfileApplyFail);
+                break;
+        }
+
+        return true;
+    }
+
+    private void DrawProgressOverlay(bool removingFromProfiles)
     {
         var pluginManager = Service<PluginManager>.Get();
         var profileManager = Service<ProfileManager>.Get();
 
         var isWaitingManager = !pluginManager.PluginsReady ||
                                !pluginManager.ReposReady;
-        var isWaitingProfiles = profileManager.IsBusy;
+        var isWaitingProfiles = removingFromProfiles || profileManager.IsBusy;
 
         var isLoading = this.AnyOperationInProgress ||
                         isWaitingManager || isWaitingProfiles;
 
-        if (isWaitingManager)
+        if (isWaitingManager && !removingFromProfiles)
             this.loadingIndicatorKind = LoadingIndicatorKind.Manager;
         else if (isWaitingProfiles)
             this.loadingIndicatorKind = LoadingIndicatorKind.ProfilesLoading;
@@ -772,10 +904,8 @@ internal class PluginInstallerWindow : Window, IDisposable
         // Disable search if profile editor
         using (ImRaii.Disabled(isProfileManager))
         {
-            var searchTextChanged = false;
-            var prevSearchText = this.searchText;
             ImGui.SetNextItemWidth(searchInputWidth);
-            searchTextChanged |= ImGui.InputTextWithHint(
+            var searchTextChanged = ImGui.InputTextWithHint(
                 "###XlPluginInstaller_Search"u8,
                 Locs.Header_SearchPlaceholder,
                 ref this.searchText,
@@ -787,34 +917,9 @@ internal class PluginInstallerWindow : Window, IDisposable
 
             ImGui.SetNextItemWidth(searchClearButtonWidth);
             if (ImGuiComponents.IconButton(FontAwesomeIcon.Times))
-            {
                 this.ClearSearch();
-            }
-
-            if (searchTextChanged)
-            {
-                if (this.adaptiveSort)
-                {
-                    if (string.IsNullOrWhiteSpace(this.searchText))
-                    {
-                        this.sortKind = PluginSortKind.Alphabetical;
-                        this.filterText = Locs.SortBy_Alphabetical;
-                    }
-                    else
-                    {
-                        this.sortKind = PluginSortKind.SearchScore;
-                        this.filterText = Locs.SortBy_SearchScore;
-                    }
-
-                    this.ResortPlugins();
-                }
-                else if (this.sortKind == PluginSortKind.SearchScore)
-                {
-                    this.ResortPlugins();
-                }
-
-                this.UpdateCategoriesOnSearchChange(prevSearchText);
-            }
+            else if (searchTextChanged)
+                this.OnSearchTextEdited();
         }
 
         // Disable sort if changelogs or profile editor
@@ -836,13 +941,8 @@ internal class PluginInstallerWindow : Window, IDisposable
                         this.filterText = selectable.Localization;
                         this.adaptiveSort = false;
 
-                        using (this.listLock.EnterScope())
-                        {
-                            this.ResortPlugins();
-
-                            // Positions of plugins within the list is likely to change
-                            this.openPluginCollapsibles.Clear();
-                        }
+                        this.ResortPlugins();
+                        this.openPluginCollapsibles.Clear();
                     }
                 }
 
@@ -1329,18 +1429,20 @@ internal class PluginInstallerWindow : Window, IDisposable
     {
         if (this.pluginListInstalled.Count == 0)
         {
+            this.changelogFilter.Close();
             ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_SearchNoInstalled);
             return;
         }
 
-        if (this.dalamudChangelogRefreshTask?.IsFaulted == true ||
-            this.dalamudChangelogRefreshTask?.IsCanceled == true)
+        var state = this.changelogFilter.Refresh(
+            this.dalamudChangelogManager?.Changelogs, this.dalamudChangelogRefreshTask, this.searchText, displayDalamud, displayPlugins);
+        if (state == ChangelogFilter.State.Failed)
         {
             ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_ChangelogError);
             return;
         }
 
-        if (this.dalamudChangelogManager?.Changelogs == null)
+        if (state == ChangelogFilter.State.Loading)
         {
             ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_LoadingPlugins);
 
@@ -1349,37 +1451,23 @@ internal class PluginInstallerWindow : Window, IDisposable
             {
                 this.dalamudChangelogRefreshTaskCts = new CancellationTokenSource();
                 this.dalamudChangelogRefreshTask =
-                    Task.Run(this.dalamudChangelogManager.ReloadChangelogAsync, this.dalamudChangelogRefreshTaskCts.Token)
-                        .ContinueWith(t =>
-                        {
-                            if (!t.IsCompletedSuccessfully)
-                            {
-                                Log.Error(t.Exception, "Failed to load changelogs.");
-                            }
-                        });
+                    Task.Run(this.dalamudChangelogManager.ReloadChangelogAsync, this.dalamudChangelogRefreshTaskCts.Token);
+                _ = this.dalamudChangelogRefreshTask.ContinueWith(
+                    t => Log.Error(t.Exception, "Failed to load changelogs."),
+                    TaskContinuationOptions.OnlyOnFaulted);
             }
 
             return;
         }
 
-        IEnumerable<IChangelogEntry> changelogs = null;
-        if (displayDalamud && displayPlugins && this.dalamudChangelogManager.Changelogs != null)
+        if (state == ChangelogFilter.State.Searching)
         {
-            changelogs = this.dalamudChangelogManager.Changelogs;
-        }
-        else if (displayDalamud && this.dalamudChangelogManager.Changelogs != null)
-        {
-            changelogs = this.dalamudChangelogManager.Changelogs.OfType<DalamudChangelogEntry>();
-        }
-        else if (displayPlugins)
-        {
-            changelogs = this.dalamudChangelogManager.Changelogs.OfType<PluginChangelogEntry>();
+            ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_SearchingChangelogs);
+            return;
         }
 
-        var sortedChangelogs = changelogs?.Where(x => this.searchText.IsNullOrWhitespace() || new FuzzyMatcher(this.searchText.ToLowerInvariant(), MatchMode.FuzzyParts).Matches(x.Title.ToLowerInvariant()) > 0)
-                                                            .OrderByDescending(x => x.Date).ToList();
-
-        if (sortedChangelogs == null || sortedChangelogs.Count == 0)
+        var count = this.changelogFilter.Count;
+        if (count == 0)
         {
             ImGui.TextColored(
                 ImGuiColors.DalamudGrey2,
@@ -1390,86 +1478,36 @@ internal class PluginInstallerWindow : Window, IDisposable
             return;
         }
 
-        foreach (var logEntry in sortedChangelogs)
+        for (var i = 0; i < count; i++)
         {
-            this.DrawChangelog(logEntry);
+            this.DrawChangelog(this.changelogFilter[i]);
         }
     }
 
-#pragma warning disable SA1201
-    private record PluginInstallerAvailablePluginProxy(RemotePluginManifest? RemoteManifest, LocalPlugin? LocalPlugin);
-
-    private IEnumerable<PluginInstallerAvailablePluginProxy> GatherProxies()
+    private List<(RemotePluginManifest? RemoteManifest, LocalPlugin? LocalPlugin)> GatherProxies()
     {
-        var proxies = new List<PluginInstallerAvailablePluginProxy>();
-
         var availableManifests = this.pluginListAvailable;
-        var installedPlugins = this.pluginListInstalled.ToList(); // Copy intended
 
         if (availableManifests.Count == 0)
         {
             ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_SearchNoCompatible);
-            return proxies;
+            return [];
         }
 
-        var filteredAvailableManifests = availableManifests
-                                         .Where(rm => !this.IsManifestFiltered(rm))
-                                         .ToList();
+        var matches = this.matchingPluginPositions;
+        if (matches.Count == 0)
+            return [];
 
-        if (filteredAvailableManifests.Count == 0)
-        {
-            return proxies;
-        }
-
-        // Go through all AVAILABLE manifests, associate them with a NON-DEV local plugin, if one is available, and remove it from the pile
-        foreach (var availableManifest in this.categoryManager.GetCurrentCategoryContent(filteredAvailableManifests).Cast<RemotePluginManifest>())
-        {
-            var plugin = this.pluginListInstalled
-                             .FirstOrDefault(plugin => plugin.Manifest.InternalName == availableManifest.InternalName &&
-                                        (!availableManifest.SourceRepo.IsThirdParty || plugin.Manifest.InstalledFromUrl == availableManifest.SourceRepo.PluginMasterUrl) &&
-                                        !plugin.IsDev);
-
-            // We "consumed" this plugin from the pile and remove it.
-            if (plugin != null)
-            {
-                installedPlugins.Remove(plugin);
-                proxies.Add(new PluginInstallerAvailablePluginProxy(availableManifest, plugin));
-
-                continue;
-            }
-
-            proxies.Add(new PluginInstallerAvailablePluginProxy(availableManifest, null));
-        }
-
-        // Now, add all applicable local plugins that haven't been "used up", in most cases either dev or orphaned plugins.
-        foreach (var installedPlugin in installedPlugins)
-        {
-            if (this.IsManifestFiltered(installedPlugin.Manifest))
-                continue;
-
-            // TODO: We should also check categories here, for good measure
-
-            proxies.Add(new PluginInstallerAvailablePluginProxy(null, installedPlugin));
-        }
+        var category = this.categoryManager.GetCurrentCategoryContent(availableManifests, matches);
+        var proxies = this.associations.ProjectAvailable(category, this.matchingInstalled);
 
         var configuration = Service<DalamudConfiguration>.Get();
-        bool IsProxyHidden(PluginInstallerAvailablePluginProxy proxy)
-        {
-            var isHidden =
-                configuration.HiddenPluginInternalName.Contains(proxy.RemoteManifest?.InternalName);
-            if (this.categoryManager.CurrentCategoryKind == PluginCategoryManager.CategoryKind.Hidden)
-                return isHidden;
-            return !isHidden;
-        }
-
-        // Filter out plugins that are not hidden
-        proxies = proxies.Where(proxy => !this.IsAvailablePluginProxyFiltered(proxy))
-                 .Where(IsProxyHidden)
-                 .ToList();
+        var showHidden = this.categoryManager.CurrentCategoryKind == PluginCategoryManager.CategoryKind.Hidden;
+        proxies.RemoveAll(proxy => this.IsAvailablePluginProxyFiltered(proxy) ||
+                                   configuration.HiddenPluginInternalName.Contains(proxy.RemoteManifest?.InternalName) != showHidden);
 
         return proxies;
     }
-#pragma warning restore SA1201
 
 #pragma warning disable SA1204
     private static void DrawMutedBodyText(string text, float paddingBefore, float paddingAfter)
@@ -1502,7 +1540,7 @@ internal class PluginInstallerWindow : Window, IDisposable
 
             if (proxy.LocalPlugin != null)
             {
-                var update = this.pluginListUpdatable.FirstOrDefault(up => up.InstalledPlugin == proxy.LocalPlugin);
+                var update = this.associations.FindUpdate(proxy.LocalPlugin);
                 this.DrawInstalledPlugin(proxy.LocalPlugin, i++, proxy.RemoteManifest, update, true);
             }
             else if (proxy.RemoteManifest != null)
@@ -1511,7 +1549,13 @@ internal class PluginInstallerWindow : Window, IDisposable
             }
 
             ImGui.PopID();
+
+            // Removing a plugin can synchronously invalidate the catalog inside a row.
+            if (!this.search.HasView)
+                return;
         }
+
+        this.openPluginCollapsibles.Trim(i);
 
         // Reset the category to "All" if we're on the "Hidden" category and there are no hidden plugins (we removed the last one)
         if (i == 0 && this.categoryManager.CurrentCategoryKind == PluginCategoryManager.CategoryKind.Hidden)
@@ -1521,7 +1565,7 @@ internal class PluginInstallerWindow : Window, IDisposable
 
         using (ImRaii.PushColor(ImGuiCol.Text, ImGuiColors.DalamudGrey))
         {
-            var hasSearch = !this.searchText.IsNullOrEmpty();
+            var hasSearch = this.search.AppliedQuery.Length != 0;
             var hasListFilters = this.HasActivePluginFilters();
 
             if (i == 0 && !hasSearch && !hasListFilters)
@@ -1534,7 +1578,7 @@ internal class PluginInstallerWindow : Window, IDisposable
             }
             else if (hasSearch)
             {
-                DrawMutedBodyText(Locs.TabBody_NoMoreResultsFor(this.searchText), 20, 20);
+                DrawMutedBodyText(Locs.TabBody_NoMoreResultsFor(this.search.AppliedQuery), 20, 20);
             }
         }
     }
@@ -1553,14 +1597,13 @@ internal class PluginInstallerWindow : Window, IDisposable
         var applyPluginFilters = filter != InstalledPluginListFilter.Dev;
         var configuration = Service<DalamudConfiguration>.Get();
         var favoriteList = configuration.FavoritePluginInternalName;
-        var filteredList = pluginList
-                          // Filter out plugins that don't match the search if any
-                          .Where(plugin => !this.IsManifestFiltered(plugin.Manifest))
-                          .Where(plugin => !applyPluginFilters || !this.IsInstalledPluginFiltered(plugin, false))
-                          .ToList();
+        var filteredList = (this.matchingInstalled ?? pluginList)
+                           .Where(plugin => !applyPluginFilters || !this.IsInstalledPluginFiltered(plugin, false))
+                           .ToList();
 
         if (filteredList.Count == 0)
         {
+            this.openPluginCollapsibles.Clear();
             DrawMutedBodyText(Locs.TabBody_SearchNoMatching, 60, 20);
             return;
         }
@@ -1590,14 +1633,11 @@ internal class PluginInstallerWindow : Window, IDisposable
 
             if (filter != InstalledPluginListFilter.Dev)
             {
-                update = this.pluginListUpdatable.FirstOrDefault(up => up.InstalledPlugin == plugin);
+                update = this.associations.FindUpdate(plugin);
                 if (filter == InstalledPluginListFilter.Updateable && update == null)
                     continue;
 
-                // Find the applicable remote manifest
-                remoteManifest = this.pluginListAvailable
-                                         .FirstOrDefault(rm => rm.InternalName == plugin.Manifest.InternalName &&
-                                                               rm.RepoUrl == plugin.Manifest.RepoUrl);
+                remoteManifest = this.associations.FindRemote(plugin.Manifest.InternalName, plugin.Manifest.RepoUrl);
             }
             else if (!plugin.IsDev)
             {
@@ -1605,9 +1645,13 @@ internal class PluginInstallerWindow : Window, IDisposable
             }
 
             this.DrawInstalledPlugin(plugin, i++, remoteManifest, update, false);
+            if (!this.search.HasView)
+                return;
+
             drewAny = true;
         }
 
+        this.openPluginCollapsibles.Trim(i);
         if (!drewAny)
         {
             var text = filter switch
@@ -1633,9 +1677,9 @@ internal class PluginInstallerWindow : Window, IDisposable
                 }
             }
         }
-        else if (!this.searchText.IsNullOrEmpty())
+        else if (this.search.AppliedQuery.Length != 0)
         {
-            DrawMutedBodyText(Locs.TabBody_NoMoreResultsFor(this.searchText), 20, 20);
+            DrawMutedBodyText(Locs.TabBody_NoMoreResultsFor(this.search.AppliedQuery), 20, 20);
             ImGuiHelpers.ScaledDummy(20);
         }
     }
@@ -1712,6 +1756,7 @@ internal class PluginInstallerWindow : Window, IDisposable
                 if (!isCurrent)
                 {
                     this.categoryManager.CurrentGroupKind = groupInfo.GroupKind;
+                    this.RefreshVisiblePlugins();
                 }
 
                 ImGui.Indent();
@@ -1745,7 +1790,10 @@ internal class PluginInstallerWindow : Window, IDisposable
 
                     if (ImGui.Selectable(categoryInfo.Name, this.categoryManager.CurrentCategoryKind == categoryKind, ImGuiSelectableFlags.None, categoryItemSize))
                     {
+                        var wasVisible = this.IsPluginListVisible();
                         this.categoryManager.CurrentCategoryKind = categoryKind;
+                        if (!wasVisible)
+                            this.RefreshVisiblePlugins();
                     }
 
                     if (hasSearchHighlight)
@@ -1766,6 +1814,13 @@ internal class PluginInstallerWindow : Window, IDisposable
         if (!this.categoryManager.IsSelectionValid || !ready)
         {
             return;
+        }
+
+        if (this.IsPluginListVisible() && (this.search.IsSearching || !this.search.HasView))
+        {
+            ImGui.TextColored(ImGuiColors.DalamudGrey, Locs.TabBody_Searching);
+            if (!this.search.HasView)
+                return;
         }
 
         void DrawWarningIcon()
@@ -2218,9 +2273,10 @@ internal class PluginInstallerWindow : Window, IDisposable
         return ready;
     }
 
-    private bool DrawPluginCollapsingHeader(string label, LocalPlugin? plugin, IPluginManifest manifest, PluginHeaderFlags flags, Action drawContextMenuAction, int index)
+    private bool DrawPluginCollapsingHeader(string label, LocalPlugin? plugin, RemotePluginManifest? remote, PluginHeaderFlags flags, Action drawContextMenuAction, int index)
     {
-        var isOpen = this.openPluginCollapsibles.Contains(index);
+        IPluginManifest manifest = plugin != null ? plugin.Manifest : remote!;
+        var isOpen = this.openPluginCollapsibles.IsOpen(index, plugin, remote);
 
         var sectionSize = ImGuiHelpers.GlobalScale * 66;
 
@@ -2289,7 +2345,7 @@ internal class PluginInstallerWindow : Window, IDisposable
             }
             else
             {
-                this.openPluginCollapsibles.Add(index);
+                this.openPluginCollapsibles.Add(index, plugin, remote);
             }
 
             isOpen = !isOpen;
@@ -2558,7 +2614,7 @@ internal class PluginInstallerWindow : Window, IDisposable
         startCursor.Y += sectionSize;
         ImGui.SetCursorPos(startCursor);
 
-        return isOpen;
+        return isOpen && this.search.HasView;
     }
 
     private void DrawChangelog(IChangelogEntry log)
@@ -2882,8 +2938,7 @@ internal class PluginInstallerWindow : Window, IDisposable
             label += Locs.PluginTitleMod_TestingVersion;
         }
 
-        var hasTestingAvailable = this.pluginListAvailable.Any(x => x.InternalName == plugin.InternalName && x.IsAvailableForTesting);
-        if (hasTestingAvailable && configuration.DoPluginTest && testingOptIn == null)
+        if (configuration.DoPluginTest && testingOptIn == null && this.associations.HasTesting(plugin.InternalName))
         {
             label += Locs.PluginTitleMod_TestingAvailable;
         }
@@ -3019,7 +3074,7 @@ internal class PluginInstallerWindow : Window, IDisposable
         if (plugin.IsTesting)
             flags |= PluginHeaderFlags.IsTesting;
 
-        if (this.DrawPluginCollapsingHeader(label, plugin, plugin.Manifest, flags, () => this.DrawInstalledPluginContextMenu(plugin, remoteManifest, testingOptIn), index))
+        if (this.DrawPluginCollapsingHeader(label, plugin, remoteManifest, flags, () => this.DrawInstalledPluginContextMenu(plugin, remoteManifest, testingOptIn), index))
         {
             if (!this.WasPluginSeen(plugin.Manifest.InternalName))
                 configuration.SeenPluginInternalName.Add(plugin.Manifest.InternalName);
@@ -3041,18 +3096,15 @@ internal class PluginInstallerWindow : Window, IDisposable
             ImGui.SameLine();
             ImGui.TextColored(ImGuiColors.DalamudGrey3, downloadText);
 
-            var acceptsFeedback =
-                this.pluginListAvailable.Any(x => x.InternalName == plugin.InternalName && x.AcceptsFeedback);
-
             var isThirdParty = plugin.IsThirdParty;
             var canFeedback = !isThirdParty &&
                               !plugin.IsDev &&
                               !plugin.IsOrphaned &&
+                              availablePluginUpdate == null &&
                               remoteManifest != null &&
                               (remoteManifest.DalamudApiLevel == PluginManager.DalamudApiLevel ||
-                               (remoteManifest.TestingDalamudApiLevel == PluginManager.DalamudApiLevel && hasTestingAvailable)) &&
-                              acceptsFeedback &&
-                              availablePluginUpdate == null;
+                               (remoteManifest.TestingDalamudApiLevel == PluginManager.DalamudApiLevel && this.associations.HasTesting(plugin.InternalName))) &&
+                              this.associations.AcceptsFeedback(plugin.InternalName);
 
             // Installed from
             if (plugin.IsDev)
@@ -3117,7 +3169,7 @@ internal class PluginInstallerWindow : Window, IDisposable
             this.DrawPluginControlButton(plugin, availablePluginUpdate);
             this.DrawDevPluginButtons(plugin);
             this.DrawVisitRepoUrlButton(plugin.Manifest.RepoUrl, false);
-            this.DrawDeletePluginButton(plugin, index);
+            this.DrawDeletePluginButton(plugin);
 
             if (canFeedback)
             {
@@ -3342,8 +3394,10 @@ internal class PluginInstallerWindow : Window, IDisposable
         // StyleModelV1.DalamudStandard.Push();
 
         var profileChooserPopupName = $"###pluginProfileChooser{plugin.Manifest.InternalName}";
+        var disableProfileControls = profileManager.IsBusy || this.AnyOperationInProgress || this.profileRemoval != null;
         if (ImGui.BeginPopup(profileChooserPopupName))
         {
+            ImGui.BeginDisabled(disableProfileControls);
             var didAny = false;
 
             foreach (var profile in profileManager.Profiles.Where(x => !x.IsDefaultProfile))
@@ -3375,24 +3429,15 @@ internal class PluginInstallerWindow : Window, IDisposable
 
             ImGui.Separator();
 
-            if (ImGuiComponents.IconButton(FontAwesomeIcon.Times))
+            if (ImGuiComponents.IconButton(FontAwesomeIcon.Times) && this.TryRemoveFromAllProfiles(profileManager, plugin))
             {
-                // TODO: Work this out
-                Task.Run(() => profileManager.DefaultProfile.AddOrUpdateAsync(plugin.EffectiveWorkingPluginId, plugin.Manifest.InternalName, plugin.IsLoaded, false))
-                    .GetAwaiter().GetResult();
-                foreach (var profile in profileManager.Profiles.Where(x => !x.IsDefaultProfile && x.Plugins.Any(y => y.InternalName == plugin.Manifest.InternalName)))
-                {
-                    Task.Run(() => profile.RemoveAsync(plugin.EffectiveWorkingPluginId, false))
-                        .GetAwaiter().GetResult();
-                }
-
-                Task.Run(() => profileManager.ApplyAllWantStatesAsync("Remove from profile"))
-                    .ContinueWith(this.DisplayErrorContinuation, Locs.ErrorModal_ProfileApplyFail);
+                disabled = disableProfileControls = true;
+                ImGui.CloseCurrentPopup();
             }
 
             ImGui.SameLine();
             ImGui.Text(Locs.Profiles_RemoveFromAll);
-
+            ImGui.EndDisabled();
             ImGui.EndPopup();
         }
 
@@ -3535,6 +3580,7 @@ internal class PluginInstallerWindow : Window, IDisposable
         if (applicableForProfiles && config.ProfilesEnabled)
         {
             ImGui.SameLine();
+            using var disabledPicker = ImRaii.Disabled(disableProfileControls);
             if (ImGuiComponents.IconButton(FontAwesomeIcon.Toolbox))
             {
                 ImGui.OpenPopup(profileChooserPopupName);
@@ -3837,7 +3883,7 @@ internal class PluginInstallerWindow : Window, IDisposable
         }
     }
 
-    private void DrawDeletePluginButton(LocalPlugin plugin, int index)
+    private void DrawDeletePluginButton(LocalPlugin plugin)
     {
         /*var unloaded = plugin.State == PluginState.Unloaded || plugin.State == PluginState.LoadError;
 
@@ -3883,14 +3929,6 @@ internal class PluginInstallerWindow : Window, IDisposable
                     if (plugin.State is PluginState.Unloaded or PluginState.DependencyResolutionFailed)
                     {
                         pluginManager.RemovePlugin(plugin);
-
-                        // Plugin is gone now, shift down modals behind us
-                        this.openPluginCollapsibles.Remove(index);
-                        for (var i = 0; i < this.openPluginCollapsibles.Count; i++)
-                        {
-                            if (this.openPluginCollapsibles[i] > index)
-                                this.openPluginCollapsibles[i]--;
-                        }
                     }
                 }
                 catch (Exception ex)
@@ -4044,7 +4082,7 @@ internal class PluginInstallerWindow : Window, IDisposable
         return installedFilterActive || !this.showThirdPartyPlugins || !this.showUnsupportedPlugins;
     }
 
-    private bool IsAvailablePluginProxyFiltered(PluginInstallerAvailablePluginProxy proxy)
+    private bool IsAvailablePluginProxyFiltered((RemotePluginManifest? RemoteManifest, LocalPlugin? LocalPlugin) proxy)
     {
         if (proxy.LocalPlugin != null && this.IsInstalledPluginFiltered(proxy.LocalPlugin, true))
             return true;
@@ -4096,61 +4134,113 @@ internal class PluginInstallerWindow : Window, IDisposable
     private bool IsInstalledPluginUnsupported(LocalPlugin plugin)
         => plugin.IsOutdated || plugin.IsBanned || plugin.IsOrphaned || plugin.IsDecommissioned;
 
-    private bool IsManifestFiltered(IPluginManifest manifest)
+    private void OnSearchTextEdited()
     {
-        if (string.IsNullOrWhiteSpace(this.searchText))
-            return false;
-
-        return this.GetManifestSearchScore(manifest) < 1;
+        if (this.searchText.Length == 0)
+        {
+            this.ClearSearch(keyboardEdit: true);
+        }
+        else if (this.adaptiveSort)
+        {
+            if (string.IsNullOrWhiteSpace(this.searchText))
+            {
+                this.sortKind = PluginSortKind.Alphabetical;
+                this.filterText = Locs.SortBy_Alphabetical;
+                this.ResortPlugins();
+            }
+            else
+            {
+                this.sortKind = PluginSortKind.SearchScore;
+                this.filterText = Locs.SortBy_SearchScore;
+            }
+        }
     }
 
-    private int GetManifestSearchScore(IPluginManifest manifest)
+    private bool IsPluginListVisible() =>
+        this.categoryManager.CurrentGroupKind != PluginCategoryManager.GroupKind.Changelog &&
+        this.categoryManager.CurrentCategoryKind is not (PluginCategoryManager.CategoryKind.PluginProfiles or PluginCategoryManager.CategoryKind.IconTester);
+
+    private void RefreshVisiblePlugins()
     {
-        var searchString = this.searchText.ToLowerInvariant();
-        var matcher = new FuzzyMatcher(searchString, MatchMode.FuzzyParts);
-        var scores = new List<int> { 0 };
+        if (this.categoryManager.CurrentGroupKind != PluginCategoryManager.GroupKind.Changelog)
+            this.changelogFilter.Invalidate();
 
-        if (!manifest.Name.IsNullOrEmpty())
-            scores.Add(matcher.Matches(manifest.Name.ToLowerInvariant()) * 110);
-        if (!manifest.InternalName.IsNullOrEmpty())
-            scores.Add(matcher.Matches(manifest.InternalName.ToLowerInvariant()) * 105);
-        if (!manifest.Author.IsNullOrEmpty())
-            scores.Add(matcher.Matches(manifest.Author.ToLowerInvariant()) * 100);
-        if (!manifest.Punchline.IsNullOrEmpty())
-            scores.Add(matcher.Matches(manifest.Punchline.ToLowerInvariant()) * 100);
-        if (manifest.Tags != null)
-            scores.Add(matcher.MatchesAny(manifest.Tags.Select(tag => tag.ToLowerInvariant()).ToArray()) * 100);
+        if (!this.IsPluginListVisible())
+            return;
 
-        return scores.Max();
+        if (this.searchText.Length != 0)
+            this.RefreshSearch();
+
+        // Only copy association keys for a catalog that can actually be displayed.
+        if (!this.search.HasView)
+        {
+            if (this.associations.HasCatalog)
+                this.associations.Close();
+            return;
+        }
+
+        if (!this.associations.HasCatalog)
+            this.RefreshAssociations();
+
+        this.associations.Apply();
     }
 
-    private (bool IsInstalled, LocalPlugin Plugin) IsManifestInstalled(IPluginManifest? manifest)
+    private void RefreshSearch()
     {
-        if (manifest == null) return (false, default);
+        var hadView = this.search.HasView;
+        var result = this.search.Refresh(
+            this.searchText, this.sortKind, this.pluginListAvailable, this.pluginListInstalled,
+            this.categoryManager.CurrentGroupKind == PluginCategoryManager.GroupKind.Available);
+        if (result == null)
+        {
+            if (hadView && !this.search.HasView)
+                this.categoryManager.SetCategoryHighlightsForPlugins([]);
+            return;
+        }
 
-        var plugin = this.pluginListInstalled.FirstOrDefault(plugin => plugin.Manifest.InternalName == manifest.InternalName);
-        var isInstalled = plugin != default;
+        this.matchingPluginPositions = result.Available.Matches;
+        if (result.Available.Order != null)
+        {
+            this.pluginListAvailable = result.Available.Order.Select(i => this.pluginListAvailable[i]).ToList();
+            this.pluginListInstalled = result.Installed.Order!.Select(i => this.pluginListInstalled[i]).ToList();
+        }
 
-        return (isInstalled, plugin);
+        this.matchingInstalled = result.Installed.Matches.Select(i => this.pluginListInstalled[i]).ToList();
+        if (result.Available.Order != null)
+        {
+            this.SortPluginsByPinnedStatus();
+            if (!this.search.CaptureOrder(this.pluginListAvailable, this.pluginListInstalled, result))
+            {
+                this.matchingInstalled = null;
+                this.matchingPluginPositions.Clear();
+                this.categoryManager.SetCategoryHighlightsForPlugins([]);
+                return;
+            }
+
+            this.RefreshAssociations();
+        }
+
+        this.categoryManager.SetCategoryHighlightsForPlugins(this.matchingPluginPositions.Select(i => this.pluginListAvailable[i]));
     }
 
     private void OnAvailablePluginsChanged()
     {
         var pluginManager = Service<PluginManager>.Get();
         var configuration = Service<DalamudConfiguration>.Get();
+        using var pmLock = pluginManager.GetSyncScope();
 
         using (this.listLock.EnterScope())
         {
+            if (this.disposed)
+                return;
+
             // By removing installed plugins only when the available plugin list changes (basically when the window is
             // opened), plugins that have been newly installed remain in the available plugin list as installed.
             this.pluginListAvailable = pluginManager.AvailablePlugins.ToList();
             this.pluginListUpdatable = pluginManager.UpdatablePlugins.ToList();
-            this.ResortPlugins();
+            this.hasHiddenPlugins = this.pluginListAvailable.Any(x => configuration.HiddenPluginInternalName.Contains(x.InternalName));
+            this.RefreshPluginLists();
         }
-
-        this.hasHiddenPlugins = this.pluginListAvailable.Any(x => configuration.HiddenPluginInternalName.Contains(x.InternalName));
-
-        this.UpdateCategoriesOnPluginsChange();
     }
 
     private void OnInstalledPluginsChanged()
@@ -4160,18 +4250,20 @@ internal class PluginInstallerWindow : Window, IDisposable
 
         using (this.listLock.EnterScope())
         {
+            if (this.disposed)
+                return;
+
             this.pluginListInstalled = pluginManager.InstalledPlugins.ToList();
             this.pluginListUpdatable = pluginManager.UpdatablePlugins.ToList();
             this.hasDevPlugins = this.pluginListInstalled.Any(plugin => plugin.IsDev);
-            this.ResortPlugins();
+            this.RefreshPluginLists();
         }
-
-        this.UpdateCategoriesOnPluginsChange();
     }
 
     private void ResortPlugins()
     {
-        this.pluginListAvailableLastResort = this.pluginListAvailable;
+        using var scope = this.listLock.EnterScope();
+        this.search.InvalidateOrder();
 
         switch (this.sortKind)
         {
@@ -4185,18 +4277,16 @@ internal class PluginInstallerWindow : Window, IDisposable
                 break;
             case PluginSortKind.LastUpdate:
                 this.pluginListAvailable.Sort((p1, p2) => p2.LastUpdate.CompareTo(p1.LastUpdate));
-                this.pluginListInstalled.Sort((p1, p2) =>
-                {
-                    // We need to get remote manifests here, as the local manifests will have the time when the current version is installed,
-                    // not the actual time of the last update, as the plugin may be pending an update
-                    IPluginManifest? p2Considered = this.pluginListAvailable.FirstOrDefault(x => x.InternalName == p2.InternalName);
-                    p2Considered ??= p2.Manifest;
 
-                    IPluginManifest? p1Considered = this.pluginListAvailable.FirstOrDefault(x => x.InternalName == p1.InternalName);
-                    p1Considered ??= p1.Manifest;
+                // The first remote in the new order gives the latest release across all repositories.
+                var lastUpdates = new Dictionary<string, long>(this.pluginListAvailable.Count, StringComparer.Ordinal);
+                foreach (var manifest in this.pluginListAvailable)
+                    lastUpdates.TryAdd(manifest.InternalName, manifest.LastUpdate);
 
-                    return p2Considered.LastUpdate.CompareTo(p1Considered.LastUpdate);
-                });
+                long LastUpdate(LocalPlugin plugin) =>
+                    plugin.InternalName is { } name && lastUpdates.TryGetValue(name, out var date) ? date : plugin.Manifest.LastUpdate;
+
+                this.pluginListInstalled.Sort((p1, p2) => LastUpdate(p2).CompareTo(LastUpdate(p1)));
                 break;
             case PluginSortKind.NewOrNot:
                 this.pluginListAvailable.Sort((p1, p2) => this.WasPluginSeen(p1.InternalName)
@@ -4205,15 +4295,9 @@ internal class PluginInstallerWindow : Window, IDisposable
                                                               .CompareTo(this.WasPluginSeen(p2.Manifest.InternalName)));
                 break;
             case PluginSortKind.EnabledDisabled:
-                this.pluginListAvailable.Sort((p1, p2) =>
-                {
-                    bool IsEnabled(PluginManifest manifest)
-                    {
-                        return this.pluginListInstalled.Any(x => x.Manifest.InternalName == manifest.InternalName);
-                    }
-
-                    return IsEnabled(p2).CompareTo(IsEnabled(p1));
-                });
+                // This sort counts development plugins and ignores the installation source.
+                var installedNames = this.pluginListInstalled.Select(p => p.InternalName).ToHashSet(StringComparer.Ordinal);
+                this.pluginListAvailable.Sort((p1, p2) => installedNames.Contains(p2.InternalName).CompareTo(installedNames.Contains(p1.InternalName)));
                 this.pluginListInstalled.Sort((p1, p2) => (p2.State == PluginState.Loaded).CompareTo(p1.State == PluginState.Loaded));
                 break;
             case PluginSortKind.ProfileOrNot:
@@ -4223,24 +4307,51 @@ internal class PluginInstallerWindow : Window, IDisposable
                 this.pluginListInstalled.Sort((p1, p2) => profman.IsInDefaultProfile(p1.EffectiveWorkingPluginId).CompareTo(profman.IsInDefaultProfile(p2.EffectiveWorkingPluginId)));
                 break;
             case PluginSortKind.SearchScore:
-                this.pluginListAvailable = this.pluginListAvailable.OrderByDescending(this.GetManifestSearchScore).ThenBy(m => m.Name).ToList();
-                this.pluginListInstalled = this.pluginListInstalled.OrderByDescending(p => this.GetManifestSearchScore(p.Manifest)).ThenBy(m => m.Name).ToList();
-                break;
+                // Score ordering, including a change to live pins, is applied at the next publication.
+                return;
             default:
                 throw new InvalidEnumArgumentException("Unknown plugin sort type.");
         }
 
-        this.SortPluginsByPinnedStatus();
+        this.RefreshSortedPlugins();
     }
+
+    private void RefreshSortedPlugins()
+    {
+        this.matchingInstalled = null;
+        this.SortPluginsByPinnedStatus();
+        if (!this.search.HasView)
+            return;
+
+        this.matchingPluginPositions.Clear();
+        for (var i = 0; i < this.pluginListAvailable.Count; i++)
+        {
+            if (this.search.Matches(this.pluginListAvailable[i]))
+                this.matchingPluginPositions.Add(i);
+        }
+
+        if (this.search.AppliedQuery.Length != 0)
+            this.matchingInstalled = this.pluginListInstalled.Where(p => this.search.Matches(p.Manifest)).ToList();
+        if (this.searchText.Length != 0)
+            this.search.CaptureOrder(this.pluginListAvailable, this.pluginListInstalled);
+
+        if (this.associations.HasCatalog)
+            this.RefreshAssociations();
+    }
+
+    private void RefreshAssociations() =>
+        this.associations.Replace(this.pluginListInstalled, this.pluginListAvailable, this.pluginListUpdatable);
 
     private void SortPluginsByPinnedStatus()
     {
         var configuration = Service<DalamudConfiguration>.Get();
-        var pinnedList = new HashSet<string>(configuration.PinnedPluginInternalName);
+        if (configuration.PinnedPluginInternalName.Count == 0)
+            return;
 
-        this.pluginListInstalled = this.pluginListInstalled
-                                       .OrderByDescending(p => pinnedList.Contains(p.Manifest.InternalName))
-                                       .ToList();
+        var pinnedList = new HashSet<string>(configuration.PinnedPluginInternalName);
+        this.pluginListInstalled = this.pluginListInstalled.OrderByDescending(p => pinnedList.Contains(p.Manifest.InternalName)).ToList();
+        if (this.matchingInstalled != null)
+            this.matchingInstalled = this.matchingInstalled.OrderByDescending(p => pinnedList.Contains(p.Manifest.InternalName)).ToList();
     }
 
     private bool WasPluginSeen(string internalName) =>
@@ -4263,37 +4374,25 @@ internal class PluginInstallerWindow : Window, IDisposable
         return this.updateModalTaskCompletionSource.Task;
     }
 
-    private void UpdateCategoriesOnSearchChange(string? previousSearchText)
+    private void RefreshPluginLists()
     {
-        if (string.IsNullOrEmpty(this.searchText))
+        if (this.searchText.Length == 0)
         {
-            this.categoryManager.SetCategoryHighlightsForPlugins(Array.Empty<RemotePluginManifest>());
+            this.search.Clear();
         }
         else
         {
-            var pluginsMatchingSearch = this.pluginListAvailable.Where(rm => !this.IsManifestFiltered(rm)).ToArray();
-
-            // Check if the search results are different, and close collapsibles whose slot now contains a different plugin
-            if (previousSearchText != null)
-            {
-                var previousSearchResults = this.pluginListAvailableLastResort.Where(rm => !this.IsManifestFiltered(rm)).ToArray();
-                if (!previousSearchResults.SequenceEqual(pluginsMatchingSearch))
-                {
-                    this.openPluginCollapsibles.RemoveAll(
-                        i => i >= pluginsMatchingSearch.Length ||
-                             i >= previousSearchResults.Length ||
-                             pluginsMatchingSearch[i].InternalName != previousSearchResults[i].InternalName);
-                }
-            }
-
-            this.categoryManager.SetCategoryHighlightsForPlugins(pluginsMatchingSearch);
+            this.search.InvalidateCatalog();
+            this.associations.Close();
         }
-    }
 
-    private void UpdateCategoriesOnPluginsChange()
-    {
+        this.matchingInstalled = null;
+        this.matchingPluginPositions.Clear();
+        this.openPluginCollapsibles.Clear();
+        this.categoryManager.SetCategoryHighlightsForPlugins([]);
         this.categoryManager.BuildCategories(this.pluginListAvailable);
-        this.UpdateCategoriesOnSearchChange(null);
+
+        this.ResortPlugins();
     }
 
     private void DrawFontawesomeIconOutlined(FontAwesomeIcon icon, Vector4 outline, Vector4 iconColor)
@@ -4448,6 +4547,10 @@ internal class PluginInstallerWindow : Window, IDisposable
         #endregion
 
         #region Search text
+
+        public static string TabBody_Searching => Loc.Localize("InstallerSearching", "Searching plugins…");
+
+        public static string TabBody_SearchingChangelogs => Loc.Localize("InstallerSearchingChangelogs", "Searching changelogs…");
 
         public static string TabBody_SearchNoMatching => Loc.Localize("InstallerNoMatching", "No plugins were found matching your search.");
 
@@ -4842,6 +4945,12 @@ internal class PluginInstallerWindow : Window, IDisposable
 
         public static string Profiles_RemoveFromAll =>
             Loc.Localize("InstallerProfilesRemoveFromAll", "Remove from all collections");
+
+        public static string Profiles_Busy =>
+            Loc.Localize("InstallerProfilesBusy", "Collections are being applied. Try again when they finish.");
+
+        public static string Profiles_RemoveAllFailed =>
+            Loc.Localize("InstallerProfilesRemoveAllFailed", "Could not finish removing the plugin from all collections. Some changes may have been saved. Check its collections before trying again.");
 
         #endregion
 

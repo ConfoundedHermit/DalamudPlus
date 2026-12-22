@@ -23,6 +23,9 @@ internal class AssertHandler : IDisposable
 
     // Store callback to avoid it from being GC'd
     private readonly AssertCallbackDelegate callback;
+    private bool imGuiRegistered;
+    private bool imPlotRegistered;
+    private bool imGuizmoRegistered;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AssertHandler"/> class.
@@ -55,8 +58,11 @@ internal class AssertHandler : IDisposable
     {
         var cb = Marshal.GetFunctionPointerForDelegate(this.callback).ToPointer();
         CustomNativeFunctions.igCustom_SetAssertCallback(cb);
+        this.imGuiRegistered = true;
         CustomNativeFunctionsPlot.igCustom_SetAssertCallback(cb);
+        this.imPlotRegistered = true;
         CustomNativeFunctionsGuizmo.igCustom_SetAssertCallback(cb);
+        this.imGuizmoRegistered = true;
     }
 
     /// <summary>
@@ -64,9 +70,24 @@ internal class AssertHandler : IDisposable
     /// </summary>
     public unsafe void Shutdown()
     {
-        CustomNativeFunctions.igCustom_SetAssertCallback(null);
-        CustomNativeFunctionsPlot.igCustom_SetAssertCallback(null);
-        CustomNativeFunctionsGuizmo.igCustom_SetAssertCallback(null);
+        // Setup can fail after installing only a subset of the native callbacks.
+        if (this.imGuizmoRegistered)
+        {
+            CustomNativeFunctionsGuizmo.igCustom_SetAssertCallback(null);
+            this.imGuizmoRegistered = false;
+        }
+
+        if (this.imPlotRegistered)
+        {
+            CustomNativeFunctionsPlot.igCustom_SetAssertCallback(null);
+            this.imPlotRegistered = false;
+        }
+
+        if (this.imGuiRegistered)
+        {
+            CustomNativeFunctions.igCustom_SetAssertCallback(null);
+            this.imGuiRegistered = false;
+        }
     }
 
     /// <inheritdoc/>

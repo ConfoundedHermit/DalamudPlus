@@ -11,6 +11,19 @@ public partial class FileDialog
     private List<FilterStruct> filters = [];
     private FilterStruct selectedFilter;
 
+    /// <summary>Selects a file filter and refreshes the listing if the filter changed.</summary>
+    /// <param name="index">The zero-based index in the filter list.</param>
+    internal void SetFilter(int index)
+    {
+        var filter = this.filters[index];
+        if (filter.CollectionFilters == this.selectedFilter.CollectionFilters)
+            return;
+
+        this.selectedFilter = filter;
+        this.ClearSelection();
+        this.RequestListing();
+    }
+
     [GeneratedRegex(@"[^,{}]+(\{([^{}]*?)\})?", RegexOptions.Compiled)]
     private static partial Regex FilterRegex();
 
@@ -83,27 +96,14 @@ public partial class FileDialog
 
     private void ApplyFilteringOnFileList()
     {
-        using var scope = this.filesLock.EnterScope();
-
-        this.filteredFiles.Clear();
+        this.searchResults.Clear();
+        if (string.IsNullOrEmpty(this.searchBuffer))
+            return;
 
         foreach (var file in this.files)
         {
-            var show = true;
-            if (!string.IsNullOrEmpty(this.searchBuffer) && !file.FileName.Contains(this.searchBuffer, StringComparison.InvariantCultureIgnoreCase))
-            {
-                show = false;
-            }
-
-            if (this.IsDirectoryMode() && file.Type != FileStructType.Directory)
-            {
-                show = false;
-            }
-
-            if (show)
-            {
-                this.filteredFiles.Add(file);
-            }
+            if (file.FileName.Contains(this.searchBuffer, StringComparison.InvariantCultureIgnoreCase))
+                this.searchResults.Add(file);
         }
     }
 }

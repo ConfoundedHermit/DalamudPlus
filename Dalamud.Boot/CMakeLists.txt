@@ -43,6 +43,9 @@ add_library(Dalamud.Boot SHARED
     hooks.cpp
     ntdll.cpp
     nmd_assembly_impl.cpp
+    reshade_events.cpp
+    reshade_module.cpp
+    reshade_startup.cpp
     rewrite_entrypoint.cpp
     rewrite_entrypoint_thunks.asm
     safetyhook_api.cpp
@@ -69,7 +72,7 @@ target_include_directories(Dalamud.Boot PRIVATE
     "${LIB_DIR}/safetyhook"
     "${LIB_DIR}/srell3_009/single-header"
     "${LIB_DIR}/TsudaKageyu-minhook/include")
-target_link_libraries(Dalamud.Boot PRIVATE Version Shlwapi Comctl32 Dxgi)
+target_link_libraries(Dalamud.Boot PRIVATE Version Shlwapi Comctl32 Dxgi Bcrypt)
 
 add_custom_command(TARGET Dalamud.Boot POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different

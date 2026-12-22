@@ -1,5 +1,4 @@
-using System.Collections.Generic;
-using System.Linq;
+using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -21,18 +20,14 @@ namespace Dalamud.Storage;
 #pragma warning disable SA1015
 [ResolveVia<IReliableFileStorage>]
 #pragma warning restore SA1015
-public class ReliableFileStoragePluginScoped : IReliableFileStorage, IInternalDisposableService
+public class ReliableFileStoragePluginScoped : IReliableFileStorage, IInternalDisposableService, IInternalAsyncDisposableService
 {
-    private readonly Lock pendingLock = new();
-    private readonly HashSet<Task> pendingWrites = [];
-
-    private readonly LocalPlugin plugin;
+    private readonly Guid containerId;
+    private readonly PendingStorageOperations pending;
+    private readonly TaskFactory workers;
 
     [ServiceManager.ServiceDependency]
-    private readonly ReliableFileStorage storage = Service<ReliableFileStorage>.Get();
-
-    // When true, the scope is disposing and new write requests are rejected.
-    private volatile bool isDisposing = false;
+    private readonly ReliableFileStorage storage;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ReliableFileStoragePluginScoped"/> class.
@@ -40,8 +35,20 @@ public class ReliableFileStoragePluginScoped : IReliableFileStorage, IInternalDi
     /// <param name="plugin">The owner plugin.</param>
     [ServiceManager.ServiceConstructor]
     internal ReliableFileStoragePluginScoped(LocalPlugin plugin)
+        : this(Service<ReliableFileStorage>.Get(), plugin.EffectiveWorkingPluginId)
     {
-        this.plugin = plugin;
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="ReliableFileStoragePluginScoped"/> class.</summary>
+    /// <param name="storage">Shared file storage.</param>
+    /// <param name="containerId">Backup container for this plugin instance.</param>
+    /// <param name="scheduler">Optional worker scheduler for controlled dispatch.</param>
+    internal ReliableFileStoragePluginScoped(ReliableFileStorage storage, Guid containerId, TaskScheduler? scheduler = null)
+    {
+        this.storage = storage;
+        this.containerId = containerId;
+        this.pending = new(nameof(ReliableFileStoragePluginScoped), storage.Pending);
+        this.workers = new(CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskContinuationOptions.None, scheduler ?? TaskScheduler.Default);
     }
 
     /// <inheritdoc/>
@@ -50,10 +57,8 @@ public class ReliableFileStoragePluginScoped : IReliableFileStorage, IInternalDi
     /// <inheritdoc/>
     public bool Exists(string path)
     {
-        if (this.isDisposing)
-            throw new ObjectDisposedException(nameof(ReliableFileStoragePluginScoped));
-
-        return this.storage.Exists(path, this.plugin.EffectiveWorkingPluginId);
+        this.pending.ThrowIfClosed();
+        return this.storage.Exists(path, this.containerId);
     }
 
     /// <inheritdoc/>
@@ -86,114 +91,124 @@ public class ReliableFileStoragePluginScoped : IReliableFileStorage, IInternalDi
         if (bytes.LongLength > this.MaxFileSizeBytes)
             throw new ArgumentException($"The provided data exceeds the maximum allowed size of {this.MaxFileSizeBytes} bytes.", nameof(bytes));
 
-        // Start the underlying write task
-        var task = Task.Run(() => this.storage.WriteAllBytesAsync(path, bytes, this.plugin.EffectiveWorkingPluginId));
-
-        // Track the task so we can wait for it on dispose
-        using (this.pendingLock.EnterScope())
+        return this.Dispatch(async () =>
         {
-            if (this.isDisposing)
-                throw new ObjectDisposedException(nameof(ReliableFileStoragePluginScoped));
-
-            this.pendingWrites.Add(task);
-        }
-
-        // Remove when done, if the task is already done this runs synchronously here and removes immediately
-        _ = task.ContinueWith(t =>
-        {
-            using (this.pendingLock.EnterScope())
-            {
-                this.pendingWrites.Remove(t);
-            }
-        }, TaskContinuationOptions.ExecuteSynchronously);
-
-        return task;
+            await this.storage.WriteAllBytesAsync(path, bytes, this.containerId).ConfigureAwait(false);
+            return true;
+        });
     }
 
     /// <inheritdoc/>
     public Task<string> ReadAllTextAsync(string path, bool forceBackup = false)
-    {
-        if (this.isDisposing)
-            throw new ObjectDisposedException(nameof(ReliableFileStoragePluginScoped));
-
-        ArgumentException.ThrowIfNullOrEmpty(path);
-
-        return this.storage.ReadAllTextAsync(path, forceBackup, this.plugin.EffectiveWorkingPluginId);
-    }
+        => this.ReadAllTextAsync(path, Encoding.UTF8, forceBackup);
 
     /// <inheritdoc/>
     public Task<string> ReadAllTextAsync(string path, Encoding encoding, bool forceBackup = false)
     {
-        if (this.isDisposing)
-            throw new ObjectDisposedException(nameof(ReliableFileStoragePluginScoped));
-
+        this.pending.ThrowIfClosed();
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(encoding);
 
-        return this.storage.ReadAllTextAsync(path, encoding, forceBackup, this.plugin.EffectiveWorkingPluginId);
+        return this.ReadAsync<string>(path, forceBackup, encoding.GetString);
     }
 
     /// <inheritdoc/>
     public Task ReadAllTextAsync(string path, Action<string> reader)
     {
-        if (this.isDisposing)
-            throw new ObjectDisposedException(nameof(ReliableFileStoragePluginScoped));
-
+        this.pending.ThrowIfClosed();
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(reader);
 
-        return this.storage.ReadAllTextAsync(path, reader, this.plugin.EffectiveWorkingPluginId);
+        return this.storage.ReadAllTextAsync(path, reader, this.containerId);
     }
 
     /// <inheritdoc/>
     public Task ReadAllTextAsync(string path, Encoding encoding, Action<string> reader)
     {
-        if (this.isDisposing)
-            throw new ObjectDisposedException(nameof(ReliableFileStoragePluginScoped));
-
+        this.pending.ThrowIfClosed();
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(encoding);
         ArgumentNullException.ThrowIfNull(reader);
 
-        return this.storage.ReadAllTextAsync(path, encoding, reader, this.plugin.EffectiveWorkingPluginId);
+        return this.storage.ReadAllTextAsync(path, encoding, reader, this.containerId);
     }
 
     /// <inheritdoc/>
     public Task<byte[]> ReadAllBytesAsync(string path, bool forceBackup = false)
     {
-        if (this.isDisposing)
-            throw new ObjectDisposedException(nameof(ReliableFileStoragePluginScoped));
-
+        this.pending.ThrowIfClosed();
         ArgumentException.ThrowIfNullOrEmpty(path);
 
-        return this.storage.ReadAllBytesAsync(path, forceBackup, this.plugin.EffectiveWorkingPluginId);
+        return this.ReadAsync(path, forceBackup, static bytes => bytes);
     }
 
     /// <inheritdoc/>
-    public void DisposeService()
+    public void DisposeService() => this.pending.CloseAsync().GetAwaiter().GetResult();
+
+    /// <inheritdoc/>
+    Task IInternalAsyncDisposableService.DisposeServiceAsync() => this.pending.CloseAsync();
+
+    /// <summary>Captures the working directory used to resolve a deferred disk read.</summary>
+    /// <param name="path">The path supplied by the caller.</param>
+    /// <returns>The applicable directory, or null for a fully qualified path.</returns>
+    internal static string? GetReadBaseDirectory(string path)
     {
-        Task[] tasksSnapshot;
-        using (this.pendingLock.EnterScope())
-        {
-            // Mark disposing to reject new writes.
-            this.isDisposing = true;
+        if (Path.IsPathFullyQualified(path))
+            return null;
 
-            if (this.pendingWrites.Count == 0)
-                return;
+        // A drive-relative path such as D:file can have its own working directory.
+        return path.Length >= 2 && path[1] == ':' && char.IsAsciiLetter(path[0])
+                   ? Path.GetFullPath(path[..2])
+                   : Environment.CurrentDirectory;
+    }
 
-            tasksSnapshot = this.pendingWrites.ToArray();
-        }
+    private Task<T> ReadAsync<T>(string path, bool forceBackup, Func<byte[], T> decode)
+    {
+        var baseDirectory = forceBackup ? null : GetReadBaseDirectory(path);
+        return this.Dispatch(
+            async () => decode(await this.storage.ReadAllBytesAsync(path, forceBackup, this.containerId, baseDirectory).ConfigureAwait(false)),
+            this.storage.ReadSlots);
+    }
 
-        try
+    private Task<T> Dispatch<T>(Func<Task<T>> work, SemaphoreSlim? slots = null)
+    {
+        var result = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        this.pending.Register();
+        _ = RunAsync();
+        return result.Task;
+
+        async Task RunAsync()
         {
-            // Wait for all pending writes to complete. If some complete while we're waiting they will be in tasksSnapshot
-            // and are observed here; newly started writes are rejected due to isDisposing.
-            Task.WaitAll(tasksSnapshot);
-        }
-        catch (AggregateException)
-        {
-            // Swallow exceptions here: the underlying write failures will have been surfaced earlier to callers.
-            // We don't want dispose to throw and crash unload sequences.
+            try
+            {
+                if (slots != null)
+                    await slots.WaitAsync().ConfigureAwait(false);
+
+                T value;
+                try
+                {
+                    value = await this.workers.StartNew(work).Unwrap().ConfigureAwait(false);
+                }
+                finally
+                {
+                    slots?.Release();
+                }
+
+                result.SetResult(value);
+            }
+            catch (OperationCanceledException ex)
+            {
+                result.SetCanceled(ex.CancellationToken);
+            }
+            catch (Exception ex)
+            {
+                result.SetException(ex);
+                _ = result.Task.Exception; // Observe even if the plugin unloads without awaiting its task.
+            }
+            finally
+            {
+                this.pending.Complete();
+            }
         }
     }
 }

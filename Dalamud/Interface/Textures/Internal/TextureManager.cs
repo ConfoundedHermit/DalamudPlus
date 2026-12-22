@@ -6,9 +6,11 @@ using System.Threading.Tasks;
 using Dalamud.Configuration.Internal;
 using Dalamud.Data;
 using Dalamud.Game;
+using Dalamud.Interface.ImGuiBackend;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Textures.TextureWraps.Internal;
+using Dalamud.IoC.Internal;
 using Dalamud.Logging.Internal;
 using Dalamud.Plugin.Internal.Types;
 using Dalamud.Plugin.Services;
@@ -27,8 +29,9 @@ namespace Dalamud.Interface.Textures.Internal;
 
 /// <summary>Service responsible for loading and disposing ImGui texture wraps.</summary>
 [ServiceManager.EarlyLoadedService]
+[InherentDependency<DrawListTextureWrap.Renderer>] // One-shot draws need the renderer as soon as this service is published.
 internal sealed partial class TextureManager
-    : IInternalDisposableService,
+    : IInternalAsyncDisposableService,
       ITextureProvider,
       ITextureSubstitutionProvider,
       ITextureReadbackProvider
@@ -54,6 +57,8 @@ internal sealed partial class TextureManager
     private readonly InterfaceManager interfaceManager = Service<InterfaceManager>.Get();
 
     private readonly CancellationTokenSource disposeCts = new();
+    private TaskCompletionSource? renderDrained;
+    private int activeRenderOperations;
 
     private DynamicPriorityQueueLoader? dynamicPriorityTextureLoader;
     private SharedTextureManager? sharedTextureManager;
@@ -64,7 +69,9 @@ internal sealed partial class TextureManager
     private unsafe TextureManager(InterfaceManager.InterfaceManagerWithScene withScene)
     {
         using var failsafe = new DisposeSafety.ScopedFinalizer();
-        failsafe.Add(this.device = new((ID3D11Device*)withScene.Manager.Backend!.DeviceHandle));
+        this.ViewportUpdates = new(this.framework.GetTaskFactory(), this.interfaceManager.RenderQueueShutdown);
+        this.device = new((ID3D11Device*)withScene.Manager.Backend!.DeviceHandle);
+        failsafe.Add(this.ReleaseUnmanagedResources);
         failsafe.Add(this.dynamicPriorityTextureLoader = new(Math.Max(1, Environment.ProcessorCount - 1)));
         failsafe.Add(this.sharedTextureManager = new(this));
         failsafe.Add(this.wicManager = new(this));
@@ -107,15 +114,33 @@ internal sealed partial class TextureManager
         get => this.wicManager ?? throw new ObjectDisposedException(nameof(TextureManager));
     }
 
+    /// <summary>Gets the shared framework wakeup for published automatic viewport captures.</summary>
+    internal ViewportTextureWrap.UpdateQueue ViewportUpdates { get; }
+
     /// <inheritdoc/>
-    void IInternalDisposableService.DisposeService()
+    async Task IInternalAsyncDisposableService.DisposeServiceAsync()
     {
-        if (this.disposeCts.IsCancellationRequested)
-            return;
+        lock (this.disposeCts)
+        {
+            if (this.renderDrained is not null)
+                return;
 
+            this.renderDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (this.activeRenderOperations == 0)
+                this.renderDrained.SetResult();
+        }
+
+        // A loader worker can be waiting on the last missed Present. Stop both queues before
+        // joining workers and let already admitted draws restore their caller's state.
+        this.interfaceManager.CloseRenderQueues();
         this.disposeCts.Cancel();
+        this.framework.Update -= this.BlameTrackerUpdate;
+        this.BlameTracker.Close();
 
-        Interlocked.Exchange(ref this.dynamicPriorityTextureLoader, null)?.Dispose();
+        if (Interlocked.Exchange(ref this.dynamicPriorityTextureLoader, null) is { } loader)
+            await Task.Run(loader.Dispose).ConfigureAwait(false);
+        await this.interfaceManager.OptionalRenderQueue.Drained.ConfigureAwait(false);
+        await this.renderDrained.Task.ConfigureAwait(false);
         Interlocked.Exchange(ref this.simpleDrawer, null)?.Dispose();
         Interlocked.Exchange(ref this.sharedTextureManager, null)?.Dispose();
         Interlocked.Exchange(ref this.wicManager, null)?.Dispose();
@@ -145,8 +170,9 @@ internal sealed partial class TextureManager
         bool leaveOpen = false,
         string? debugName = null,
         CancellationToken cancellationToken = default) =>
-        this.DynamicPriorityTextureLoader.LoadAsync(
-            null,
+        this.LoadStreamAsync(
+            stream,
+            leaveOpen,
             async ct =>
             {
                 await using var ms = stream.CanSeek ? new MemoryStream((int)stream.Length) : new();
@@ -156,8 +182,7 @@ internal sealed partial class TextureManager
                     debugName ??
                     $"{nameof(this.CreateFromImageAsync)}(stream)");
             },
-            cancellationToken,
-            leaveOpen ? null : stream);
+            cancellationToken);
 
     /// <inheritdoc/>
     // It probably doesn't make sense to throttle this, as it copies the passed bytes to GPU without any transformation.
@@ -191,8 +216,9 @@ internal sealed partial class TextureManager
         bool leaveOpen = false,
         string? debugName = null,
         CancellationToken cancellationToken = default) =>
-        this.DynamicPriorityTextureLoader.LoadAsync(
-            null,
+        this.LoadStreamAsync(
+            stream,
+            leaveOpen,
             async ct =>
             {
                 await using var ms = stream.CanSeek ? new MemoryStream((int)stream.Length) : new();
@@ -202,8 +228,7 @@ internal sealed partial class TextureManager
                     debugName ??
                     $"{nameof(this.CreateFromRawAsync)}({specs}, stream)");
             },
-            cancellationToken,
-            leaveOpen ? null : stream);
+            cancellationToken);
 
     /// <inheritdoc/>
     // Step runs Draw before presentation queues drain; loader workers may be waiting on those queues.
@@ -240,6 +265,7 @@ internal sealed partial class TextureManager
         if (cpuRead && cpuWrite)
             throw new ArgumentException("cpuRead and cpuWrite cannot be set at the same time.");
 
+        this.CheckRenderDevice();
         var cpuaf = default(D3D11_CPU_ACCESS_FLAG);
         if (cpuRead)
             cpuaf |= D3D11_CPU_ACCESS_FLAG.D3D11_CPU_ACCESS_READ;
@@ -284,13 +310,16 @@ internal sealed partial class TextureManager
     /// <param name="plugin">Plugin that created the draw list.</param>
     /// <param name="debugName"><inheritdoc cref="CreateDrawListTexture(string?)" path="/param[name=debugName]"/></param>
     /// <returns><inheritdoc cref="CreateDrawListTexture(string?)" path="/returns"/></returns>
-    public IDrawListTextureWrap CreateDrawListTexture(LocalPlugin? plugin, string? debugName = null) =>
-        new DrawListTextureWrap(
+    public IDrawListTextureWrap CreateDrawListTexture(LocalPlugin? plugin, string? debugName = null)
+    {
+        this.CheckRenderDevice();
+        return new DrawListTextureWrap(
             new(this.device),
             this,
             Service<DalamudAssetManager>.Get().Empty4X4,
             plugin,
             debugName ?? $"{nameof(this.CreateDrawListTexture)}");
+    }
 
     /// <inheritdoc/>
     bool ITextureProvider.IsDxgiFormatSupported(int dxgiFormat) =>
@@ -307,11 +336,60 @@ internal sealed partial class TextureManager
         return (supported & required) == required;
     }
 
+    /// <summary>Gets the failure for a texture operation after rendering permanently stops.</summary>
+    /// <param name="backend">The published rendering backend.</param>
+    /// <returns>The terminal error, or null if the operation may proceed.</returns>
+    internal static InvalidOperationException? GetRenderDeviceError(IImGuiBackend? backend) => backend switch
+    {
+        { IsDeviceLost: true } => new("The texture rendering device was lost."),
+        { IsTargetIncompatible: true } => new("The current target is incompatible with the texture rendering device."),
+        { IsRenderingTerminated: true } => new("The renderer stopped after an interrupted frame."),
+        _ => null,
+    };
+
+    /// <summary>Rejects work on a lost device or one that can no longer render to the game target.</summary>
+    internal void CheckRenderDevice()
+    {
+        if (GetRenderDeviceError(this.interfaceManager.Backend) is { } error)
+            throw error;
+    }
+
+    /// <summary>Retains the device and drawer for one synchronous operation, including conversion setup.</summary>
+    /// <param name="cancellationToken">The request's cancellation token.</param>
+    /// <returns>A scope to release before waiting for presentation.</returns>
+    internal RenderOperation EnterRenderOperation(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        this.CheckRenderDevice();
+        lock (this.disposeCts)
+        {
+            this.interfaceManager.RenderQueueShutdown.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(this.renderDrained is not null, this);
+            this.activeRenderOperations++;
+            return new(this);
+        }
+    }
+
+    /// <summary>Applies the backend's policy and checks the offscreen device under its native guard.</summary>
+    /// <param name="device">The device used by the offscreen target.</param>
+    /// <returns>The backend owning this device, if any, for reporting subsequent failures.</returns>
+    internal unsafe Dx11Win32Backend? CheckOffscreenDevice(ID3D11Device* device)
+    {
+        var backend = this.ApplyTextureDeviceProtection(device);
+        var reason = device->GetDeviceRemovedReason();
+        if (reason.FAILED)
+            backend?.ReportDeviceFailure((int)reason);
+
+        reason.ThrowOnError();
+        return backend;
+    }
+
     /// <inheritdoc cref="ITextureProvider.CreateFromRaw"/>
     internal unsafe IDalamudTextureWrap NoThrottleCreateFromRaw(
         RawImageSpecification specs,
         ReadOnlySpan<byte> bytes)
     {
+        this.CheckRenderDevice();
         var texd = new D3D11_TEXTURE2D_DESC
         {
             Width = (uint)specs.Width,
@@ -395,24 +473,81 @@ internal sealed partial class TextureManager
 
     private void ReleaseUnmanagedResources() => this.device.Reset();
 
-    /// <summary>Runs the action inline for the presentation owner, otherwise queues it before rendering.</summary>
-    /// <param name="action">The action to run.</param>
-    private async Task RunDuringPresent(Action action)
+    // Middleware may restore protection before the pre-render queue runs. Apply our policy
+    // after entering the device guard, leaving unrelated plugin devices untouched.
+    private unsafe Dx11Win32Backend? ApplyTextureDeviceProtection(ID3D11Device* device, ID3D11Multithread* gate = null)
     {
-        if (this.interfaceManager.IsCurrentThreadInPresent)
-            action();
-        else
-            await this.interfaceManager.RunBeforeImGuiRender(action);
+        if (this.interfaceManager.Backend is not Dx11Win32Backend backend ||
+            (backend.Device != device && !backend.UsesMultithreadGuard(gate)))
+            return null;
+
+        backend.ApplyMultithreadProtection();
+        return backend;
     }
 
-    /// <summary>Runs the function inline for the presentation owner, otherwise queues it before rendering.</summary>
-    /// <typeparam name="T">The type of the return value.</typeparam>
-    /// <param name="func">The function to run.</param>
-    /// <returns>The return value from the function.</returns>
-    private async Task<T> RunDuringPresent<T>(Func<T> func)
+    private Task<IDalamudTextureWrap> LoadStreamAsync(
+        Stream stream,
+        bool leaveOpen,
+        Func<CancellationToken, Task<IDalamudTextureWrap>> load,
+        CancellationToken cancellationToken)
+    {
+        // The loader owns the stream even on rejection, but shutdown may already have detached it.
+        if (this.dynamicPriorityTextureLoader is { } loader)
+            return loader.LoadAsync(null, load, cancellationToken, leaveOpen ? null : stream);
+
+        if (!leaveOpen)
+            ReleaseConversionInput(stream);
+        return Task.FromException<IDalamudTextureWrap>(new ObjectDisposedException(nameof(TextureManager)));
+    }
+
+    private Task RunDuringPresent(Action action, CancellationToken cancellationToken = default) =>
+        this.RunDuringPresent(() =>
+        {
+            action();
+            return true;
+        }, cancellationToken);
+
+    private async Task<T> RunDuringPresent<T>(Func<T> func, CancellationToken cancellationToken = default)
     {
         if (this.interfaceManager.IsCurrentThreadInPresent)
-            return func();
-        return await this.interfaceManager.RunBeforeImGuiRender(func);
+            return Execute();
+
+        this.CheckRenderDevice();
+        return await this.interfaceManager.RunBeforeImGuiRender(Execute, cancellationToken).ConfigureAwait(false);
+
+        T Execute()
+        {
+            using var operation = this.EnterRenderOperation(cancellationToken);
+            try
+            {
+                return func();
+            }
+            catch (Exception error)
+            {
+                this.CheckDeviceFailure(error);
+                throw;
+            }
+        }
+    }
+
+    // Confirm device loss before subsequent requests in the same frame can start.
+    private void CheckDeviceFailure(Exception error)
+    {
+        if (this.interfaceManager.Backend is Dx11Win32Backend backend)
+            backend.CheckDeviceFailure(error.HResult);
+    }
+
+    /// <summary>Protects active texture work without holding an admission lock across GPU calls.</summary>
+    internal readonly ref struct RenderOperation(TextureManager owner)
+    {
+        /// <summary>Releases the resources for shutdown after the last operation returns.</summary>
+        public void Dispose()
+        {
+            lock (owner.disposeCts)
+            {
+                if (--owner.activeRenderOperations == 0)
+                    owner.renderDrained?.SetResult();
+            }
+        }
     }
 }

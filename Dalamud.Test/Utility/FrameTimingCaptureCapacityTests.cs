@@ -1,9 +1,12 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
+using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Utility.Timing;
 
 using Xunit;
@@ -12,6 +15,9 @@ namespace Dalamud.Test.Utility;
 
 public class FrameTimingCaptureCapacityTests
 {
+    /// <summary>Records for one synthetic update, kernel present and DXGI present with one replay.</summary>
+    internal const int SimpleDxgiRecordsPerCycle = 34;
+
     private const int TicksPerCycle = 1024;
 
     private static readonly FrameTimingCaptureOptions ManualOptions = new(
@@ -74,7 +80,7 @@ public class FrameTimingCaptureCapacityTests
         Assert.Equal(FrameTimingCaptureStopReason.Deadline, frozen.StopReason);
         Assert.Equal(status.StartTick, frozen.Summary.RetainedFromTick);
         Assert.Equal(deadline, frozen.Summary.CutoffTick);
-        Assert.Equal(cycles * FrameTimingCaptureLimits.SimpleDxgiRecordsPerCycle, frozen.Summary.Records.Count);
+        Assert.Equal(cycles * SimpleDxgiRecordsPerCycle, frozen.Summary.Records.Count);
         Assert.True(frozen.Summary.CoverageComplete);
         Assert.Empty(frozen.Recovery.Operations);
         Assert.Equal(recorder.GetCaptureCapacity(options.Duration, cyclesPerSecond), frozen.Summary.Capacity);
@@ -82,6 +88,68 @@ public class FrameTimingCaptureCapacityTests
         Assert.All(frozen.Summary.Cadence.Where(series => series.Source is FrameTimingSource.FrameworkUpdate or
                           FrameTimingSource.KernelPresent or FrameTimingSource.DxgiPresent),
                    series => Assert.Equal(cycles - 1, series.Intervals.Length));
+    }
+
+    [Theory]
+    [InlineData(60, false)]
+    [InlineData(120, true)]
+    public async Task GameFallbackWithObservationAndFrameworkReacquisitionStopsAtDeadlineOrCapacity(int seconds, bool reachesCapacity)
+    {
+        const int cyclesPerSecond = 144;
+        var cycles = seconds * cyclesPerSecond;
+        var clock = new CycleClock(cyclesPerSecond);
+        var recorder = new FrameTimingRecorder(capacity: 32, captureClock: clock);
+        var options = ManualOptions with { Duration = TimeSpan.FromSeconds(seconds) };
+        var events = new ReShadeEventAdmission(ReShadeHandlingMode.Default);
+        for (var strike = 1; strike <= 2; strike++)
+        {
+            // Qualify, then miss a selected delivery. Two strikes keep observation on the game route.
+            Assert.False(events.BeginFrame(1, 1));
+            events.Publish();
+            events.ExecuteCommandList(2);
+            events.Present(2, 3, 1, true);
+            events.RuntimeEvent(4, 2, 1);
+            events.EndFrame(true);
+            Assert.True(events.BeginFrame(1, 1));
+            events.Publish();
+            Assert.Equal(strike, events.EndFrame(true).Strike);
+        }
+
+        recorder.SetRoute(new(SwapChainOrder.ReShadeAboveNvPresent, PresentationRoute.Game, RouteReason.Disabled, 2));
+        Assert.True(recorder.SetEnabled(true));
+        Assert.True(recorder.TryStartCapture(options, out var error), error);
+        var status = Assert.IsType<FrameTimingCaptureStatus>(recorder.CaptureStatus);
+        for (var cycle = 0; cycle < cycles; cycle++)
+        {
+            clock.SetTimestamp(status.StartTick + (cycle * TicksPerCycle));
+            RecordCycle(recorder, events);
+        }
+
+        clock.SetTimestamp(status.DeadlineTick!.Value);
+        recorder.StopCapture();
+        var frozen = await WaitForFrozenAsync(recorder);
+        if (reachesCapacity)
+        {
+            Assert.Equal(FrameTimingCaptureStopReason.Capacity, frozen.StopReason);
+            Assert.Equal(FrameTimingCaptureLimits.MaximumRecords, frozen.Summary.Records.Count);
+            Assert.True(frozen.Summary.CutoffTick < status.DeadlineTick.Value);
+            return;
+        }
+
+        Assert.Equal(FrameTimingCaptureStopReason.Deadline, frozen.StopReason);
+        Assert.Equal(39 * cycles, frozen.Summary.Records.Count);
+        Assert.Equal(cycles * FrameTimingCaptureLimits.PlanningRecordsPerCycle, frozen.Summary.Capacity);
+        Assert.True(frozen.Summary.Capacity > frozen.Summary.Records.Count);
+        Assert.True(frozen.Summary.CoverageComplete);
+        Assert.Empty(frozen.Recovery.Operations);
+        var range = FrameTimingRange.Create(frozen.Summary, status.StartTick, status.DeadlineTick.Value, cyclesPerSecond, null, TestContext.Current.CancellationToken);
+        Assert.Equal(cycles, range.Presentation.Deliveries);
+        Assert.Equal(cycles, range.Presentation.Admissions);
+        Assert.Equal((RouteReason.Disabled, cycles), Assert.Single(range.Presentation.Fallbacks));
+        Assert.Equal(cycles, frozen.Summary.Records.Count(static r => r.Role == FrameTimingRole.Observation && r.Kind == FrameTimingRecordKind.Cadence));
+        Assert.Equal(cycles, frozen.Summary.Records.Count(static r => r.Role == FrameTimingRole.Correlation && r.Kind == FrameTimingRecordKind.Cadence));
+        Assert.All(frozen.Summary.Records.Where(static r => r.Span == FrameTimingSpan.CaptureReplayEntry),
+                   static r => Assert.Equal(FrameTimingSource.GameOverlay, r.Source));
     }
 
     [Fact]
@@ -114,6 +182,47 @@ public class FrameTimingCaptureCapacityTests
         }
     }
 
+    [Theory]
+    [InlineData((int)FrameTimingSource.GameOverlay)]
+    [InlineData((int)FrameTimingSource.ReShadePresent)]
+    [InlineData((int)FrameTimingSource.ReShadeLatePresent)]
+    [InlineData((int)FrameTimingSource.None)]
+    public async Task InspectionKeepsRendererAttributionWhenNoParentRowWasCaptured(int source)
+    {
+        var recorder = new FrameTimingRecorder(capacity: 32, captureCapacity: 32, captureClock: new AdvancingClock());
+        var directory = Directory.CreateTempSubdirectory("dalamud-frame-attribution-");
+        try
+        {
+            Assert.True(recorder.SetEnabled(true));
+            var expected = (FrameTimingSource)source;
+            var parent = expected == FrameTimingSource.None
+                             ? default
+                             : recorder.Begin(expected, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Draw);
+            Assert.True(recorder.TryStartCapture(ManualOptions, out var error), error);
+            FrameTimingActiveCapture.Replay entry;
+            using (var observation = recorder.BeginCapturePoint())
+                entry = observation.RecordReplay(default, observation.SampleReplayEntryTick(), parent);
+            Assert.True(recorder.StopCapture());
+            entry.CompleteIndependent(FrameTimingOutcome.Completed);
+            parent.End();
+
+            var frozen = await WaitForFrozenAsync(recorder);
+            Assert.Equal(FrameTimingSpan.CaptureReplayEntry, Assert.Single(frozen.Summary.Records).Span);
+            var path = Path.Combine(directory.FullName, "shared.frametime");
+            FrameTimingCaptureFile.Write(path, frozen, sanitize: true);
+            var inspected = FrameTimingCaptureComparison.Inspect(path, TestContext.Current.CancellationToken);
+            Assert.Null(inspected.Metadata.Details);
+            var operation = Assert.Single(inspected.Metadata.Recovery.Operations);
+            Assert.Equal(expected, operation.Source);
+            Assert.Equal(expected != FrameTimingSource.None, operation.ParentOperationId.HasValue);
+        }
+        finally
+        {
+            recorder.Shutdown();
+            directory.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void FrozenBlocksShareOnlyTheDetachedCaptureArray()
     {
@@ -126,7 +235,8 @@ public class FrameTimingCaptureCapacityTests
         records[0] = Entry(1, 2);
         Assert.Equal(1, copied.Records[0].StartTick);
         var owned = (FrameTimingRecord[])records.Clone();
-        var frozen = FrameTimingCaptureSummary.CreateOwned(1, 1, 10, 1000, owned.Length, 0, 0, true, owned);
+        var frozen = FrameTimingCaptureSummary.CreateOwned(
+            1, 1, 10, 1000, owned.Length, 0, 0, true, owned, cancellationToken: TestContext.Current.CancellationToken);
         Assert.Equal(3, frozen.Records.Blocks.Length);
         Assert.True(frozen.Records.Blocks[0].Equals((ReadOnlyMemory<FrameTimingRecord>)owned.AsMemory(0, 512)));
         Assert.True(frozen.Records.Blocks[2].Equals((ReadOnlyMemory<FrameTimingRecord>)owned.AsMemory(1024, 1)));
@@ -143,12 +253,14 @@ public class FrameTimingCaptureCapacityTests
     [Fact]
     public void TimedSizingKeepsShortCapturesSmallAndDoesNotIncreaseWithoutBound()
     {
+        // Avoid adding a second memory cost per slot on top of the new route evidence.
+        Assert.True(Unsafe.SizeOf<FrameTimingRecord>() <= 144);
         var recorder = new FrameTimingRecorder();
         Assert.Equal(FrameTimingCaptureLimits.DefaultRecords, recorder.GetCaptureCapacity(null));
         Assert.Equal(FrameTimingCaptureLimits.DefaultRecords, recorder.GetCaptureCapacity(null, expectedCyclesPerSecond: 240));
         Assert.Equal(FrameTimingCaptureLimits.DefaultRecords, recorder.GetCaptureCapacity(TimeSpan.FromSeconds(5)));
-        Assert.Equal(311_040, recorder.GetCaptureCapacity(TimeSpan.FromSeconds(60)));
-        Assert.Equal(518_400, recorder.GetCaptureCapacity(TimeSpan.FromSeconds(60), expectedCyclesPerSecond: 240));
+        Assert.Equal(362_880, recorder.GetCaptureCapacity(TimeSpan.FromSeconds(60)));
+        Assert.Equal(604_800, recorder.GetCaptureCapacity(TimeSpan.FromSeconds(60), expectedCyclesPerSecond: 240));
         Assert.Equal(FrameTimingCaptureLimits.MaximumRecords, recorder.GetCaptureCapacity(TimeSpan.FromDays(1)));
         Assert.Equal(8, new FrameTimingRecorder(captureCapacity: 8).GetCaptureCapacity(TimeSpan.FromMinutes(5)));
     }
@@ -226,7 +338,7 @@ public class FrameTimingCaptureCapacityTests
             Assert.Equal(finalized, elapsed.EndTick);
             if (capturing)
             {
-                var frozen = await capture.FinalizeAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                var frozen = await capture.FinalizeAsync().WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
                 Assert.True(frozen.Summary.CoverageComplete);
                 Assert.Equal(elapsed, Assert.Single(frozen.Summary.Records));
             }
@@ -285,7 +397,7 @@ public class FrameTimingCaptureCapacityTests
             Assert.True(last.Add(Entry(2, lastTick)));
 
             // Freeze at the accepted capacity stop before the final writer scope disposes.
-            var frozen = await capture.FinalizeAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            var frozen = await capture.FinalizeAsync().WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
             Assert.Equal(FrameTimingCaptureStopReason.Capacity, frozen.StopReason);
             Assert.Equal(lastTick + 1, frozen.Summary.CutoffTick);
             Assert.Equal(0, frozen.Summary.DroppedRecords);
@@ -343,12 +455,12 @@ public class FrameTimingCaptureCapacityTests
 
         try
         {
-            await published.Task.WaitAsync(timeout);
+            await published.Task.WaitAsync(timeout, TestContext.Current.CancellationToken);
             Assert.False(finalizing.IsCompleted);
             clock.SetTimestamp(1199);
             var manualAccepted = capture.RequestStop(clock.GetTimestamp(), FrameTimingCaptureStopReason.Manual);
 
-            var frozen = await finalizing.WaitAsync(timeout);
+            var frozen = await finalizing.WaitAsync(timeout, TestContext.Current.CancellationToken);
             Assert.Equal(FrameTimingCaptureStopReason.Capacity, frozen.StopReason);
             Assert.Equal(1061, frozen.Summary.CutoffTick);
             Assert.Equal(2, frozen.Summary.Records.Count);
@@ -361,7 +473,7 @@ public class FrameTimingCaptureCapacityTests
         finally
         {
             resume.Set();
-            await publisher.WaitAsync(timeout);
+            await publisher.WaitAsync(timeout, CancellationToken.None);
         }
     }
 
@@ -406,7 +518,7 @@ public class FrameTimingCaptureCapacityTests
             clock.SetTimestamp(deadline + 20);
             Assert.True(last.Add(Entry(1, deadline - 1)));
 
-            var frozen = await capture.FinalizeAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            var frozen = await capture.FinalizeAsync().WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
             Assert.Equal(FrameTimingCaptureStopReason.Deadline, frozen.StopReason);
             Assert.Equal(deadline, frozen.Summary.CutoffTick);
             Assert.Equal(deadline - 1, Assert.Single(frozen.Summary.Records).EndTick);
@@ -444,10 +556,11 @@ public class FrameTimingCaptureCapacityTests
     private static FrameTimingRecord Entry(long id, long tick) =>
         new(id, tick, tick, 1, FrameTimingSource.DxgiPresent, FrameTimingSpan.OverlayCallback, FrameTimingRecordKind.Cadence);
 
-    private static void RecordSimpleDxgiCycle(FrameTimingRecorder recorder)
+    private static void RecordSimpleDxgiCycle(FrameTimingRecorder recorder) => RecordCycle(recorder, null);
+
+    private static void RecordCycle(FrameTimingRecorder recorder, ReShadeEventAdmission? events)
     {
-        // Mirror the ordinary completed update, kernel/Step, and DXGI/replay probe boundaries. Omit
-        // optional reacquisition, secondary viewports, and one-off capture qualification signals.
+        // Preserve the original 34-row DXGI baseline and exercise the busiest game fallback separately.
         var update = recorder.Begin(FrameTimingSource.FrameworkUpdate, FrameTimingSpan.FrameworkUpdate, out _);
         update.Begin(FrameTimingSpan.FrameworkManagedTick).End();
         update.Begin(FrameTimingSpan.FrameworkGuard).End();
@@ -456,6 +569,7 @@ public class FrameTimingCaptureCapacityTests
 
         var kernel = recorder.Begin(FrameTimingSource.KernelPresent, FrameTimingSpan.KernelPresent, out _);
         kernel.Begin(FrameTimingSpan.KernelStepAdmission).End();
+        events?.BeginFrame(1, 1);
         var step = kernel.Begin(FrameTimingSpan.Step);
         step.Begin(FrameTimingSpan.UiBuild).End();
         var finalized = step.Begin(FrameTimingSpan.UiFinalize).End();
@@ -468,15 +582,17 @@ public class FrameTimingCaptureCapacityTests
         var snapshot = step.CreateSnapshot(finalized);
         step.RecordPublication(snapshot);
         step.End();
-        kernel.Begin(FrameTimingSpan.KernelNativePresent).End();
-        kernel.End();
-
-        var overlay = recorder.Begin(FrameTimingSource.DxgiPresent, FrameTimingSpan.OverlayCallback, out _);
+        var overlay = recorder.Begin(
+            events == null ? FrameTimingSource.DxgiPresent : FrameTimingSource.GameOverlay, FrameTimingSpan.OverlayCallback,
+            out _, events == null ? FrameTimingRole.Unknown : FrameTimingRole.Draw);
+        if (events != null)
+            overlay.RecordPoint(FrameTimingSpan.MainDelivery, FrameTimingTarget.Display);
         var admission = overlay.Begin(FrameTimingSpan.MainAdmission);
-        overlay.Begin(FrameTimingSpan.MainFrameworkGuard).End();
+        if (events == null)
+            overlay.Begin(FrameTimingSpan.MainFrameworkGuard).End();
         overlay.Begin(FrameTimingSpan.MainRenderGuard).End();
         admission.End();
-        overlay.RecordPoint(FrameTimingSpan.MainReadyAttempt);
+        overlay.RecordPoint(FrameTimingSpan.MainReadyAttempt, FrameTimingTarget.Display);
         overlay.Begin(FrameTimingSpan.MainPreQueue).End();
         var render = overlay.Begin(FrameTimingSpan.MainRender);
         render.Begin(FrameTimingSpan.ReplayDeviceGuard).End();
@@ -493,8 +609,34 @@ public class FrameTimingCaptureCapacityTests
         render.Begin(FrameTimingSpan.MainReplay).EndReplay(entry, snapshot, entryTick, FrameTimingOutcome.Completed);
         render.End();
         overlay.Begin(FrameTimingSpan.MainPostQueue).End();
-        overlay.Begin(FrameTimingSpan.DxgiNativePresent).End();
-        overlay.End();
+        if (events == null)
+            overlay.Begin(FrameTimingSpan.DxgiNativePresent).End();
+        overlay.End(target: FrameTimingTarget.Display);
+
+        var native = kernel.Begin(FrameTimingSpan.KernelNativePresent);
+        if (events != null)
+        {
+            events.Publish();
+            events.ExecuteCommandList(2);
+            events.ExecuteCommandList(2);
+            var present = recorder.Begin(FrameTimingSource.ReShadePresent, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Correlation);
+            events.Present(2, 3, 1, true);
+            present.End(FrameTimingOutcome.Skipped, FrameTimingTarget.Display);
+            var late = recorder.Begin(FrameTimingSource.ReShadeLatePresent, FrameTimingSpan.OverlayCallback, out _, FrameTimingRole.Observation);
+            events.RuntimeEvent(4, 2, 1);
+            if (events.Deliveries == 1)
+                late.RecordPoint(FrameTimingSpan.MainDelivery, FrameTimingTarget.Display);
+            late.End(FrameTimingOutcome.Skipped, FrameTimingTarget.Display);
+        }
+
+        native.End();
+        if (events != null)
+        {
+            kernel.Begin(FrameTimingSpan.FrameworkReacquisition).End();
+            events.EndFrame(true);
+        }
+
+        kernel.End();
     }
 
     private static async Task<FrameTimingFrozenCapture> WaitForFrozenAsync(FrameTimingRecorder recorder)

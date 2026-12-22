@@ -16,17 +16,38 @@ public sealed class FrameTimingDetailFileTests : IDisposable
     private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("dalamud-timing-detail-");
 
     [Fact]
+    public void RecordCopiesAndStandardFilesOmitLocalCallbackEvidence()
+    {
+        var capture = Capture([Parent(), Child()]) with
+        {
+            SlowCallbacks = new(
+                [new(30, 0, 30, 0, 1010, 1500, new("LocalOnly", 177), 2, CallbackPhase.OpenMain, DetailResult.Failed)],
+                1, 0, 0),
+        };
+        var copy = capture with { };
+        Assert.Null(copy.SlowCallbacks);
+        Assert.Same(capture.Details, copy.Details);
+        Assert.Same(capture.Summary, copy.Summary);
+        var path = this.Write(capture);
+        Assert.Equal(File.ReadAllBytes(this.Write(copy)), File.ReadAllBytes(path));
+        Assert.Null(FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken).Capture.SlowCallbacks);
+        Assert.NotNull(capture.SlowCallbacks);
+    }
+
+    [Fact]
     public void BlocksRetainCrossingParentsAndOwnerGenerationsWithinTheOriginalImportLimit()
     {
         // A partial block follows a full one. The open parent began in the lead-in and
         // follows its children in file order, as can happen after ring wraparound.
         var records = Enumerable.Range(2, 512).Select(i => Child() with { Id = i, Owner = 1 + (i % 2) }).Append(Parent()).ToImmutableArray();
-        var capture = Capture(records);
+        var label = new string('☃', DetailOwner.MaxLabelLength);
+        var fixture = Capture(records);
+        var capture = fixture with { Details = fixture.Details! with { Owners = [new(label, 1), new(label, long.MaxValue)] } };
         var path = this.Write(capture);
         var document = FrameTimingCaptureFile.Read(path, TestContext.Current.CancellationToken);
         var actual = Assert.IsType<FrameTimingDetails>(document.Capture.Details);
         var expected = capture.Details!;
-        Assert.Equal(5, document.CollectorVersion);
+        Assert.Equal(7, document.CollectorVersion);
         Assert.False(document.HasReducedCollectorValidation);
         Assert.Equal(capture.Options, document.Capture.Options);
         Assert.Equal<DetailOwner>(expected.Owners, actual.Owners);
@@ -41,13 +62,14 @@ public sealed class FrameTimingDetailFileTests : IDisposable
 
         var lines = File.ReadAllLines(path);
         var fullBlockBytes = Encoding.UTF8.GetByteCount(lines[^2]) + 2;
-        Assert.Equal(62812, fullBlockBytes);
+        Assert.Equal(63492, fullBlockBytes);
         Assert.All(lines, line => Assert.InRange(line.Length, 1, 64 * 1024));
-        const long maximumSummaryBytes = 403L * 1024 * 1024;
         var maximumBlocks = (DetailBuffer.Capacity + 511) / 512;
-        // Even if every code unit in the owner label is JSON-escaped, one owner fits in 1 KiB.
-        var maximumBytes = maximumSummaryBytes + (maximumBlocks * fullBlockBytes) + (DetailBuffer.MaxOwners * 1024L);
-        Assert.InRange(maximumBytes, 1, FrameTimingCaptureFile.MaximumFileBytes);
+        // Check the contributor allowance used by AggregateLimitAllowsMaximumWriterOutput
+        // with every UTF-16 code unit in the last owner label escaped by the JSON writer.
+        var maximumOwnerBytes = Encoding.UTF8.GetByteCount(lines[^3]) + 2L;
+        var maximumBytes = (maximumBlocks * fullBlockBytes) + (DetailBuffer.MaxOwners * maximumOwnerBytes);
+        Assert.InRange(maximumBytes, 1, 79L * 1024 * 1024);
     }
 
     [Fact]
@@ -60,7 +82,7 @@ public sealed class FrameTimingDetailFileTests : IDisposable
         var capture = new FrameTimingFrozenCapture(
             fixture.Options with { Details = default }, fixture.StopReason, summary, fixture.ArmedTick, [], true);
         var lines = File.ReadAllLines(this.Write(capture));
-        lines[1] = lines[1].Replace("\"collectorVersion\":5", "\"collectorVersion\":4", StringComparison.Ordinal);
+        lines[1] = lines[1].Replace("\"collectorVersion\":7", "\"collectorVersion\":4", StringComparison.Ordinal);
         var document = Read(lines);
         Assert.Equal(4, document.CollectorVersion);
         Assert.False(document.HasReducedCollectorValidation);
@@ -99,7 +121,7 @@ public sealed class FrameTimingDetailFileTests : IDisposable
         Assert.Throws<InvalidDataException>(() => Read([.. lines, lines[^1]]));
         Assert.Throws<InvalidDataException>(() => Read([.. lines[..^1], lines[^1][..^4]]));
         Assert.Throws<InvalidDataException>(() => Read([.. lines[..^1], lines[^1].Insert(1, "?").Remove(2, 1)]));
-        lines[1] = lines[1].Replace("\"collectorVersion\":5", "\"collectorVersion\":4", StringComparison.Ordinal);
+        lines[1] = lines[1].Replace("\"collectorVersion\":7", "\"collectorVersion\":4", StringComparison.Ordinal);
         Assert.Throws<InvalidDataException>(() => Read(lines));
     }
 

@@ -33,6 +33,9 @@ internal enum RendererDeviceCheck
 
     /// <summary>After a graphics operation or native Present reported failure.</summary>
     FailureCheck,
+
+    /// <summary>On the next game call without an observed display result, before target acquisition and Step.</summary>
+    BeforeStep,
 }
 
 /// <summary>A revocable device generation shared by all of its submissions, including a blocked issue or poll.</summary>
@@ -59,8 +62,9 @@ internal sealed class FrameTimingGpuGeneration
 /// </summary>
 internal sealed class FrameTimingGpuBuffer(long sessionId, TimeProvider clock)
 {
+    private static readonly int CheckCount = Enum.GetValues<RendererDeviceCheck>().Length;
     private static long nextSubmission;
-    private readonly long[] healthyTicks = new long[(int)RendererDeviceCheck.FailureCheck + 1];
+    private readonly long[] healthyTicks = new long[CheckCount];
     private Entry[]? entries = new Entry[FrameTimingGpu.Capacity];
     private long deadline = long.MaxValue;
     private int count;

@@ -86,7 +86,7 @@ internal unsafe class AtkArrayDataBrowserWidget : IDataWindowWidget
                     if (!stringArrayData->StringArray[rowIndex].HasValue)
                         continue;
 
-                    if (new ReadOnlySeStringSpan(stringArrayData->StringArray[rowIndex].Value).ExtractText().Contains(this.searchTerm, StringComparison.InvariantCultureIgnoreCase))
+                    if (new ReadOnlySeStringSpan(stringArrayData->StringArray[rowIndex].Value).ToString().Contains(this.searchTerm, StringComparison.InvariantCultureIgnoreCase))
                         rowsFound++;
                 }
 
@@ -296,7 +296,7 @@ internal unsafe class AtkArrayDataBrowserWidget : IDataWindowWidget
                 if (isNull)
                     continue;
 
-                if (!new ReadOnlySeStringSpan(array->StringArray[i].Value).ExtractText().Contains(this.searchTerm, StringComparison.InvariantCultureIgnoreCase))
+                if (!new ReadOnlySeStringSpan(array->StringArray[i].Value).ToString().Contains(this.searchTerm, StringComparison.InvariantCultureIgnoreCase))
                     continue;
             }
 

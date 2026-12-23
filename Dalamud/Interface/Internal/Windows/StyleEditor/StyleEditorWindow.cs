@@ -609,7 +609,7 @@ public class StyleEditorWindow : Window
                     Loc.Localize("StyleEditorAddCurrentCharacter", "Add current character: {0}"),
                     player.CharacterName)))
             {
-                var serverName = player.HomeWorld.Value.Name.ExtractText();
+                var serverName = player.HomeWorld.Value.Name.ToString();
                 config.CharacterStyleAssignments.Add(new CharacterStyleAssignment(player.CharacterName, player.ContentId, serverName));
                 config.QueueSave();
             }

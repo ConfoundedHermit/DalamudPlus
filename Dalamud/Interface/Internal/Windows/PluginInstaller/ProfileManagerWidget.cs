@@ -553,7 +553,7 @@ internal class ProfileManagerWidget
                 using var disabled = ImRaii.Disabled(model.EnabledCharacters.Any(x => x.ContentId == player.ContentId));
                 if (ImGuiComponents.IconButtonWithText(FontAwesomeIcon.Plus, $"Add current character: {player.CharacterName}"))
                 {
-                    var serverName = player.HomeWorld.Value.Name.ExtractText();
+                    var serverName = player.HomeWorld.Value.Name.ToString();
                     model.EnabledCharacters.Add(new ProfileModelV1.ProfileModelV1Character(player.CharacterName, player.ContentId, serverName));
                     Service<DalamudConfiguration>.Get().QueueSave();
 

@@ -136,13 +136,13 @@ public class MapLinkPayload : Payload
     /// Gets the region name for this map link. This corresponds to the upper zone name found in the actual in-game map UI. eg, "La Noscea".
     /// </summary>
     [JsonIgnore]
-    public string PlaceNameRegion => this.TerritoryType.Value.PlaceNameRegion.Value.Name.ExtractText();
+    public string PlaceNameRegion => this.TerritoryType.Value.PlaceNameRegion.Value.Name.ToString();
 
     /// <summary>
     /// Gets the place name for this map link. This corresponds to the lower zone name found in the actual in-game map UI. eg, "Limsa Lominsa Upper Decks".
     /// </summary>
     [JsonIgnore]
-    public string PlaceName => this.TerritoryType.Value.PlaceName.Value.Name.ExtractText();
+    public string PlaceName => this.TerritoryType.Value.PlaceName.Value.Name.ToString();
 
     /// <summary>
     /// Gets the data string for this map link, for use by internal game functions that take a string variant and not a binary payload.

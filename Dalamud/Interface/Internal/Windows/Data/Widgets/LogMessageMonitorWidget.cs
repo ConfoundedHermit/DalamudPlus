@@ -77,7 +77,7 @@ internal class LogMessageMonitorWidget : IDataWindowWidget
 
         this.DrawFilterInput();
 
-        ImGuiTable.DrawTable(string.Empty, this.messages.Where(m => this.filterRegex == null || this.filterRegex.IsMatch(m.Formatted.ExtractText())), this.DrawNetworkPacket, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp, "LogMessageId", "Source", "Target", "Parameters", "Formatted");
+        ImGuiTable.DrawTable(string.Empty, this.messages.Where(m => this.filterRegex == null || this.filterRegex.IsMatch(m.Formatted.ToString())), this.DrawNetworkPacket, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp, "LogMessageId", "Source", "Target", "Parameters", "Formatted");
     }
 
     private void DrawNetworkPacket(LogMessageData data)
@@ -135,7 +135,7 @@ internal class LogMessageMonitorWidget : IDataWindowWidget
         for (var i = 0; i < message.ParameterCount; i++)
         {
             if (message.TryGetStringParameter(i, out var str))
-                writer.WriteStringValue(str.ExtractText());
+                writer.WriteStringValue(str.ToString());
             else if (message.TryGetIntParameter(i, out var num))
                 writer.WriteNumberValue(num);
             else

@@ -110,6 +110,6 @@ public class PlayerPayload : Payload
             return;
 
         this.serverId = worldId;
-        this.playerName = characterName.ExtractText();
+        this.playerName = characterName.ToString();
     }
 }

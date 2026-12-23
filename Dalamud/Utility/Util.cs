@@ -663,7 +663,7 @@ public static partial class Util
         var names = data.GetExcelSheet<BNpcName>(ClientLanguage.English)!;
         var rng = new Random();
 
-        return names.GetRowAt(rng.Next(0, names.Count - 1)).Singular.ExtractText();
+        return names.GetRowAt(rng.Next(0, names.Count - 1)).Singular.ToString();
     }
 
     /// <summary>

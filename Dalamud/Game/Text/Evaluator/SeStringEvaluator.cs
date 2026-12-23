@@ -182,7 +182,7 @@ internal class SeStringEvaluator : IServiceType, ISeStringEvaluator
         this.actStrCache.GetOrAdd(
             new(actionKind, id, language ?? this.GetEffectiveClientLanguage()),
             static (key, t) => t.EvaluateFromAddon(2026, [key.Kind.GetActStrId(key.Id)], key.Language)
-                                .ExtractText()
+                                .ToString()
                                 .StripSoftHyphen(),
             this);
 
@@ -191,7 +191,7 @@ internal class SeStringEvaluator : IServiceType, ISeStringEvaluator
         this.objStrCache.GetOrAdd(
             new(objectKind, id, language ?? this.GetEffectiveClientLanguage()),
             static (key, t) => t.EvaluateFromAddon(2025, [key.Kind.GetObjStrId(key.Id)], key.Language)
-                                .ExtractText()
+                                .ToString()
                                 .StripSoftHyphen(),
             this);
 
@@ -731,7 +731,7 @@ internal class SeStringEvaluator : IServiceType, ISeStringEvaluator
         if (enu.MoveNext())
             this.TryResolveUInt(in context, enu.Current, out eColParamValue);
 
-        var resolvedSheetName = this.Evaluate(eSheetNameStr, context.LocalParameters, context.Language).ExtractText();
+        var resolvedSheetName = this.Evaluate(eSheetNameStr, context.LocalParameters, context.Language).ToString();
         var originalRowIdValue = eRowIdValue;
         var flags = this.sheetRedirectResolver.Resolve(ref resolvedSheetName, ref eRowIdValue, ref eColIndexValue);
 
@@ -770,7 +770,7 @@ internal class SeStringEvaluator : IServiceType, ISeStringEvaluator
         if (!enu.MoveNext() || !this.TryResolveUInt(in context, enu.Current, out var eColIndexValue))
             return false;
 
-        var secondaryRowId = this.GetSubrowSheetIntValue(context.Language, eSheetNameStr.ExtractText(), eRowIdValue, (ushort)eSubrowIdValue, eColIndexValue);
+        var secondaryRowId = this.GetSubrowSheetIntValue(context.Language, eSheetNameStr.ToString(), eRowIdValue, (ushort)eSubrowIdValue, eColIndexValue);
         if (secondaryRowId == -1)
             return false;
 
@@ -780,11 +780,11 @@ internal class SeStringEvaluator : IServiceType, ISeStringEvaluator
         if (!enu.MoveNext() || !this.TryResolveUInt(in context, enu.Current, out var secondaryColIndex))
             return false;
 
-        var text = this.FormatSheetValue(context.Language, eSecondarySheetNameStr.ExtractText(), (uint)secondaryRowId, secondaryColIndex, 0);
+        var text = this.FormatSheetValue(context.Language, eSecondarySheetNameStr.ToString(), (uint)secondaryRowId, secondaryColIndex, 0);
         if (text.IsEmpty)
             return false;
 
-        this.CreateSheetLink(context, eSecondarySheetNameStr.ExtractText(), text, eRowIdValue, eSubrowIdValue);
+        this.CreateSheetLink(context, eSecondarySheetNameStr.ToString(), text, eRowIdValue, eSubrowIdValue);
 
         return true;
     }
@@ -1080,11 +1080,11 @@ internal class SeStringEvaluator : IServiceType, ISeStringEvaluator
         if (!this.ResolveStringExpression(headContext, eText))
             return false;
 
-        var separator = eSeparatorVal.ExtractText();
+        var separator = eSeparatorVal.ToString();
         if (separator.Length < 1)
             return false;
 
-        var splitted = rssb.Builder.ToReadOnlySeString().ExtractText().Split(separator[0]);
+        var splitted = rssb.Builder.ToReadOnlySeString().ToString().Split(separator[0]);
         if (eIndexVal <= splitted.Length)
         {
             context.Builder.Append(splitted[eIndexVal - 1]);
@@ -1172,7 +1172,7 @@ internal class SeStringEvaluator : IServiceType, ISeStringEvaluator
         if (!enu.MoveNext() || !enu.Current.TryGetString(out var playerName))
             return false;
 
-        if (UIGlobals.IsValidPlayerCharacterName(playerName.ExtractText()))
+        if (UIGlobals.IsValidPlayerCharacterName(playerName.ToString()))
         {
             var flags = 0u;
             if (InfoModule.Instance()->IsInCrossWorldDuty())
@@ -1360,7 +1360,7 @@ internal class SeStringEvaluator : IServiceType, ISeStringEvaluator
             return false;
 
         // formats it through vsprintf using "%s"??
-        context.Builder.Append(text.ExtractText());
+        context.Builder.Append(text.ToString());
 
         return true;
     }
@@ -1542,7 +1542,7 @@ internal class SeStringEvaluator : IServiceType, ISeStringEvaluator
                                   : this.Evaluate(
                                       groupRow.LookupTable.AsSpan(),
                                       context.LocalParameters,
-                                      context.Language)).ExtractText();
+                                      context.Language)).ToString();
 
         // Completion sheet
         if (lookupTable.Equals("@"))
@@ -1719,7 +1719,7 @@ internal class SeStringEvaluator : IServiceType, ISeStringEvaluator
         if (!enu.MoveNext() || !enu.Current.TryGetString(out var eSheetNameStr))
             return false;
 
-        var sheetName = this.Evaluate(eSheetNameStr, context.LocalParameters, context.Language).ExtractText();
+        var sheetName = this.Evaluate(eSheetNameStr, context.LocalParameters, context.Language).ToString();
 
         if (!enu.MoveNext() || !this.TryResolveInt(in context, enu.Current, out var eArticleTypeVal))
             return false;

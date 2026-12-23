@@ -76,7 +76,7 @@ public class DalamudLinkPayload : Payload
             if (!commandIdExpression.TryGetUInt(out var commandId))
                 return;
 
-            this.Plugin = pluginString.ExtractText();
+            this.Plugin = pluginString.ToString();
             this.CommandId = commandId;
         }
         else
@@ -96,7 +96,7 @@ public class DalamudLinkPayload : Payload
             string[] extraData;
             try
             {
-                extraData = JsonConvert.DeserializeObject<string[]>(compositeString.ExtractText());
+                extraData = JsonConvert.DeserializeObject<string[]>(compositeString.ToString());
             }
             catch
             {

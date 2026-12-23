@@ -116,8 +116,8 @@ internal class ChatSelfTestStep : ISelfTestStep
         if (message.LogMessageId == 533 && message.TryGetStringParameter(0, out var value))
         {
             this.hasSeenActionMessage = true;
-            this.actionUser = message.SourceEntity?.Name.ExtractText() ?? "<incorrect>";
-            this.actionName = value.ExtractText();
+            this.actionUser = message.SourceEntity?.Name.ToString() ?? "<incorrect>";
+            this.actionName = value.ToString();
         }
     }
 }

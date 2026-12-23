@@ -198,7 +198,7 @@ public class SeString
         if (displayName.IsEmpty)
             throw new Exception("Invalid item ID specified, could not determine item name.");
 
-        var copyName = ItemUtil.GetItemName(rawId, false).ExtractText();
+        var copyName = ItemUtil.GetItemName(rawId, false).ToString();
         var textColor = ItemUtil.GetItemRarityColorType(rawId);
         var textEdgeColor = textColor + 1u;
 
@@ -226,7 +226,7 @@ public class SeString
     /// <returns>An SeString containing all the payloads necessary to display an item link in the chat log.</returns>
     public static SeString CreateItemLink(Item item, bool isHq, string? displayNameOverride = null)
     {
-        return CreateItemLink(item.RowId, isHq, displayNameOverride ?? item.Name.ExtractText());
+        return CreateItemLink(item.RowId, isHq, displayNameOverride ?? item.Name.ToString());
     }
 
     /// <summary>
@@ -327,7 +327,7 @@ public class SeString
         var mapSheet = data.GetExcelSheet<Map>();
 
         var matches = data.GetExcelSheet<PlaceName>()
-                          .Where(row => row.Name.ExtractText().Equals(placeName, StringComparison.InvariantCultureIgnoreCase));
+                          .Where(row => row.Name.ToString().Equals(placeName, StringComparison.InvariantCultureIgnoreCase));
 
         foreach (var place in matches)
         {

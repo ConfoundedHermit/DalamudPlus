@@ -49,12 +49,12 @@ public static class Utf8StringExtensions
     }
 
     /// <summary>
-    /// Extract text from this Utf8String following <see cref="ReadOnlySeStringSpan.ExtractText()"/>'s rules.
+    /// Extract text from this Utf8String following <see cref="ReadOnlySeStringSpan.ToString()"/>'s rules.
     /// </summary>
     /// <param name="str">The Utf8String to process.</param>
     /// <returns>Extracted text.</returns>
     public static string ExtractText(this Utf8String str)
     {
-        return str.AsReadOnlySeStringSpan().ExtractText();
+        return str.AsReadOnlySeStringSpan().ToString();
     }
 }

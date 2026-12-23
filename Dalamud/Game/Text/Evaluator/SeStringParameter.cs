@@ -54,7 +54,7 @@ public readonly struct SeStringParameter
     public uint UIntValue =>
         !this.IsString
             ? this.num
-            : uint.TryParse(this.str.ExtractText(), out var value) ? value : 0;
+            : uint.TryParse(this.str.ToString(), out var value) ? value : 0;
 
     /// <summary>
     /// Gets a string value.

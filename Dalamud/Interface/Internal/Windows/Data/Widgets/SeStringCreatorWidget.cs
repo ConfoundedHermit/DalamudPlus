@@ -848,7 +848,7 @@ internal class SeStringCreatorWidget : IDataWindowWidget
         {
             if (this.localParameters[i].IsString)
             {
-                var str = this.localParameters[i].StringValue.ExtractText();
+                var str = this.localParameters[i].StringValue.ToString();
                 if (ImGui.InputText($"lstr({i + 1})", ref str, 255))
                 {
                     this.localParameters[i] = new(str);
@@ -1065,34 +1065,34 @@ internal class SeStringCreatorWidget : IDataWindowWidget
                 {
                     case LinkMacroPayloadType.Item when dataManager.GetExcelSheet<Item>(this.language).TryGetRow(u32, out var itemRow):
                         ImGui.SameLine();
-                        ImGui.Text(itemRow.Name.ExtractText());
+                        ImGui.Text(itemRow.Name.ToString());
                         break;
 
                     case LinkMacroPayloadType.Quest when dataManager.GetExcelSheet<Quest>(this.language).TryGetRow(u32, out var questRow):
                         ImGui.SameLine();
-                        ImGui.Text(questRow.Name.ExtractText());
+                        ImGui.Text(questRow.Name.ToString());
                         break;
 
                     case LinkMacroPayloadType.Achievement when dataManager.GetExcelSheet<Achievement>(this.language).TryGetRow(u32, out var achievementRow):
                         ImGui.SameLine();
-                        ImGui.Text(achievementRow.Name.ExtractText());
+                        ImGui.Text(achievementRow.Name.ToString());
                         break;
 
                     case LinkMacroPayloadType.HowTo when dataManager.GetExcelSheet<HowTo>(this.language).TryGetRow(u32, out var howToRow):
                         ImGui.SameLine();
-                        ImGui.Text(howToRow.Name.ExtractText());
+                        ImGui.Text(howToRow.Name.ToString());
                         break;
 
                     case LinkMacroPayloadType.Status when dataManager.GetExcelSheet<Status>(this.language).TryGetRow(u32, out var statusRow):
                         ImGui.SameLine();
-                        ImGui.Text(statusRow.Name.ExtractText());
+                        ImGui.Text(statusRow.Name.ToString());
                         break;
 
                     case LinkMacroPayloadType.AkatsukiNote when
                         dataManager.GetSubrowExcelSheet<AkatsukiNote>(this.language).TryGetSubrow(u32, 0, out var akatsukiNoteRow) &&
                         akatsukiNoteRow.ListName.ValueNullable is { } akatsukiNoteStringRow:
                         ImGui.SameLine();
-                        ImGui.Text(akatsukiNoteStringRow.Text.ExtractText());
+                        ImGui.Text(akatsukiNoteStringRow.Text.ToString());
                         break;
 
                     case LinkMacroPayloadType.WKSPioneeringTrail when
@@ -1136,7 +1136,7 @@ internal class SeStringCreatorWidget : IDataWindowWidget
                 return;
             }
 
-            ImGui.Text($"?x{exprType:X02}");
+            ImGui.Text($"?x{exprType:X}");
             return;
         }
 
@@ -1229,11 +1229,11 @@ internal class SeStringCreatorWidget : IDataWindowWidget
                 if (parameters.ContainsKey(index))
                     return;
 
-                if (expressionType == (int)ExpressionType.LocalNumber)
+                if (expressionType == ExpressionType.LocalNumber)
                 {
                     parameters[index] = new SeStringParameter(0);
                 }
-                else if (expressionType == (int)ExpressionType.LocalString)
+                else if (expressionType == ExpressionType.LocalString)
                 {
                     parameters[index] = new SeStringParameter(string.Empty);
                 }

@@ -155,7 +155,7 @@ internal class NounProcessorWidget : IDataWindowWidget
                         ArticleType = (int)articleType,
                         GrammaticalCase = grammaticalCase,
                     };
-                    var output = nounProcessor.ProcessNoun(nounParams).ExtractText().Replace("\"", "\\\"");
+                    var output = nounProcessor.ProcessNoun(nounParams).ToString().Replace("\"", "\\\"");
                     var caseParam = language == ClientLanguage.German ? $"(int)GermanCases.{GermanCases[grammaticalCase + 1]}" : "1";
                     sb.AppendLine($"new(nameof(LSheets.{sheetType.Name}), {this.rowId}, ClientLanguage.{language}, {this.amount}, (int){articleTypeEnumType.Name}.{Enum.GetName(articleTypeEnumType, articleType)}, {caseParam}, \"{output}\"),");
                 }
@@ -195,7 +195,7 @@ internal class NounProcessorWidget : IDataWindowWidget
                         ArticleType = (int)articleType,
                         GrammaticalCase = currentCase,
                     };
-                    ImGui.Text(nounProcessor.ProcessNoun(nounParams).ExtractText());
+                    ImGui.Text(nounProcessor.ProcessNoun(nounParams).ToString());
                 }
                 catch (Exception ex)
                 {

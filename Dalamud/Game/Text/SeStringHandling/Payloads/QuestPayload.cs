@@ -48,7 +48,7 @@ public class QuestPayload : Payload
     /// <inheritdoc />
     public override string ToString()
     {
-        return $"{this.Type} - QuestId: {this.questId}, Name: {this.Quest.ValueNullable?.Name.ExtractText() ?? "QUEST NOT FOUND"}";
+        return $"{this.Type} - QuestId: {this.questId}, Name: {this.Quest.ValueNullable?.Name.ToString() ?? "QUEST NOT FOUND"}";
     }
 
     /// <inheritdoc/>

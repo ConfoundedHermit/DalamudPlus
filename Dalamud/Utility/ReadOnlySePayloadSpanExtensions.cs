@@ -159,7 +159,7 @@ public static class ReadOnlySePayloadSpanExtensions
         string[] extraData;
         try
         {
-            extraData = JsonConvert.DeserializeObject<string[]>(compositeString.ExtractText());
+            extraData = JsonConvert.DeserializeObject<string[]>(compositeString.ToString());
         }
         catch
         {

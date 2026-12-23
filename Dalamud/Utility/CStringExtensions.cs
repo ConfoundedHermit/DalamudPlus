@@ -49,13 +49,13 @@ public static class CStringExtensions
     }
 
     /// <summary>
-    /// Extract text from this CStringPointer following <see cref="ReadOnlySeStringSpan.ExtractText()"/>'s rules. Only
+    /// Extract text from this CStringPointer following <see cref="ReadOnlySeStringSpan.ToString()"/>'s rules. Only
     /// useful for SeStrings.
     /// </summary>
     /// <param name="ptr">The CStringPointer to process.</param>
     /// <returns>Extracted text.</returns>
     public static string ExtractText(this CStringPointer ptr)
     {
-        return ptr.AsReadOnlySeStringSpan().ExtractText();
+        return ptr.AsReadOnlySeStringSpan().ToString();
     }
 }

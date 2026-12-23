@@ -150,7 +150,7 @@ internal class InventoryWidget : IDataWindowWidget
             ImGui.TableNextColumn(); // Item
             if (item.ItemId != 0 && item.Quantity != 0)
             {
-                var itemName = ItemUtil.GetItemName(item.ItemId).ExtractText();
+                var itemName = ItemUtil.GetItemName(item.ItemId).ToString();
                 var iconId = this.GetItemIconId(item.ItemId);
 
                 if (this.textureManager.Shared.TryGetFromGameIcon(new GameIconLookup(iconId, item.IsHq), out var tex) && tex.TryGetWrap(out var texture, out _))
@@ -313,7 +313,7 @@ internal class InventoryWidget : IDataWindowWidget
     private string GetStainName(uint stainId)
     {
         return this.dataManager.Excel.GetSheet<Stain>().TryGetRow(stainId, out var stainRow)
-            ? StripSoftHypen(stainRow.Name.ExtractText())
+            ? StripSoftHypen(stainRow.Name.ToString())
             : $"Stain#{stainId}";
     }
 

@@ -289,15 +289,18 @@ internal unsafe partial class NativeAddon
         {
             this.OnHide(addon);
 
-            var dalamudConfig = Service<DalamudConfiguration>.Get();
-
-            dalamudConfig.AddonConfigEntries[this.InternalName] = new AddonConfig
+            // Overlays always use the screen bounds and never restore window settings.
+            if (!this.IsOverlayAddon)
             {
-                Position = new Vector2(this.InternalAddon->X, this.InternalAddon->Y),
-                Scale = this.InternalAddon->Scale / AtkUnitBase.GetGlobalUIScale(),
-            };
+                var dalamudConfig = Service<DalamudConfiguration>.Get();
+                dalamudConfig.AddonConfigEntries[this.InternalName] = new AddonConfig
+                {
+                    Position = new Vector2(this.InternalAddon->X, this.InternalAddon->Y),
+                    Scale = this.InternalAddon->Scale / AtkUnitBase.GetGlobalUIScale(),
+                };
 
-            dalamudConfig.QueueSave();
+                dalamudConfig.QueueSave();
+            }
         }
         catch (Exception e)
         {

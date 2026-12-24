@@ -2,6 +2,7 @@
 using System.Linq;
 using System.Runtime.InteropServices;
 
+using Dalamud.Game;
 using Dalamud.Logging.Internal;
 using Dalamud.NativeUi.Extensions;
 using Dalamud.Utility;
@@ -42,8 +43,22 @@ internal abstract unsafe partial class NodeBase : IDisposable
     /// </summary>
     ~NodeBase()
     {
-        this.Log.Warning("Finalizer has disposed node {nodeType}, node was allocated but not attached to native.", this.GetType());
-        this.Dispose(false);
+        // A failed constructor can leave the node without a callable destructor.
+        if (this.originalVirtualTable is null || this.modifiedVirtualTable is null || this.ResNode is null)
+            return;
+
+        this.Log.Warning("Node {nodeType} was collected without being disposed.", this.GetType());
+
+        // Keep a single service snapshot across teardown. RunOnFrameworkThread can run inline after shutdown.
+        var frameworkTask = Service<Framework>.GetAsync();
+        if (frameworkTask.IsCompletedSuccessfully && frameworkTask.Result is { IsFrameworkUnloading: false } framework)
+        {
+            _ = framework.Run(() =>
+            {
+                if (!framework.IsFrameworkUnloading && !ServiceManager.UnloadCancellationToken.IsCancellationRequested)
+                    this.Dispose();
+            });
+        }
     }
 
     /// <summary>
@@ -126,9 +141,6 @@ internal abstract unsafe partial class NodeBase : IDisposable
 
             this.DetachNode();
 
-            this.Timeline?.Dispose();
-            this.ResNode->Timeline = null;
-
             this.Dispose(false);
             GC.SuppressFinalize(this);
         }
@@ -148,6 +160,14 @@ internal abstract unsafe partial class NodeBase : IDisposable
     /// </param>
     protected virtual void Dispose(bool isNativeDestructor)
     {
+        // The game destroys overlay roots directly, bypassing public Dispose().
+        if (this.Timeline is { } timeline)
+        {
+            this.ResNode->Timeline = null;
+            this.Timeline = null;
+            timeline.Dispose();
+        }
+
         // Dispose of managed resources that must be disposed regardless of how dispose is invoked
         this.DisposeEvents();
     }

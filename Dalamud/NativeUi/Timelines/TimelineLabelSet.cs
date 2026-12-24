@@ -65,6 +65,11 @@ internal unsafe class TimelineLabelSet : IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
+        if (this.InternalLabelSet is null) return;
+
+        if (this.InternalLabelSet->LabelKeyGroup.KeyFrames is not null)
+            IMemorySpace.Free(this.InternalLabelSet->LabelKeyGroup.KeyFrames);
+
         IMemorySpace.Free(this.InternalLabelSet);
         this.InternalLabelSet = null;
     }

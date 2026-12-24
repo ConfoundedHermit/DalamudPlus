@@ -1,13 +1,12 @@
 ﻿using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 
 using Dalamud.Game.Addon.Lifecycle;
 using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
-using Dalamud.Hooking;
 using Dalamud.IoC;
 using Dalamud.IoC.Internal;
 using Dalamud.Logging.Internal;
-using Dalamud.NativeUi.BaseTypes.Addon;
 using Dalamud.Plugin.Services;
 using Dalamud.Utility;
 
@@ -20,7 +19,7 @@ namespace Dalamud.Game.NativeUi;
 /// Service api implementation providing devs with access to managing native ui elements in overlay addons.
 /// </summary>
 [ServiceManager.EarlyLoadedService]
-internal sealed unsafe class NativeOverlay : IInternalDisposableService, INativeOverlayProvider
+internal sealed unsafe class NativeOverlay : IInternalAsyncDisposableService, INativeOverlayProvider
 {
     // Need to know this before the game creates RaptureAtkUnitManager, so hardcoded here.
     // TODO: Maybe CS could expose the length of fixed size arrays ahead of time
@@ -34,88 +33,99 @@ internal sealed unsafe class NativeOverlay : IInternalDisposableService, INative
     [ServiceManager.ServiceDependency]
     private readonly Framework frameworkService = Service<Framework>.Get();
 
+    [ServiceManager.ServiceDependency]
+    private readonly ClientState.ClientState clientState = Service<ClientState.ClientState>.Get();
+
     private readonly Dictionary<int, OverlayAddon> overlayAddons = [];
 
-    private readonly AddonLifecycleEventListener? addonNameplateSetupListener;
-    private readonly AddonLifecycleEventListener? addonNameplateFinalizeListener;
+    private readonly AddonLifecycleEventListener addonNameplateSetupListener;
+    private readonly AddonLifecycleEventListener addonNameplateFinalizeListener;
 
-    private readonly Hook<AtkUnitBase.Delegates.FireCallback>? fireCallbackHook;
+    private bool disposed;
 
     [ServiceManager.ServiceConstructor]
     private NativeOverlay()
     {
-        this.fireCallbackHook = Hook<AtkUnitBase.Delegates.FireCallback>.FromAddress(AtkUnitBase.Addresses.FireCallback.Value, this.OnFireCallback);
-        // this.fireCallbackHook.Enable(); // Disabled for now, this will need to be enabled if dalamud creates any normal Native UI windows (non-overlay).
-
         this.AllocateAddons();
-
         this.addonNameplateSetupListener = new AddonLifecycleEventListener(AddonEvent.PostSetup, "NamePlate", this.OnNameplateSetup);
         this.addonNameplateFinalizeListener = new AddonLifecycleEventListener(AddonEvent.PreFinalize, "NamePlate", this.OnNameplateFinalize);
 
-        this.addonLifecycle.RegisterListener(this.addonNameplateSetupListener);
-        this.addonLifecycle.RegisterListener(this.addonNameplateFinalizeListener);
-
-        // If dalamud is injected after login, open overlays asap.
-        var unitManager = RaptureAtkUnitManager.Instance();
-        if (unitManager is not null)
-        {
-            if (unitManager->GetAddonByName("NamePlate") is not null)
-            {
-                Service<Framework>.Get().RunOnFrameworkThread(this.OpenAllOverlays);
-            }
-        }
+        this.frameworkService.RunOnFrameworkThread(this.Initialize);
     }
 
     /// <inheritdoc/>
-    void IInternalDisposableService.DisposeService()
+    Task IInternalAsyncDisposableService.DisposeServiceAsync()
     {
-        this.fireCallbackHook?.Dispose();
-
-        this.addonLifecycle.UnregisterListener(this.addonNameplateSetupListener);
-        this.addonLifecycle.UnregisterListener(this.addonNameplateFinalizeListener);
-
-        this.frameworkService.RunOnFrameworkThread(() =>
+        return this.frameworkService.RunOnFrameworkThread(() =>
         {
-            foreach (var (_, addon) in this.overlayAddons)
-            {
+            this.disposed = true;
+            this.clientState.Logout -= this.OnLateInjectionLogout;
+            this.addonLifecycle.UnregisterListener(this.addonNameplateSetupListener);
+            this.addonLifecycle.UnregisterListener(this.addonNameplateFinalizeListener);
+
+            foreach (var addon in this.overlayAddons.Values)
                 addon.Dispose();
-            }
         });
     }
 
     /// <inheritdoc/>
     public void AddNode(IOverlayNode node, int depthLayer)
-    {
-        AssertValidDepthLayer(depthLayer);
-
-        if (node.GetAsAtkResNode() is null) return;
-
-        ThreadSafety.AssertMainThread();
-
-        if (this.overlayAddons.TryGetValue(depthLayer, out var addon))
-        {
-            addon.AttachNode(node);
-        }
-    }
+        => this.AddNode(node, depthLayer, this);
 
     /// <inheritdoc/>
     public void RemoveNode(IOverlayNode node, int depthLayer)
+        => this.RemoveNode(node, depthLayer, this);
+
+    /// <summary>Reserves a node on one layer before invoking any attachment callbacks.</summary>
+    /// <param name="node">Node to attach.</param>
+    /// <param name="depthLayer">Target layer.</param>
+    /// <param name="owner">Service that owns the registration.</param>
+    internal void AddNode(IOverlayNode node, int depthLayer, INativeOverlayProvider owner)
     {
         AssertValidDepthLayer(depthLayer);
-
         ThreadSafety.AssertMainThread();
+        ObjectDisposedException.ThrowIf(this.disposed, this);
 
-        if (this.overlayAddons.TryGetValue(depthLayer, out var addon))
+        var address = node.NodePointer;
+        if (address == 0) return;
+
+        foreach (var addon in this.overlayAddons.Values)
         {
-            addon.DetachNode(node);
+            if (addon.ContainsNode(node, address))
+            {
+                Log.Warning("Attempted to register an overlay node more than once: {Name}", node.GetType().Name);
+                return;
+            }
         }
+
+        this.overlayAddons[depthLayer].AttachNode(node, address, owner);
+    }
+
+    /// <summary>Removes a registration belonging to the requesting service.</summary>
+    /// <param name="node">Node to detach.</param>
+    /// <param name="depthLayer">Registered layer.</param>
+    /// <param name="owner">Service that owns the registration.</param>
+    internal void RemoveNode(IOverlayNode node, int depthLayer, INativeOverlayProvider owner)
+    {
+        AssertValidDepthLayer(depthLayer);
+        ThreadSafety.AssertMainThread();
+        this.overlayAddons[depthLayer].DetachNode(node, owner);
+    }
+
+    /// <summary>Detaches all nodes owned by a plugin being unloaded.</summary>
+    /// <param name="owner">Service being disposed.</param>
+    internal void RemoveNodes(INativeOverlayProvider owner)
+    {
+        ThreadSafety.AssertMainThread();
+        foreach (var addon in this.overlayAddons.Values)
+            addon.DetachNodes(owner);
     }
 
     /// <summary>
     /// Throws if the provided depth layer is invalid.
     /// </summary>
     /// <param name="depthLayer">The depth layer to check.</param>
-    internal static void AssertValidDepthLayer(int depthLayer)
+    private static void AssertValidDepthLayer(int depthLayer)
     {
         if (depthLayer is < 0 or >= DepthLayerCount)
         {
@@ -123,13 +133,37 @@ internal sealed unsafe class NativeOverlay : IInternalDisposableService, INative
         }
     }
 
+    private void Initialize()
+    {
+        if (this.disposed) return;
+
+        this.addonLifecycle.RegisterListener(this.addonNameplateSetupListener);
+        this.addonLifecycle.RegisterListener(this.addonNameplateFinalizeListener);
+
+        // A NamePlate that predates injection may have no lifecycle wrapper for PreFinalize.
+        var unitManager = RaptureAtkUnitManager.Instance();
+        var nameplate = unitManager is null ? null : unitManager->GetAddonByName("NamePlate");
+        if (nameplate is not null && nameplate->IsReady)
+        {
+            this.clientState.Logout += this.OnLateInjectionLogout;
+            this.OpenAllOverlays();
+        }
+    }
+
+    private void OnLateInjectionLogout(int type, int code)
+        => this.CloseAllOverlays();
+
     private void OnNameplateSetup(AddonEvent type, AddonArgs args)
     {
         this.OpenAllOverlays();
     }
 
     private void OnNameplateFinalize(AddonEvent type, AddonArgs args)
+        => this.CloseAllOverlays();
+
+    private void CloseAllOverlays()
     {
+        this.clientState.Logout -= this.OnLateInjectionLogout;
         foreach (var (_, addon) in this.overlayAddons)
         {
             addon.Close();
@@ -161,30 +195,6 @@ internal sealed unsafe class NativeOverlay : IInternalDisposableService, INative
             addon.Open();
         }
     }
-
-    // This hook is invoked when the user presses ESC with no windows focused, normally this would cause any open AtkUnitBase's to be closed
-    // But this doesn't get forwarded to custom addons, so we have to do it here. Devs can use RespectCloseAll to disable this behavior,
-    // However this should generally be discouraged, unless the dev has a good reason to ignore the standard close behavior.
-    private bool OnFireCallback(AtkUnitBase* thisPtr, uint valueCount, AtkValue* values, bool close)
-    {
-        try
-        {
-            foreach (var addon in NativeAddon.CreatedAddons)
-            {
-                if (addon == thisPtr && close && addon is { RespectCloseAll: true, IsOverlayAddon: false })
-                {
-                    addon.Close();
-                    return true;
-                }
-            }
-        }
-        catch (Exception e)
-        {
-            Log.Error(e, "Exception handling OnFireCallback.");
-        }
-
-        return this.fireCallbackHook!.Original(thisPtr, valueCount, values, close);
-    }
 }
 
 /// <summary>
@@ -195,7 +205,7 @@ internal sealed unsafe class NativeOverlay : IInternalDisposableService, INative
 #pragma warning disable SA1015
 [ResolveVia<INativeOverlayProvider>]
 #pragma warning restore SA1015
-internal class NativeOverlayPluginScoped : IInternalDisposableService, INativeOverlayProvider
+internal class NativeOverlayPluginScoped : IInternalAsyncDisposableService, INativeOverlayProvider
 {
     [ServiceManager.ServiceDependency]
     private readonly NativeOverlay nativeOverlayService = Service<NativeOverlay>.Get();
@@ -203,47 +213,26 @@ internal class NativeOverlayPluginScoped : IInternalDisposableService, INativeOv
     [ServiceManager.ServiceDependency]
     private readonly Framework frameworkService = Service<Framework>.Get();
 
-    private readonly Dictionary<int, List<IOverlayNode>> attachedNodes = [];
+    private bool disposed;
 
     /// <inheritdoc/>
-    void IInternalDisposableService.DisposeService()
+    Task IInternalAsyncDisposableService.DisposeServiceAsync()
     {
-        this.frameworkService.RunOnFrameworkThread(() =>
+        return this.frameworkService.RunOnFrameworkThread(() =>
         {
-            foreach (var (layer, nodeList) in this.attachedNodes)
-            {
-                foreach (var node in nodeList)
-                {
-                    this.nativeOverlayService.RemoveNode(node, layer);
-                }
-            }
-        }).Wait();
+            this.disposed = true;
+            this.nativeOverlayService.RemoveNodes(this);
+        });
     }
 
     /// <inheritdoc/>
     public void AddNode(IOverlayNode node, int depthLayer)
     {
-        NativeOverlay.AssertValidDepthLayer(depthLayer);
-        ThreadSafety.AssertMainThread();
-
-        this.nativeOverlayService.AddNode(node, depthLayer);
-
-        // Probably unnecessary, but IDE complains that attachedNodes is unused if it's not here.
-        this.attachedNodes.TryAdd(depthLayer, []);
-
-        this.attachedNodes[depthLayer].Add(node);
+        ObjectDisposedException.ThrowIf(this.disposed, this);
+        this.nativeOverlayService.AddNode(node, depthLayer, this);
     }
 
     /// <inheritdoc/>
     public void RemoveNode(IOverlayNode node, int depthLayer)
-    {
-        NativeOverlay.AssertValidDepthLayer(depthLayer);
-        ThreadSafety.AssertMainThread();
-
-        if (this.attachedNodes.TryGetValue(depthLayer, out var nodes) && nodes.Contains(node))
-        {
-            this.nativeOverlayService.RemoveNode(node, depthLayer);
-            nodes.Remove(node);
-        }
-    }
+        => this.nativeOverlayService.RemoveNode(node, depthLayer, this);
 }

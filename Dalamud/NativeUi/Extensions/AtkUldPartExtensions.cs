@@ -128,6 +128,7 @@ internal static unsafe class AtkUldPartExtensions
         private string GetLoadedPath()
         {
             if (part.UldAsset is null) return string.Empty;
+            if (part.UldAsset->AtkTexture.TextureType != TextureType.Resource) return string.Empty;
             if (part.UldAsset->AtkTexture.Resource is null) return string.Empty;
             if (part.UldAsset->AtkTexture.Resource->TexFileResourceHandle is null) return string.Empty;
 

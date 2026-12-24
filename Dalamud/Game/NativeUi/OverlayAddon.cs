@@ -1,6 +1,7 @@
 ﻿using System.Collections.Generic;
 
 using Dalamud.NativeUi.BaseTypes.Addon;
+using Dalamud.Plugin.Services;
 
 using FFXIVClientStructs.FFXIV.Component.GUI;
 
@@ -11,8 +12,10 @@ namespace Dalamud.Game.NativeUi;
 /// </summary>
 internal class OverlayAddon : NativeAddon
 {
-    private readonly List<IOverlayNode> attachedNodes = [];
-    private readonly List<IOverlayNode> queuedNodes = [];
+    private readonly List<Registration> nodes = [];
+    private Registration[]? snapshot;
+    private uint nextNodeId = 2; // The root node uses ID 1.
+    private bool ready;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="OverlayAddon"/> class.
@@ -22,68 +25,82 @@ internal class OverlayAddon : NativeAddon
         this.IsOverlayAddon = true;
     }
 
-    /// <summary>
-    /// Attach a node to this overlay addon.
-    /// If the addon isn't ready yet, the nodes will be attached when it is.
-    /// </summary>
-    /// <param name="node">Node to attach.</param>
-    public unsafe void AttachNode(IOverlayNode node)
+    // A callback can remove and free another node. Snapshot registrations only when
+    // membership changes and check their current state before each callback.
+    private Registration[] Snapshot => this.snapshot ??= this.nodes.ToArray();
+
+    /// <summary>Checks both queued and attached registrations.</summary>
+    /// <param name="node">Plugin node.</param>
+    /// <param name="address">Native node address.</param>
+    /// <returns>Whether either identity is registered on this layer.</returns>
+    internal bool ContainsNode(IOverlayNode node, nint address)
     {
-        if (this.queuedNodes.Contains(node) || this.attachedNodes.Contains(node))
+        foreach (var entry in this.nodes)
         {
-            this.Log.Warning("[OverlayAddon] Attempted to attach an already attached node {Name}", node.GetType().Name);
-            return;
+            if (ReferenceEquals(entry.Node, node) || entry.Address == address)
+                return true;
         }
 
-        if (!this.IsOpen)
+        return false;
+    }
+
+    /// <summary>Registers a node and attaches it once the addon has completed setup.</summary>
+    /// <param name="node">Node to attach.</param>
+    /// <param name="address">Native address reserved for this registration.</param>
+    /// <param name="owner">Service that owns the registration.</param>
+    internal void AttachNode(IOverlayNode node, nint address, INativeOverlayProvider owner)
+    {
+        var entry = new Registration(node, address, owner);
+        this.nodes.Add(entry);
+        this.snapshot = null;
+
+        if (this.ready)
         {
-            this.queuedNodes.Add(node);
-            return;
-        }
-
-        if (!this.attachedNodes.Contains(node))
-        {
-            var nodePointer = node.GetAsAtkResNode();
-            if (node.GetAsAtkResNode() is null) return;
-
-            nodePointer->NodeId = (uint)this.attachedNodes.Count + 1;
-
-            node.PerformAttach(this.InternalAddon);
-
-            this.attachedNodes.Add(node);
-
-            this.InternalAddon->UldManager.UpdateDrawNodeList();
-            this.InternalAddon->UpdateCollisionNodeList(false);
+            this.Attach(entry);
+            this.RefreshNodeLists();
         }
     }
 
-    /// <summary>
-    /// Removes the specified node.
-    /// </summary>
-    /// <param name="node">Node to detach.</param>
-    public unsafe void DetachNode(IOverlayNode node)
+    /// <summary>Detaches a node or cancels its queued attachment.</summary>
+    /// <param name="node">Node to remove.</param>
+    /// <param name="owner">Service that owns the registration.</param>
+    internal void DetachNode(IOverlayNode node, INativeOverlayProvider owner)
     {
-        // If this node hasn't been attached yet, remove it from queue.
-        this.queuedNodes.Remove(node);
-
-        // If it has been attached, remove and actually detach it.
-        if (this.attachedNodes.Remove(node))
+        // A value-type implementation is boxed separately for AddNode and RemoveNode.
+        var address = node.NodePointer;
+        foreach (var entry in this.nodes)
         {
-            try
-            {
-                if (node.GetAsAtkResNode() is not null)
-                {
-                    node.PerformDetach(this.InternalAddon);
-                }
-            }
-            catch (Exception e)
-            {
-                this.Log.Error(e, "An exception occurred while detaching {nodeType}", node.GetType().Name);
-            }
+            if (!ReferenceEquals(entry.Owner, owner) || (!ReferenceEquals(entry.Node, node) && entry.Address != address))
+                continue;
 
-            this.InternalAddon->UldManager.UpdateDrawNodeList();
-            this.InternalAddon->UpdateCollisionNodeList(false);
+            // Let explicit removal fail if the plugin could not unlink its node.
+            // The caller must be able to retry before freeing the native memory.
+            var attached = entry.Attached;
+            this.Detach(entry);
+            this.Forget(entry);
+            if (attached)
+                this.RefreshNodeLists();
+            return;
         }
+    }
+
+    /// <summary>Removes one plugin's nodes, isolating failures during unload.</summary>
+    /// <param name="owner">Service being disposed.</param>
+    internal void DetachNodes(INativeOverlayProvider owner)
+    {
+        var changed = false;
+        foreach (var entry in this.Snapshot)
+        {
+            if (!entry.Removed && ReferenceEquals(entry.Owner, owner))
+            {
+                changed |= entry.Attached;
+                this.TryDetach(entry);
+                this.Forget(entry);
+            }
+        }
+
+        if (changed)
+            this.RefreshNodeLists();
     }
 
     /// <inheritdoc/>
@@ -91,23 +108,14 @@ internal class OverlayAddon : NativeAddon
     {
         base.OnSetup(addon, atkValueSpan);
 
-        foreach (var node in this.queuedNodes)
+        this.ready = true;
+        foreach (var entry in this.Snapshot)
         {
-            try
-            {
-                node.PerformAttach(this.InternalAddon);
-                this.attachedNodes.Add(node);
-            }
-            catch (Exception e)
-            {
-                this.Log.Error(e, "An exception occurred while attaching {nodeType}", node.GetType().Name);
-            }
+            if (!entry.Removed && !entry.Attached)
+                this.Attach(entry);
         }
 
-        this.queuedNodes.Clear();
-
-        this.InternalAddon->UldManager.UpdateDrawNodeList();
-        this.InternalAddon->UpdateCollisionNodeList(false);
+        this.RefreshNodeLists();
     }
 
     /// <inheritdoc/>
@@ -115,15 +123,17 @@ internal class OverlayAddon : NativeAddon
     {
         base.OnUpdate(addon);
 
-        foreach (var node in this.attachedNodes)
+        foreach (var entry in this.Snapshot)
         {
+            if (!entry.Attached || entry.DetachFailed) continue;
+
             try
             {
-                node.Update();
+                entry.Node.Update();
             }
             catch (Exception e)
             {
-                this.Log.Error(e, "An exception occurred while updating {nodeType}", node.GetType().Name);
+                this.Log.Error(e, "An exception occurred while updating {nodeType}", entry.Node.GetType().Name);
             }
         }
     }
@@ -131,28 +141,101 @@ internal class OverlayAddon : NativeAddon
     /// <inheritdoc/>
     protected override unsafe void OnFinalize(AtkUnitBase* addon)
     {
-        // Detach nodes before native tries to dispose them!
-        // We will need to re-attach these nodes once the overlay is reopened.
-        foreach (var node in this.attachedNodes)
+        // Keep successful detachments queued for the next setup. The game can
+        // destroy nodes left on the draw list, so never reattach a failed one.
+        this.ready = false;
+        foreach (var entry in this.Snapshot)
         {
-            try
-            {
-                node.PerformDetach(this.InternalAddon);
-                this.queuedNodes.Add(node);
-            }
-            catch (Exception e)
-            {
-                this.Log.Error(e, "An exception occurred while detaching {nodeType}", node.GetType().Name);
-            }
+            if (!this.TryDetach(entry) || entry.DetachFailed)
+                this.Forget(entry);
         }
 
-        this.attachedNodes.Clear();
+        this.RefreshNodeLists();
+        base.OnFinalize(addon);
+    }
 
-        // Update native state to ensure all draw lists have all nodes fully removed
-        // Else the game will call .Destructor(true) on them.
+    private unsafe void Attach(Registration entry)
+    {
+        try
+        {
+            var pointer = entry.Node.GetAsAtkResNode();
+            if (entry.Removed || (nint)pointer != entry.Address)
+            {
+                this.Forget(entry);
+                return;
+            }
+
+            pointer->NodeId = this.nextNodeId++;
+            entry.Attached = true;
+            entry.Node.PerformAttach(this.InternalAddon);
+        }
+        catch (Exception e)
+        {
+            this.Log.Error(e, "An exception occurred while attaching {nodeType}", entry.Node.GetType().Name);
+            if (this.TryDetach(entry))
+                this.Forget(entry);
+        }
+    }
+
+    private unsafe void Detach(Registration entry)
+    {
+        if (!entry.Attached) return;
+
+        entry.Attached = false;
+        try
+        {
+            if (entry.Node.NodePointer == entry.Address)
+                entry.Node.PerformDetach(this.InternalAddon);
+        }
+        catch
+        {
+            entry.Attached = !entry.Removed;
+            entry.DetachFailed = true;
+            throw;
+        }
+    }
+
+    private bool TryDetach(Registration entry)
+    {
+        try
+        {
+            this.Detach(entry);
+            return true;
+        }
+        catch (Exception e)
+        {
+            this.Log.Error(e, "An exception occurred while detaching {nodeType}", entry.Node.GetType().Name);
+            return false;
+        }
+    }
+
+    private void Forget(Registration entry)
+    {
+        entry.Removed = true;
+        entry.Attached = false;
+        this.nodes.Remove(entry);
+        this.snapshot = null;
+    }
+
+    private unsafe void RefreshNodeLists()
+    {
+        if (this.InternalAddon is null) return;
         this.InternalAddon->UldManager.UpdateDrawNodeList();
         this.InternalAddon->UpdateCollisionNodeList(false);
+    }
 
-        base.OnFinalize(addon);
+    private sealed class Registration(IOverlayNode node, nint address, INativeOverlayProvider owner)
+    {
+        public IOverlayNode Node { get; } = node;
+
+        public nint Address { get; } = address;
+
+        public INativeOverlayProvider Owner { get; } = owner;
+
+        public bool Attached { get; set; }
+
+        public bool DetachFailed { get; set; }
+
+        public bool Removed { get; set; }
     }
 }

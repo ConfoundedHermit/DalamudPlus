@@ -49,6 +49,7 @@ jobs:
       - name: Build Dalamud
         run: |
           dotnet build Dalamud/Dalamud.csproj -c $env:CONFIGURATION -tl:off "/clp:NoSummary;ForceNoAlign"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet build Dalamud.Injector/Dalamud.Injector.csproj -c $env:CONFIGURATION -tl:off "/clp:NoSummary;ForceNoAlign"
       - name: Prepare native crash diagnostics
         run: |
@@ -122,10 +123,26 @@ jobs:
 
         $retcode = 0
 
+        $REFERENCE_PACKS = "Microsoft.NETCore.App.Ref","Microsoft.WindowsDesktop.App.Ref"
+
+        $references = foreach ($pack in $REFERENCE_PACKS) {
+            $path = Resolve-Path "${env:DOTNET_ROOT}\packs\${pack}\10.*\ref\net10.0" -ErrorAction SilentlyContinue | Select-Object -Last 1
+
+            if (-not $path) {
+                Write-Host "::error::${pack} not found, bump SDK version"
+                exit 1
+            }
+
+            $path.Path
+        }
+
+        $leftReferences = (@("left") + $references) -join ","
+        $rightReferences = (@("right") + $references) -join ","
+
         foreach ($file in $FILES_TO_VALIDATE) {
             $testout = ""
             Write-Output "::group::=== API COMPATIBILITY CHECK: ${file} ==="
-            apicompat -l "left\${file}" -r "right\${file}" --noWarn "CP0006" | Tee-Object -Variable testout
+            apicompat -l "left\${file}" -r "right\${file}" --lref $leftReferences --rref $rightReferences --noWarn "CP0006" | Tee-Object -Variable testout
             Write-Output "::endgroup::"
             if ($testout -ne "APICompat ran successfully without finding any breaking changes.") {
                 Write-Output "::error::${file} did not pass. Please review it for problems."

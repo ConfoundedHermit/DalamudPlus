@@ -49,6 +49,7 @@ jobs:
       - name: Build Dalamud
         run: |
           dotnet build Dalamud/Dalamud.csproj -c $env:CONFIGURATION -tl:off "/clp:NoSummary;ForceNoAlign"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet build Dalamud.Injector/Dalamud.Injector.csproj -c $env:CONFIGURATION -tl:off "/clp:NoSummary;ForceNoAlign"
       - name: Prepare native crash diagnostics
         run: |

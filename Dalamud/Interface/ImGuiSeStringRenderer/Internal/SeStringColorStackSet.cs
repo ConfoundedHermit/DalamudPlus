@@ -146,7 +146,7 @@ internal sealed class SeStringColorStackSet
 
         // Color payloads have BGRA values as its parameter. ImGui expects RGBA values.
         // Opacity component is ignored.
-        if (expr.TryGetPlaceholderExpression(out var p) && p == ExpressionType.StackColor)
+        if (expr.TryGetPlaceholderExpression(out var p) && p == (int)ExpressionType.StackColor)
         {
             // First item in the stack is the color we started to draw with.
             if (rgbaStack.Count > 1)
@@ -166,7 +166,7 @@ internal sealed class SeStringColorStackSet
         }
 
         if (expr.TryGetParameterExpression(out var et, out var op) &&
-            et == ExpressionType.GlobalNumber &&
+            et == (int)ExpressionType.GlobalNumber &&
             op.TryGetInt(out var i) &&
             RaptureTextModule.Instance() is var rtm &&
             rtm is not null &&

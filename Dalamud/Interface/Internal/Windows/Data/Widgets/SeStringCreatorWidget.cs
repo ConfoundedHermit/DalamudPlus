@@ -1136,7 +1136,7 @@ internal class SeStringCreatorWidget : IDataWindowWidget
                 return;
             }
 
-            ImGui.Text($"?x{exprType:X}");
+            ImGui.Text($"?x{exprType:X02}");
             return;
         }
 
@@ -1229,11 +1229,11 @@ internal class SeStringCreatorWidget : IDataWindowWidget
                 if (parameters.ContainsKey(index))
                     return;
 
-                if (expressionType == ExpressionType.LocalNumber)
+                if (expressionType == (int)ExpressionType.LocalNumber)
                 {
                     parameters[index] = new SeStringParameter(0);
                 }
-                else if (expressionType == ExpressionType.LocalString)
+                else if (expressionType == (int)ExpressionType.LocalString)
                 {
                     parameters[index] = new SeStringParameter(string.Empty);
                 }

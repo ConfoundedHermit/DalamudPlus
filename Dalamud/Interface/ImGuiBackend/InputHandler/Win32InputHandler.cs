@@ -169,7 +169,12 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
     /// <inheritdoc/>
     public void NewFrame(int targetWidth, int targetHeight)
     {
-        this.suspended = false;
+        if (this.suspended)
+        {
+            ViewportHandler.SetWindowsSuspended(false);
+            this.suspended = false;
+        }
+
         var io = ImGui.GetIO();
         var focusedWindow = GetForegroundWindow();
 
@@ -508,13 +513,32 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
             return;
 
         this.suspended = true;
+        var context = ImGui.GetCurrentContext();
         var io = ImGui.GetIO();
+
+        // Cancel the interaction before dropping the button state. Otherwise ImGui can
+        // activate a held button or deliver a drag as if the user released it on resume.
+        if (context.ActiveId != 0 && context.ActiveIdSource == ImGuiInputSource.Mouse)
+            ImGuiP.ClearActiveID();
+        if (context.DragDropActive)
+            ImGuiP.ClearDragDrop();
+
+        // Releases bypass ImGui while suspended. Do not replay a press or warp the cursor on resume.
+        context.InputEventsQueue.Clear();
+        io.ClearInputKeys();
+        io.ClearInputCharacters();
+        io.InputQueueSurrogate = 0;
+        io.MouseDown.Clear();
+        io.MouseDownDuration.Fill(-1f);
+        io.MouseClickedTime.Fill(double.MinValue);
+        io.WantSetMousePos = false;
         io.WantCaptureMouse = io.WantCaptureKeyboard = io.WantTextInput = io.MouseDrawCursor = false;
         if (this.capturedWindow != nint.Zero && GetCapture() == this.capturedWindow)
             ReleaseCapture();
         this.capturedWindow = default;
         this.mouseButtonsDown = 0;
         this.mouseTracked = false;
+        ViewportHandler.SetWindowsSuspended(true);
     }
 
     private void CaptureMouse(HWND window)
@@ -812,6 +836,26 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
             mainViewport.PlatformHandle = this.input.hWnd;
         }
 
+        public static void SetWindowsSuspended(bool suspended)
+        {
+            // A frozen viewport still intercepts clicks. Track visibility on the owned window
+            // so a replacement or a viewport already hidden by the application stays untouched.
+            var viewports = ImGui.GetCurrentContext().Viewports;
+            for (var i = 1; i < viewports.Size; i++)
+            {
+                var data = (ImGuiViewportDataWin32*)viewports[i].ImGuiViewport.PlatformUserData;
+                if (data == null || !data->HwndOwned || data->Hwnd == nint.Zero)
+                    continue;
+                if (suspended ? !IsWindowVisible(data->Hwnd) : !data->HiddenForSuspension)
+                    continue;
+
+                var flags = SWP.SWP_NOMOVE | SWP.SWP_NOSIZE | SWP.SWP_NOZORDER | SWP.SWP_NOACTIVATE |
+                            (suspended ? SWP.SWP_HIDEWINDOW : SWP.SWP_SHOWWINDOW);
+                if (SetWindowPos(data->Hwnd, default, 0, 0, 0, 0, (uint)flags))
+                    data->HiddenForSuspension = suspended;
+            }
+        }
+
         public void Dispose()
         {
             if (this.input is null)
@@ -954,6 +998,7 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
                 Util.Fatal($"CreateWindowExW failed: {GetLastError()}", "ImGui Viewport error");
 
             data->HwndOwned = true;
+            data->HiddenForSuspension = false;
             viewport.PlatformRequestResize = false;
             viewport.PlatformHandle = viewport.PlatformHandleRaw = data->Hwnd;
         }
@@ -1207,6 +1252,7 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
         {
             public HWND Hwnd;
             public bool HwndOwned;
+            public bool HiddenForSuspension;
             public int DwStyle;
             public int DwExStyle;
         }

@@ -561,6 +561,14 @@ internal partial class InterfaceManager : IInternalDisposableService
         return im;
     }
 
+    private static void ResetWindowSystemInput()
+    {
+        WindowSystem.HasAnyWindowSystemFocus = false;
+        WindowSystem.FocusedWindowSystemNamespace = string.Empty;
+        WindowSystem.ShouldInhibitAtkCloseEvents = false;
+        WindowSystem.ShouldInhibitAtkCollisions = false;
+    }
+
     private void OnLogin()
     {
         var player = Service<Game.Player.PlayerState>.GetNullable();
@@ -1392,10 +1400,7 @@ internal partial class InterfaceManager : IInternalDisposableService
         this.LastImGuiIoPtr = ImGui.GetIO();
         this.lastWantCapture = this.LastImGuiIoPtr.WantCaptureMouse;
 
-        WindowSystem.HasAnyWindowSystemFocus = false;
-        WindowSystem.FocusedWindowSystemNamespace = string.Empty;
-        WindowSystem.ShouldInhibitAtkCloseEvents = false;
-        WindowSystem.ShouldInhibitAtkCollisions = false;
+        ResetWindowSystemInput();
 
         if (this.IsDispatchingEvents)
         {

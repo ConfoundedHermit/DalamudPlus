@@ -151,6 +151,7 @@ internal partial class InterfaceManager
 
     private void SuspendGameFrame(Dx11Win32Backend previous)
     {
+        ResetWindowSystemInput();
         this.lastWantCapture = false;
         previous.SuspendGameFrame();
         if (Service<GamepadState>.GetNullable() is { EnableGamepadNav: true } gamepad)

@@ -42,7 +42,7 @@ internal sealed unsafe class GamePresentationBindings
 
         var module = scanner.Module;
         var call = Single(scanner.ScanAllText("E8 ?? ?? ?? ?? C6 46 79 00 EB"), "Present");
-        var marker = Single(scanner.ScanAllText($"48 ?? ?? 45 ?? E4 48 8B 49 {DxgiOffset:X2} 48 85 C9 74 ?? 48 8B 01"), "Resize");
+        var marker = Single(scanner.ScanAllText(ResizeSignature(DxgiOffset)), "Resize");
         using var pe = new PEReader((byte*)scanner.SearchBase, module.ModuleMemorySize, isLoadedImage: true);
         var directory = pe.PEHeaders.PEHeader!.ExceptionTableDirectory;
         var image = new ReadOnlySpan<byte>((void*)scanner.SearchBase, module.ModuleMemorySize);
@@ -50,6 +50,17 @@ internal sealed unsafe class GamePresentationBindings
             module.BaseAddress, image, image.Slice(directory.RelativeVirtualAddress, directory.Size),
             (int)scanner.TextSectionOffset, scanner.TextSectionSize,
             checked((int)(call - module.BaseAddress)), checked((int)(marker - module.BaseAddress)));
+    }
+
+    /// <summary>Builds the resize signature for the current swap chain layout.</summary>
+    /// <param name="offset">Offset of the DXGI pointer in the game swap chain.</param>
+    /// <returns>The signature with a signed byte or a four-byte displacement.</returns>
+    internal static string ResizeSignature(int offset)
+    {
+        var address = offset <= sbyte.MaxValue
+                          ? $"49 {offset:X2}"
+                          : "89 " + BitConverter.ToString(BitConverter.GetBytes(offset)).Replace('-', ' ');
+        return $"48 ?? ?? 45 ?? E4 48 8B {address} 48 85 C9 74 ?? 48 8B 01";
     }
 
     /// <summary>Requires unique binding evidence, including when signature caches are available.</summary>
@@ -109,24 +120,36 @@ internal sealed unsafe class GamePresentationBindings
     private static bool HasSinglePresent(ReadOnlySpan<byte> code)
     {
         // self->DXGISwapChain->Present(interval, 0), using IDXGISwapChain slot 8.
-        // Imports use RIP-relative calls. A second indirect dispatch could present a partial frame.
+        // Imports use RIP-relative calls. Only a verified GetDesc may follow the single Present.
         Instruction chain = default, flags = default, interval = default, table = default;
         var found = false;
+        var blockStart = 0;
         foreach (var instruction in Decoder.Create(64, code.ToArray()))
         {
             if (instruction.IsInvalid)
                 return false;
             if (instruction.FlowControl is FlowControl.IndirectCall or FlowControl.IndirectBranch && !instruction.IsIPRelativeMemoryOperand)
             {
-                if (found || chain.IP < HookPrologue ||
-                    !LoadsPointer(chain, Register.RCX, Register.R15, DxgiOffset) ||
-                    !UsesRegisters(flags, Mnemonic.Xor, Register.R8D, Register.R8D) ||
-                    !UsesRegisters(interval, Mnemonic.Mov, Register.EDX, Register.EDI) ||
-                    !LoadsPointer(table, Register.RAX, Register.RCX, 0) || !CallsSlot(instruction, 8))
+                if (!LoadsPointer(table, Register.RAX, Register.RCX, 0))
                     return false;
+
+                if (found)
+                {
+                    if (!CallsSlot(instruction, 12) || !HasGetDescArguments(code[blockStart..(int)instruction.IP]))
+                        return false;
+                }
+                else if (chain.IP < HookPrologue || !LoadsPointer(chain, Register.RCX, Register.R15, DxgiOffset) ||
+                         !UsesRegisters(flags, Mnemonic.Xor, Register.R8D, Register.R8D) ||
+                         !UsesRegisters(interval, Mnemonic.Mov, Register.EDX, Register.EDI) || !CallsSlot(instruction, 8))
+                {
+                    return false;
+                }
 
                 found = true;
             }
+
+            if (instruction.FlowControl != FlowControl.Next)
+                blockStart = (int)instruction.NextIP;
 
             chain = flags;
             flags = interval;
@@ -135,6 +158,34 @@ internal sealed unsafe class GamePresentationBindings
         }
 
         return found;
+    }
+
+    private static bool HasGetDescArguments(ReadOnlySpan<byte> block)
+    {
+        // The occlusion path queries the same swap chain with a stack-local DXGI_SWAP_CHAIN_DESC.
+        // Independent arithmetic may be interleaved, but a write to either argument invalidates it.
+        var info = new InstructionInfoFactory();
+        var chain = false;
+        var output = false;
+        foreach (var op in Decoder.Create(64, block.ToArray()))
+        {
+            foreach (var use in info.GetInfo(op).GetUsedRegisters())
+            {
+                if (use.Access is OpAccess.Read or OpAccess.CondRead)
+                    continue;
+
+                if (use.Register.GetFullRegister() == Register.RCX)
+                    chain = false;
+                if (use.Register.GetFullRegister() == Register.RDX)
+                    output = false;
+            }
+
+            chain |= LoadsPointer(op, Register.RCX, Register.R15, DxgiOffset);
+            output |= op.Code == Code.Lea_r64_m && op.Op0Register == Register.RDX &&
+                      op.MemoryBase == Register.RSP && op.MemoryIndex == Register.None;
+        }
+
+        return chain && output;
     }
 
     private static bool CoversResize(ReadOnlySpan<byte> code)
@@ -189,23 +240,28 @@ internal sealed unsafe class GamePresentationBindings
             if (address < entry.Start || address >= entry.End)
                 continue;
 
-            // Never enter after the prologue, even if the resize signature is in a chained range.
-            if (entry.Parent(image) is { } parent)
+            // The marker can be in any contiguous fragment. Start at the primary prologue.
+            var first = i;
+            while (functions[first].Parent(image) != null)
             {
-                if (i == 0 || functions[i - 1] != parent || parent.End != entry.Start || parent.Parent(image) != null)
+                if (first == 0 || functions[first - 1].End != functions[first].Start)
                     throw new InvalidOperationException("Unrecognized chained game function.");
-                return parent with { End = entry.End };
+
+                first--;
             }
 
-            // The compiler can also split Present between its entry point and its DXGI call.
-            if (i + 1 < functions.Length)
+            // A fragment may chain to the primary or to any earlier fragment in this function.
+            var end = first + 1;
+            while (end < functions.Length && functions[end].Start == functions[end - 1].End &&
+                   functions[end].Parent(image) is { } parent && functions[first..end].Contains(parent))
             {
-                var next = functions[i + 1];
-                if (next.Start == entry.End && next.Parent(image) == entry)
-                    return entry with { End = next.End };
+                end++;
             }
 
-            return entry;
+            if (end <= i)
+                throw new InvalidOperationException("Unrecognized chained game function.");
+
+            return functions[first] with { End = functions[end - 1].End };
         }
 
         throw new InvalidOperationException("Missing game presentation function boundary.");

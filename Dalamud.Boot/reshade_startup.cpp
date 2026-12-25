@@ -47,12 +47,21 @@ namespace {
         }
     }
 
+    bool has_thread_flags(void* teb, USHORT expected) {
+        constexpr size_t same_teb_flags = 0x17ee;
+        USHORT flags;
+        return teb && ReadProcessMemory(GetCurrentProcess(), static_cast<BYTE*>(teb) + same_teb_flags,
+                                        &flags, sizeof(flags), nullptr) && flags == expected;
+    }
+
     bool exclusive_startup(const reshade::snapshot_api& api, HMODULE ntdll, bool known, const void* entry) {
         HPSS snapshot;
         if (api.capture(GetCurrentProcess(), PSS_CAPTURE_THREADS, 0, &snapshot) != ERROR_SUCCESS)
             return false;
 
-        bool primary = false;
+        constexpr USHORT initial_thread = 0x400, ran_process_init = 0x20, loader_worker = 0x2000;
+        PSS_THREAD_ENTRY primary{};
+        bool workers = false;
         HPSSWALK marker;
         DWORD status = api.create_marker(nullptr, &marker);
         if (status == ERROR_SUCCESS) {
@@ -61,35 +70,31 @@ namespace {
                 if (thread.ProcessId != GetCurrentProcessId() || thread.Flags != PSS_THREAD_FLAGS_NONE)
                     break;
 
-                // Without a known layout, require the executable's initial thread alone.
-                // An ntdll start address cannot distinguish a loader worker from a pool thread.
-                if (!known) {
-                    if (primary || thread.ThreadId != GetCurrentThreadId() || !entry || thread.Win32StartAddress != entry)
+                if (thread.ThreadId == GetCurrentThreadId()) {
+                    if (primary.ThreadId)
                         break;
-                    primary = true;
+                    primary = thread;
                     continue;
                 }
 
-                constexpr size_t same_teb_flags = 0x17ee;
-                constexpr USHORT initial_thread = 0x400, ran_process_init = 0x20, loader_worker = 0x2000;
-                USHORT flags;
-                if (!thread.TebBaseAddress ||
-                    !ReadProcessMemory(GetCurrentProcess(), static_cast<BYTE*>(thread.TebBaseAddress) + same_teb_flags,
-                                       &flags, sizeof(flags), nullptr))
+                // An ntdll start address alone cannot distinguish a loader worker from a pool thread.
+                if (!known || !has_thread_flags(thread.TebBaseAddress, loader_worker) ||
+                    !utils::loaded_module(ntdll).owns_address(thread.Win32StartAddress))
                     break;
 
-                if (thread.ThreadId == GetCurrentThreadId()) {
-                    if (flags != (initial_thread | ran_process_init))
-                        break;
-                    primary = true;
-                } else if (flags != loader_worker || !utils::loaded_module(ntdll).owns_address(thread.Win32StartAddress)) {
-                    break;
-                }
+                workers = true;
             }
             api.free_marker(marker);
         }
         api.release(GetCurrentProcess(), snapshot);
-        return primary && status == ERROR_NO_MORE_ITEMS;
+        if (!primary.ThreadId || status != ERROR_NO_MORE_ITEMS)
+            return false;
+
+        // A complete snapshot of the executable's entry thread alone needs no private TEB layout.
+        if (!workers && entry && primary.Win32StartAddress == entry)
+            return true;
+
+        return known && has_thread_flags(primary.TebBaseAddress, initial_thread | ran_process_init);
     }
 }
 
@@ -124,8 +129,10 @@ const char* reshade::register_at_entrypoint(const char* configuration_path) noex
 
     const bool known = known_layout(ntdll);
     MODULEINFO executable{};
-    if (!known && (!GetModuleInformation(GetCurrentProcess(), g_hGameInstance, &executable, sizeof(executable)) ||
-                   executable.lpBaseOfDll != g_hGameInstance))
+    if (!GetModuleInformation(GetCurrentProcess(), g_hGameInstance, &executable, sizeof(executable)) ||
+        executable.lpBaseOfDll != g_hGameInstance)
+        executable.EntryPoint = nullptr;
+    if (!known && !executable.EntryPoint)
         return unsafe_start;
 
     // Finish discovery, configuration and callback preparation before taking the loader lock.

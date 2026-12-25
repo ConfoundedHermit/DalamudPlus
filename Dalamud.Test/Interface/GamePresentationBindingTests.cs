@@ -15,6 +15,15 @@ public class GamePresentationBindingTests
     private const int Marker = Resize + 0x38;
 
     [Theory]
+    [InlineData(0x7F, "49 7F")]
+    [InlineData(0x80, "89 80 00 00 00")]
+    [InlineData(0x108, "89 08 01 00 00")]
+    public void ResizeSignatureUsesSignedDisplacements(int offset, string address)
+    {
+        Assert.Contains($"48 8B {address} 48 85 C9", GamePresentationBindings.ResizeSignature(offset));
+    }
+
+    [Theory]
     [InlineData("Present")]
     [InlineData("Resize")]
     public void GameBindingsRejectMissingAndAmbiguousMatches(string name)
@@ -118,6 +127,59 @@ public class GamePresentationBindingTests
         Assert.Throws<InvalidOperationException>(() => client.Bind());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PresentCanDispatchInAThirdContiguousRange(bool nested)
+    {
+        var image = CreateImage(0x38);
+        using var client = new Client(image);
+        Assert.True(client.BindThirdRange(nested).HasFullFramePresent());
+    }
+
+    [Fact]
+    public void MonitorTheGetDescPathInAThirdRange()
+    {
+        var image = CreateImage();
+        Convert.FromHexString("498B4F688BDA488D542430C1EB05488B01FF5060").CopyTo(image, Present + 0x80);
+        using var client = new Client(image);
+        var bindings = client.BindThirdRange();
+        Assert.True(bindings.HasFullFramePresent());
+        Marshal.WriteByte(bindings.Present, 0x93, 0x40);
+        Assert.False(bindings.HasFullFramePresent());
+        Assert.Throws<InvalidOperationException>(() => client.BindThirdRange());
+    }
+
+    [Theory]
+    [InlineData("498B4F68488D542430488B01FF5040")] // Second Present.
+    [InlineData("498B4F68488D542430488B01FF5068")] // ResizeBuffers.
+    [InlineData("498B4F60488D542430488B01FF5060")] // Different swap chain field.
+    [InlineData("498B4F68488D5424308BCA488B01FF5060")] // Overwrite ECX.
+    [InlineData("498B4F68488D54243031D2488B01FF5060")] // Overwrite EDX.
+    [InlineData("498B4F68488D542430EB00488B01FF5060")] // Cross a control transfer.
+    public void RejectUnverifiedDispatchInAThirdRange(string operation)
+    {
+        var image = CreateImage();
+        Convert.FromHexString(operation).CopyTo(image, Present + 0x80);
+        using var client = new Client(image);
+        Assert.Throws<InvalidOperationException>(() => client.BindThirdRange());
+    }
+
+    [Fact]
+    public void NestedResizeMarkerRequiresAnUnbrokenChainToThePrimary()
+    {
+        var image = CreateImage();
+        int[] table = [Present, 0xE0, 0x220, Resize, Resize + 0x10, 0x240,
+                       Resize + 0x10, Resize + 0x30, 0x250, Resize + 0x30, 0x1F0, 0x270];
+        image[0x250] = image[0x270] = 0x21;
+        MemoryMarshal.AsBytes(table.AsSpan(3, 3)).CopyTo(image.AsSpan(0x254));
+        MemoryMarshal.AsBytes(table.AsSpan(6, 3)).CopyTo(image.AsSpan(0x274));
+        using var client = new Client(image);
+        Assert.Equal(client.Address + Resize, client.Bind(table).Resize);
+        image[0x27C] ^= 1; // Parent bounds match but its unwind record differs.
+        Assert.Throws<InvalidOperationException>(() => client.Bind(table));
+    }
+
     [Fact]
     public void ResizeSlotBytesInsideAnImmediateAreNotACall()
     {
@@ -172,8 +234,19 @@ public class GamePresentationBindingTests
         {
             int[] present = split ? [Present, Present + 0x30, 0x220, Present + 0x30, 0xE0, 0x200] : [Present, 0xE0, 0x220];
             int[] resize = splitResize ? [Resize, Resize + 0x30, 0x240, Resize + 0x30, 0x1F0, 0x250] : [Resize, 0x1F0, 0x240];
-            int[] table = [.. present, .. resize];
-            return GamePresentationBindings.Bind(this.Address, image, MemoryMarshal.AsBytes(table.AsSpan()), 0, 0x200, Call, Marker);
+            return this.Bind([.. present, .. resize]);
         }
+
+        internal GamePresentationBindings BindThirdRange(bool nested = false)
+        {
+            int[] table = [Present, Present + 0x30, 0x220, Present + 0x30, Present + 0x70, 0x200,
+                           Present + 0x70, 0xE0, 0x270, Resize, 0x1F0, 0x240];
+            image[0x270] = 0x21;
+            MemoryMarshal.AsBytes(table.AsSpan(nested ? 3 : 0, 3)).CopyTo(image.AsSpan(0x274));
+            return this.Bind(table);
+        }
+
+        internal GamePresentationBindings Bind(int[] table) =>
+            GamePresentationBindings.Bind(this.Address, image, MemoryMarshal.AsBytes(table.AsSpan()), 0, 0x200, Call, Marker);
     }
 }

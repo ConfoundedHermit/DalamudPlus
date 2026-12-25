@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
@@ -52,6 +53,7 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
     // Neither the background write nor QueueSave needs the writer lock.
     private readonly Lock writerLock = new();
     private readonly Lock saveQueueLock = new();
+    private readonly Lock dtrVisibilityLock = new();
 
     [JsonIgnore]
     private string? configPath;
@@ -375,7 +377,11 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
     /// <summary>
     /// Gets or sets the list of ignored DTR elements, by title.
     /// </summary>
-    public List<string>? DtrIgnore { get; set; }
+    public List<string>? DtrIgnore
+    {
+        get => Volatile.Read(ref field);
+        set => Volatile.Write(ref field, value);
+    }
 
     /// <summary>
     /// Gets or sets the spacing used for DTR entries.
@@ -456,6 +462,13 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
     /// Gets or sets a list of plugins that have opted into or out of auto-updating.
     /// </summary>
     public List<AutoUpdatePreference> PluginAutoUpdatePreferences { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets the changelogs of installed plugin versions, by WorkingPluginId.
+    /// Used to show the changelog of the current version when an update is available.
+    /// </summary>
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public ConcurrentDictionary<Guid, InstalledPluginChangelog> InstalledPluginChangelogs { get; set; } = new();
 
     /// <summary>
     /// Gets or sets a value indicating whether the FFXIV window should be toggled to immersive mode.
@@ -568,6 +581,16 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
     public BadgeCorner TitleScreenBadgeCorner { get; set; } = BadgeCorner.TopRight;
 
     /// <summary>
+    /// Gets the visibility preview while the user edits the server info bar.
+    /// </summary>
+    [JsonIgnore]
+    internal List<string>? DtrIgnorePreview
+    {
+        get => Volatile.Read(ref field);
+        private set => Volatile.Write(ref field, value);
+    }
+
+    /// <summary>
     /// Load a configuration from the provided path.
     /// </summary>
     /// <param name="path">Path to read from.</param>
@@ -635,6 +658,43 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
 
     /// <inheritdoc/>
     void IInternalDisposableService.DisposeService() => this.Flush(closing: true);
+
+    /// <summary>Update one entry without overwriting concurrent changes to other titles.</summary>
+    /// <param name="title">The entry title.</param>
+    /// <param name="hidden">Whether the entry should be hidden.</param>
+    /// <param name="preview">Whether the change belongs to the settings draft only.</param>
+    /// <returns>Whether the displayed visibility changed.</returns>
+    internal bool SetDtrHidden(string title, bool hidden, bool preview)
+    {
+        // Publish new lists so drawing and background serialization can read the previous snapshots.
+        using var scope = this.dtrVisibilityLock.EnterScope();
+        var saved = this.DtrIgnore ?? [];
+        var displayed = this.DtrIgnorePreview ?? saved;
+        var changed = displayed.Contains(title) != hidden;
+        if (changed && (preview || this.DtrIgnorePreview != null))
+            this.DtrIgnorePreview = Updated(displayed);
+
+        if (!preview && saved.Contains(title) != hidden)
+        {
+            this.DtrIgnore = Updated(saved);
+            this.QueueSave();
+        }
+
+        return changed;
+
+        List<string> Updated(List<string> entries)
+            => hidden ? [.. entries, title] : [.. entries.Where(x => x != title)];
+    }
+
+    /// <summary>Finish the visibility preview without reverting choices made through plugin controls.</summary>
+    /// <param name="save">Whether to keep the preview when settings are saved.</param>
+    internal void FinishDtrVisibilityPreview(bool save)
+    {
+        using var scope = this.dtrVisibilityLock.EnterScope();
+        if (save && this.DtrIgnorePreview is { } preview)
+            this.DtrIgnore = preview;
+        this.DtrIgnorePreview = null;
+    }
 
     /// <summary>
     /// Save the file, if needed. Only needs to be done once a frame.

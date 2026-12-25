@@ -30,16 +30,18 @@ internal sealed class DevPluginsSettingsEntry : SettingsEntry
     private readonly FileDialogManager fileDialogManager = new();
     private readonly DevPluginLocationEditor editor = new();
     private readonly Func<bool>? checkVisibility;
+    private readonly Action? locationAdded;
 
     private string devPluginTempLocation = string.Empty;
     private string devPluginLocationAddError = string.Empty;
     private long addErrorTimestamp;
     private bool hadDevPlugins;
 
-    public DevPluginsSettingsEntry(Func<bool>? visibility = null)
+    public DevPluginsSettingsEntry(Func<bool>? visibility = null, Action? locationAdded = null)
     {
         this.Name = LazyLoc.Localize("DalamudSettingsDevPluginLocation", "Dev Plugin Locations");
         this.checkVisibility = visibility;
+        this.locationAdded = locationAdded;
     }
 
     public override bool IsVisible => this.IsDevModeEnabled || this.hadDevPlugins;
@@ -52,11 +54,7 @@ internal sealed class DevPluginsSettingsEntry : SettingsEntry
     /// <summary>Advances submitted edits while the settings window is open, including when this field is hidden.</summary>
     public void AdvancePendingEdits() => this.editor.AdvancePendingEdits();
 
-    public override void OnClose()
-    {
-        this.Load();
-    }
-
+    // SettingsWindow also closes tabs when switching between them. Reload drafts only on window open.
     public override void Load()
     {
         this.editor.Reset(Service<DalamudConfiguration>.Get().DevPluginLoadLocations);
@@ -88,7 +86,7 @@ internal sealed class DevPluginsSettingsEntry : SettingsEntry
             }
             else
             {
-                config.DevPluginLoadLocations.Add(pendingLocation);
+                config.DevPluginLoadLocations.Add(pendingLocation.Clone());
             }
         }
 
@@ -329,12 +327,10 @@ internal sealed class DevPluginsSettingsEntry : SettingsEntry
         {
             this.devPluginLocationAddError = GetLocationError(error).Loc.ToString();
             this.addErrorTimestamp = Stopwatch.GetTimestamp();
-            if (error == DevPluginLocationError.InvalidPath)
-                return;
+            return;
         }
 
-        // Enable ImGui assertions by default for dev plugin use.
-        Service<DalamudConfiguration>.Get().ImGuiAssertsEnabledAtStartup ??= true;
+        this.locationAdded?.Invoke();
 
         Service<BadgeManager>.Get().TryUnlockBadge("badge_plugindev", BadgeUnlockMethod.Internal, out _);
     }

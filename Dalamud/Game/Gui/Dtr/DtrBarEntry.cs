@@ -87,6 +87,16 @@ public interface IDtrBarEntry : IReadOnlyDtrBarEntry, IDisposable
     new ushort MinimumWidth { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether the user has hidden this entry from view through the Dalamud settings.
+    /// You can use this to expose a toggle to users that is synced with the enable state in the Dalamud settings.
+    /// </summary>
+    /// <remarks>
+    /// Setting this changes and saves the user's Dalamud settings. Only set it in response to user input, such as a
+    /// toggle in your settings. Use <see cref="Shown"/> to control visibility from code.
+    /// </remarks>
+    new bool UserHidden { get; set; }
+
+    /// <summary>
     /// Gets or sets an action to be invoked when the user clicks on the dtr entry.
     /// </summary>
     new Action<DtrInteractionEvent>? OnClick { get; set; }
@@ -177,9 +187,17 @@ internal sealed unsafe class DtrBarEntry : IDisposable, IDtrBarEntry
         }
     }
 
-    /// <inheritdoc/>
+    /// <inheritdoc cref="IDtrBarEntry.UserHidden" />
     [Api16ToDo("Maybe make this config scoped to internal name?")]
-    public bool UserHidden => this.configuration.DtrIgnore?.Contains(this.Title) ?? false;
+    public bool UserHidden
+    {
+        get => (this.configuration.DtrIgnorePreview ?? this.configuration.DtrIgnore)?.Contains(this.Title) ?? false;
+        set
+        {
+            if (this.configuration.SetDtrHidden(this.Title, value, preview: false))
+                this.Dirty = true;
+        }
+    }
 
     /// <inheritdoc/>
     public (Vector2 Min, Vector2 Max) ScreenBounds

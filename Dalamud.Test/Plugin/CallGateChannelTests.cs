@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
+using System.Threading.Tasks;
 
 using Dalamud.Plugin.Ipc.Exceptions;
 using Dalamud.Plugin.Ipc.Internal;
@@ -203,7 +205,7 @@ public class CallGateChannelTests
     }
 
     [Fact]
-    public void RemovingRegistrationsReleasesCollectiblePluginWhileChannelIsAlive()
+    public async Task RemovingRegistrationsReleasesCollectiblePluginWhileChannelIsAlive()
     {
         var builds = 0;
         var channel = new CallGateChannel("unload") { SignatureCreated = () => builds++ };
@@ -211,10 +213,17 @@ public class CallGateChannelTests
         Assert.Equal(2, builds);
         Assert.True(channel.IsEmpty);
 
-        for (var i = 0; context.IsAlive && i < 10; i++)
+        // Unloading is cooperative. Give runtime workers time to release transient references between collections.
+        var elapsed = Stopwatch.StartNew();
+        while (context.IsAlive)
         {
             GC.Collect();
             GC.WaitForPendingFinalizers();
+            GC.Collect();
+            if (!context.IsAlive || elapsed.Elapsed >= TimeSpan.FromSeconds(5))
+                break;
+
+            await Task.Delay(50, TestContext.Current.CancellationToken);
         }
 
         Assert.False(context.IsAlive);

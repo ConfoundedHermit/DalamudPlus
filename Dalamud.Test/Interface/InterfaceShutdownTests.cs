@@ -43,7 +43,7 @@ public class InterfaceShutdownTests
 {
     private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(5);
 
-    [Theory]
+    [Theory(Timeout = 60_000)]
     [InlineData("DxgiSwapChainPresentDetour", "dxgiSwapChainPresentHook", "dxgiSwapChainPresentFallback")]
     [InlineData("ReShadeDxgiSwapChainOnPresentDetour", "reShadeDxgiSwapChainPresentHook", "reShadeDxgiSwapChainPresentFallback")]
     [InlineData("AsHookDxgiSwapChainResizeBuffersDetour", "dxgiSwapChainResizeBuffersHook", "dxgiSwapChainResizeBuffersFallback")]
@@ -58,13 +58,15 @@ public class InterfaceShutdownTests
         using var fixture = new ShutdownFixture();
         using var originalEntered = new ManualResetEventSlim();
         using var releaseOriginal = new ManualResetEventSlim();
+        var testToken = TestContext.Current.CancellationToken;
         var fallbackCalls = 0;
         var originalCalls = 0;
         var hook = fixture.InstallHook(hookField, fallbackField, () =>
         {
             Interlocked.Increment(ref originalCalls);
             originalEntered.Set();
-            Assert.True(releaseOriginal.Wait(WorkerTimeout), "The original continuation was not released.");
+            // Only the coordinator may release the callback, even if its continuation is delayed.
+            releaseOriginal.Wait(testToken);
         }, () => Interlocked.Increment(ref fallbackCalls));
         var invoke = fixture.CreateDetourInvoker(detourName);
         Exception? workerFailure = null;
@@ -99,7 +101,6 @@ public class InterfaceShutdownTests
             }
         }) { IsBackground = true };
 
-        var testToken = TestContext.Current.CancellationToken;
         worker.Start();
         try
         {

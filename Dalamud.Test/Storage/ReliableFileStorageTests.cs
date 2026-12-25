@@ -10,6 +10,11 @@ using Xunit;
 
 namespace Dalamud.Test.Storage;
 
+// Concurrent access to one file blocks pool workers on the same lock. Keep that load out of other fixtures.
+[CollectionDefinition(DisableParallelization = true)]
+public sealed class StorageConcurrencyCollection;
+
+[Collection<StorageConcurrencyCollection>]
 public partial class ReliableFileStorageTests
 {
     private const string DbFileName = "dalamudVfs.db";

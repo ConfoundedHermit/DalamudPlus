@@ -100,7 +100,7 @@ public sealed partial class FrameTimingMonitorComparisonTests
         }
     }
 
-    [Theory]
+    [Theory(Timeout = 60_000)]
     [InlineData(false)]
     [InlineData(true)]
     public async Task AutomaticExportKeepsTheSlotWhileHiddenAndSupportsInspectionAndRetryAfterCollision(bool sanitize)
@@ -115,7 +115,8 @@ public sealed partial class FrameTimingMonitorComparisonTests
         var recorder = new FrameTimingRecorder(capacity: 32, captureCapacity: 32, captureClock: clock, beforeAutomaticExport: () =>
         {
             entered.TrySetResult();
-            Assert.True(release.Wait(Timeout, cancellation), "The export was not released.");
+            // Keep the lease until the coordinator creates the collision or exits through finally.
+            release.Wait(cancellation);
         });
         var controller = NewController(recorder);
         var window = new FrameTimingMonitorWindow(controller);

@@ -1,29 +1,25 @@
-using System.Security.Cryptography;
+using System.Reflection.PortableExecutable;
+using System.Runtime.InteropServices;
 
 using Dalamud.Game;
 
+using Iced.Intel;
+
 namespace Dalamud.Interface.Internal;
 
-/// <summary>
-/// Presentation bindings for the inspected Windows x64 client (2026.11.25.0000.0000).
-/// Refuse an unknown calling convention, a different presentation region or a partial resize boundary.
-/// </summary>
+/// <summary>Resolves the game's presentation and resize entry points from the current client.</summary>
 internal sealed unsafe class GamePresentationBindings
 {
-    // Through the indirect call at +0x1DF. All pacing paths converge on
-    // self->DXGISwapChain->Present(interval, 0), with no intervening writes to the target.
-    private const int PresentLength = 0x1E2;
-    private const int ResizeLength = 0x374;
-    private const string PresentHash = "07C07B7764AE69694115FCAFCCA0154A4A274C5A74AE89AEBDD58B415DD36377";
-    private const string ResizeHash = "505F292A5797D47F13FE0E035804409205B79D895C0CE874179B91E3FA11351E";
+    // The hook owns the entry prologue. Monitor the remaining instructions for this session.
+    private const int HookPrologue = 0x20;
 
     private readonly byte[] presentBody;
 
-    private GamePresentationBindings(nint present, nint resize)
+    private GamePresentationBindings(nint present, nint resize, ReadOnlySpan<byte> code)
     {
         this.Present = present;
         this.Resize = resize;
-        this.presentBody = this.ReadPresentBody().ToArray();
+        this.presentBody = code[HookPrologue..].ToArray();
     }
 
     /// <summary>Gets the validated kernel Present entry point.</summary>
@@ -37,23 +33,19 @@ internal sealed unsafe class GamePresentationBindings
     /// <returns>The two validated entry points in the live image.</returns>
     internal static GamePresentationBindings Resolve(TargetSigScanner scanner)
     {
-        var text = scanner.Module.BaseAddress + (nint)scanner.TextSectionOffset;
-        var size = scanner.TextSectionSize;
+        if (!scanner.IsCopy)
+            throw new InvalidOperationException("Game presentation requires the original game code.");
+
+        var module = scanner.Module;
         var call = Single(scanner.ScanAllText("E8 ?? ?? ?? ?? C6 46 79 00 EB 40"), "Present");
-        var marker = Single(scanner.ScanAllText("48 8B F9 45 33 E4 48 8B 49 68 48 85 C9 74 28 48 8B 01"), "Resize");
-        if (!Contains(text, size, call, 5) || *(byte*)call != 0xE8)
-            throw new InvalidOperationException("The kernel Present call site changed.");
-
-        var present = call + 5 + *(int*)(call + 1);
-        var resize = marker - 0x2C;
-        if (!Contains(text, size, present, PresentLength) || !Contains(text, size, resize, ResizeLength) ||
-            !Matches(new ReadOnlySpan<byte>((void*)present, PresentLength), new ReadOnlySpan<byte>((void*)resize, ResizeLength)))
-            throw new InvalidOperationException("Unverified game presentation or resize routine. Check the client version.");
-
-        return new(present, resize);
-
-        static bool Contains(nint start, int size, nint address, int length) =>
-            address >= start && address - start <= size - length;
+        var marker = Single(scanner.ScanAllText("48 8B F9 45 33 E4 48 8B 49 68 48 85 C9 74 ?? 48 8B 01"), "Resize");
+        using var pe = new PEReader((byte*)scanner.SearchBase, module.ModuleMemorySize, isLoadedImage: true);
+        var directory = pe.PEHeaders.PEHeader!.ExceptionTableDirectory;
+        var image = new ReadOnlySpan<byte>((void*)scanner.SearchBase, module.ModuleMemorySize);
+        return Bind(
+            module.BaseAddress, image, image.Slice(directory.RelativeVirtualAddress, directory.Size),
+            (int)scanner.TextSectionOffset, scanner.TextSectionSize,
+            checked((int)(call - module.BaseAddress)), checked((int)(marker - module.BaseAddress)));
     }
 
     /// <summary>Requires unique binding evidence, including when signature caches are available.</summary>
@@ -65,19 +57,136 @@ internal sealed unsafe class GamePresentationBindings
             ? address
             : throw new InvalidOperationException($"Expected one game {name} binding, found {matches.Length}.");
 
-    /// <summary>Checks the exact inspected code before any mutation by the hook library.</summary>
-    /// <param name="present">Game code through the DXGI dispatch.</param>
-    /// <param name="resize">Game code including failure exits.</param>
-    /// <returns>Whether both boundaries are recognized.</returns>
-    internal static bool Matches(ReadOnlySpan<byte> present, ReadOnlySpan<byte> resize) =>
-        present.Length == PresentLength && resize.Length == ResizeLength &&
-        Convert.ToHexString(SHA256.HashData(present)) == PresentHash &&
-        Convert.ToHexString(SHA256.HashData(resize)) == ResizeHash;
+    /// <summary>Checks the call sites and live code against this launch's unmodified image.</summary>
+    /// <param name="module">Base address of the running client.</param>
+    /// <param name="image">Original image in memory layout.</param>
+    /// <param name="table">Windows x64 runtime function table.</param>
+    /// <param name="text">Start of the code section relative to the module.</param>
+    /// <param name="size">Code section size.</param>
+    /// <param name="call">Relative address of the call to kernel Present.</param>
+    /// <param name="marker">Relative address of the swap chain access inside resize.</param>
+    /// <returns>The matching live entry points.</returns>
+    internal static GamePresentationBindings Bind(
+        nint module, ReadOnlySpan<byte> image, ReadOnlySpan<byte> table, int text, int size, int call, int marker)
+    {
+        var original = image.Slice(text, size);
+        var live = new ReadOnlySpan<byte>((void*)(module + text), size);
+        var site = original.Slice(call - text, 5);
+        if (site[0] != 0xE8 || !site.SequenceEqual(live.Slice(call - text, site.Length)))
+            throw new InvalidOperationException("The kernel Present call site changed.");
+
+        var target = checked(call + 5 + BitConverter.ToInt32(site[1..]));
+        var functions = MemoryMarshal.Cast<byte, RuntimeFunction>(table);
+        var present = FindFunction(image, functions, target);
+        var resize = FindFunction(image, functions, marker);
+        if (present.Start != target || present == resize)
+            throw new InvalidOperationException("Invalid game presentation entry points.");
+
+        var code = original.Slice(target - text, present.End - target);
+        if (!HasSinglePresent(code))
+            throw new InvalidOperationException("Unrecognized game Present dispatch.");
+
+        var body = original.Slice(resize.Start - text, resize.End - resize.Start);
+        if (!CoversResize(body[(marker - resize.Start)..]))
+            throw new InvalidOperationException("Unrecognized game resize boundary.");
+
+        if (!code.SequenceEqual(live.Slice(target - text, code.Length)) ||
+            !body.SequenceEqual(live.Slice(resize.Start - text, body.Length)))
+            throw new InvalidOperationException("The game presentation or resize code changed before hook installation.");
+
+        return new(module + target, module + resize.Start, code);
+    }
 
     /// <summary>Checks that the pacing and dispatch path still matches, including after chain replacement.</summary>
-    /// <returns>False for an unknown or changed call, including a switch to Present1.</returns>
-    internal bool HasFullFramePresent() => this.ReadPresentBody().SequenceEqual(this.presentBody);
+    /// <returns>False if the code beyond the hook prologue has changed.</returns>
+    internal bool HasFullFramePresent() =>
+        new ReadOnlySpan<byte>((void*)(this.Present + HookPrologue), this.presentBody.Length).SequenceEqual(this.presentBody);
 
-    // The hook owns the entry prologue. Compare the remaining instructions in place without rescanning the image.
-    private ReadOnlySpan<byte> ReadPresentBody() => new((void*)(this.Present + 0x20), PresentLength - 0x20);
+    private static bool HasSinglePresent(ReadOnlySpan<byte> code)
+    {
+        // self->DXGISwapChain->Present(interval, 0), using IDXGISwapChain slot 8.
+        // Imports use RIP-relative calls. A second indirect dispatch could present a partial frame.
+        ReadOnlySpan<byte> dispatch = [0x49, 0x8B, 0x4F, 0x68, 0x45, 0x33, 0xC0, 0x8B, 0xD7, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x40];
+        var found = false;
+        foreach (var instruction in Decoder.Create(64, code.ToArray()))
+        {
+            if (instruction.IsInvalid)
+                return false;
+            if (instruction.FlowControl is not (FlowControl.IndirectCall or FlowControl.IndirectBranch) || instruction.IsIPRelativeMemoryOperand)
+                continue;
+
+            var end = (int)instruction.NextIP;
+            if (found || end < HookPrologue + dispatch.Length || !code[..end].EndsWith(dispatch))
+                return false;
+            found = true;
+        }
+
+        return found;
+    }
+
+    private static bool CoversResize(ReadOnlySpan<byte> code)
+    {
+        // The resize hook must cover both ResizeBuffers (slot 13) and GetBuffer(0, ...) (slot 9).
+        ReadOnlySpan<byte> getBuffer = [0x33, 0xD2, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x48];
+        var resized = false;
+        foreach (var instruction in Decoder.Create(64, code.ToArray()))
+        {
+            if (instruction.IsInvalid)
+                return false;
+            if (instruction.FlowControl != FlowControl.IndirectCall || instruction.Op0Kind != OpKind.Memory ||
+                instruction.MemoryBase != Register.RAX || instruction.MemoryIndex != Register.None)
+                continue;
+
+            if (instruction.MemoryDisplacement64 == 13 * sizeof(ulong))
+                resized = true;
+            else if (resized && code[..(int)instruction.NextIP].EndsWith(getBuffer))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static RuntimeFunction FindFunction(ReadOnlySpan<byte> image, ReadOnlySpan<RuntimeFunction> functions, int address)
+    {
+        for (var i = 0; i < functions.Length; i++)
+        {
+            var entry = functions[i];
+            if (address < entry.Start || address >= entry.End)
+                continue;
+
+            // Never enter after the prologue, even if the resize signature is in a chained range.
+            if (entry.Parent(image) is { } parent)
+            {
+                if (i == 0 || functions[i - 1] != parent || parent.End != entry.Start || parent.Parent(image) != null)
+                    throw new InvalidOperationException("Unrecognized chained game function.");
+                return parent with { End = entry.End };
+            }
+
+            // The compiler can also split Present between its entry point and its DXGI call.
+            if (i + 1 < functions.Length)
+            {
+                var next = functions[i + 1];
+                if (next.Start == entry.End && next.Parent(image) == entry)
+                    return entry with { End = next.End };
+            }
+
+            return entry;
+        }
+
+        throw new InvalidOperationException("Missing game presentation function boundary.");
+    }
+
+    private readonly record struct RuntimeFunction(int Start, int End, int Unwind)
+    {
+        internal RuntimeFunction? Parent(ReadOnlySpan<byte> image)
+        {
+            // UNW_FLAG_CHAININFO stores the parent after the DWORD-aligned array of two-byte unwind codes.
+            var info = image[this.Unwind..];
+            if ((info[0] & 0x20) == 0)
+                return null;
+
+            var slots = (info[2] + 1) & ~1;
+            return MemoryMarshal.Read<RuntimeFunction>(info[(4 + (slots * 2))..]);
+        }
+    }
 }

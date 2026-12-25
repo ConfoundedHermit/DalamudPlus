@@ -37,6 +37,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private bool requestProtection;
     private bool restoreProtection;
     private nint gameTextureId;
+    private DXGI_FORMAT gameTextureFormat;
     private ImDrawDataPtr pendingGameDraw;
     private bool imguiContextCreated;
     private bool implotContextCreated;
@@ -67,11 +68,16 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
                 if (gameTexture == null || !TryDescribeGameTexture(gameTexture, out textureDesc))
                     throw new InvalidOperationException("The game back buffer is unavailable.");
 
-                this.gameTextureId = (nint)gameTexture;
                 fixed (ID3D11Device** pp = &this.device.GetPinnableReference())
                     gameTexture->GetDevice(pp);
                 if (this.device.IsEmpty())
                     throw new InvalidOperationException("The game back buffer has no device.");
+
+                if (!this.TryCreateGameView(gameTexture, out var status))
+                    throw new GameViewUnavailableException(status);
+
+                this.gameTextureId = (nint)gameTexture;
+                this.gameTextureFormat = textureDesc.Format;
             }
             else
             {
@@ -186,6 +192,9 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
     /// <summary>Gets a value indicating whether the game owns the main viewport target.</summary>
     internal bool UsesGameTexture => this.gameTarget.HasValue;
+
+    /// <summary>Gets a value indicating whether the game and detached viewports have stopped drawing.</summary>
+    internal bool IsGameFrameSuspended => this.UsesGameTexture && this.gameTextureId == 0;
 
     /// <summary>Gets the guard that delays a worker resize until the game texture is released.</summary>
     internal Lock GameTargetLock => this.gameTarget!.Value.Guard;
@@ -361,13 +370,12 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
         using var device = default(ComPtr<ID3D11Device>);
         texture->GetDevice(device.GetAddressOf());
-        if (device.Get() != this.Device && !AreIUnknownEqual(device.Get(), this.Device))
-        {
-            // A proxy and the underlying device may expose different COM identities.
-            using var probe = default(ComPtr<ID3D11RenderTargetView>);
-            if (this.Device->CreateRenderTargetView((ID3D11Resource*)texture, null, probe.GetAddressOf()).FAILED || probe.IsEmpty())
-                return false;
-        }
+
+        // Resize can reuse an address with a different format. A proxy can also change device identity.
+        var changed = this.gameTextureId != (nint)texture || this.gameTextureFormat != desc.Format || this.SwapChain != chain;
+        if ((changed || (device.Get() != this.Device && !AreIUnknownEqual(device.Get(), this.Device))) &&
+            !this.TryCreateGameView(texture, out _))
+            return false;
 
         using var current = this.gameTarget!.Value.Acquire();
         if (current.Get() != texture)
@@ -382,6 +390,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
         this.ApplyProtection();
         this.gameTextureId = (nint)texture;
+        this.gameTextureFormat = desc.Format;
         this.targetWidth = (int)desc.Width;
         this.targetHeight = (int)desc.Height;
         return true;
@@ -424,6 +433,13 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
 
             return u1.Get() == u2.Get();
         }
+    }
+
+    private bool TryCreateGameView(ID3D11Texture2D* texture, out HRESULT status)
+    {
+        using var view = default(ComPtr<ID3D11RenderTargetView>);
+        status = this.Device->CreateRenderTargetView((ID3D11Resource*)texture, null, view.GetAddressOf());
+        return status.SUCCEEDED && !view.IsEmpty();
     }
 
     private void ApplyProtection()
@@ -484,4 +500,9 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
                 this.gate->Leave();
         }
     }
+
+    /// <summary>The initial game texture could not supply a render target view.</summary>
+    /// <param name="status">The result of creating the view.</param>
+    internal sealed class GameViewUnavailableException(HRESULT status)
+        : InvalidOperationException($"The game texture has no render target view (0x{status.Value:X8}).");
 }

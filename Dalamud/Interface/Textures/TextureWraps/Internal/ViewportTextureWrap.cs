@@ -90,6 +90,10 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
             if (game?.UsesGameTexture != true)
                 game = null;
 
+            // Keep the last successful capture until the game and detached windows are drawing again.
+            if (game?.IsGameFrameSuspended == true && this.args.AutoUpdate && this.FirstUpdateTask.IsCompletedSuccessfully)
+                return;
+
             using var target = game != null && this.args.ViewportId == ImGui.GetMainViewport().ID
                                    ? game.GameTargetLock.EnterScope() : default;
             using var backBuffer = GetImGuiViewportBackBuffer(this.args.ViewportId, game);
@@ -195,14 +199,13 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         {
             // No caller can dispose a wrap whose first update failed.
             if (this.firstUpdateTaskCompletionSource.TrySetException(e))
-            {
                 this.Dispose();
-                return;
-            }
         }
-
-        if (this.args.AutoUpdate)
-            this.QueueUpdate();
+        finally
+        {
+            if (this.args.AutoUpdate)
+                this.QueueUpdate();
+        }
     }
 
     /// <summary>Queues a call to <see cref="Update"/>.</summary>

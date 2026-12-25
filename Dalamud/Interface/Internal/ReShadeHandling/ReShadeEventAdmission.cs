@@ -164,8 +164,9 @@ internal sealed class ReShadeEventAdmission
         return true;
     }
 
-    /// <summary>Expires the publication at native return and selects the next frame's route.</summary>
-    internal void EndFrame()
+    /// <summary>Expires the publication on draw failure or native return and selects the next frame's route.</summary>
+    /// <param name="drawFailed">Whether the late draw failed, even if it already consumed its reservation.</param>
+    internal void EndFrame(bool drawFailed = false)
     {
         using var held = this.gate.EnterScope();
         if (this.owner != Environment.CurrentManagedThreadId)
@@ -178,9 +179,9 @@ internal sealed class ReShadeEventAdmission
         this.observerThread = 0;
         if (!this.active)
         {
-            this.active = this.stage == Stage.Delivered;
+            this.active = !drawFailed && this.stage == Stage.Delivered;
         }
-        else if (this.stage != Stage.Consumed)
+        else if (drawFailed || this.stage != Stage.Consumed)
         {
             // A miss, repeat or failed attempt costs at most one strike per published frame.
             this.active = false;

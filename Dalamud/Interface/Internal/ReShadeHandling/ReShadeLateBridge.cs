@@ -166,7 +166,10 @@ internal sealed unsafe class ReShadeLateBridge : IDisposable
         {
             try
             {
-                admission.Invalidate();
+                if (kind == Event.ReShadePresent)
+                    admission.EndFrame(drawFailed: true);
+                else
+                    admission.Invalidate();
             }
             catch (Exception)
             {

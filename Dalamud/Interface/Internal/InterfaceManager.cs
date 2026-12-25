@@ -674,6 +674,12 @@ internal partial class InterfaceManager : IInternalDisposableService
             {
                 this.InitBackend(swapChain, texture, protect, out candidate);
             }
+            catch (Dx11Win32Backend.GameViewUnavailableException) when (!this.retriedInitialGameView && this.gamePresentation?.ValidFrame == true)
+            {
+                // A replacement can be ready on the next Present. A second failure must settle scene readiness.
+                this.retriedInitialGameView = true;
+                return null;
+            }
             catch
             {
                 if (candidate != this.backend)

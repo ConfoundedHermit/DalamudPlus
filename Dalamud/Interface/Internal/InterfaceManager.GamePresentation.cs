@@ -27,6 +27,7 @@ internal partial class InterfaceManager
     private Hook<GameResizeDelegate>? gameResizeHook;
     private nint inspectedChain;
     private bool protectGameDevice;
+    private bool retriedInitialGameView;
     private bool gameDrawFailed;
 
     // Windows x64 game entry points. Present returns void, resize reports success in AL.
@@ -156,6 +157,7 @@ internal partial class InterfaceManager
                 return;
 
             // Keep servicing the existing device's queues without letting invisible UI consume input.
+            this.lateReShade?.Admission.Invalidate();
             this.SuspendGameFrame(previous);
         }
 
@@ -169,7 +171,6 @@ internal partial class InterfaceManager
     {
         ResetWindowSystemInput();
         this.lastWantCapture = false;
-        this.lateReShade?.Admission.Invalidate();
         previous.SuspendGameFrame();
         if (Service<GamepadState>.GetNullable() is { EnableGamepadNav: true } gamepad)
             gamepad.EnableGamepadNav = false;

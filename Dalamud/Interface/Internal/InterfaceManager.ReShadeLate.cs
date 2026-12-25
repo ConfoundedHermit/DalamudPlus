@@ -56,6 +56,7 @@ internal partial class InterfaceManager
         }
         catch (Exception ex)
         {
+            route.Admission.EndFrame(drawFailed: true);
             this.SuspendGameFrame(backend);
             this.RunAfterRenderQueue();
             Log.Error(ex, "Failed to draw after ReShade. Returning to direct drawing.");

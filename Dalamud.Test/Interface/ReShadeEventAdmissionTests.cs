@@ -165,6 +165,45 @@ public class ReShadeEventAdmissionTests
         this.WarmUp();
     }
 
+    [Fact]
+    public void FailedLateDrawsCountOnceAndAllowRuntimeRecovery()
+    {
+        for (var attempt = 1; attempt <= 2; attempt++)
+        {
+            this.WarmUp();
+            this.Start(true);
+            Assert.True(this.Deliver());
+            Assert.True(this.admission.TryConsume());
+            this.admission.EndFrame(drawFailed: true);
+            Assert.False(this.admission.CanObserve);
+            this.admission.EndFrame(); // Native Present returned.
+            Assert.False(this.admission.IsActive);
+            Assert.Equal(attempt == 2, this.admission.IsDisabled);
+        }
+
+        this.Start(false);
+        Assert.False(this.Deliver());
+        this.admission.EndFrame();
+        Assert.True(this.admission.IsDisabled);
+        this.admission.RuntimeDestroyed(Runtime);
+        this.admission.RuntimeInitialized(Runtime + 1, Queue, Native);
+        this.WarmUp();
+    }
+
+    [Fact]
+    public void RevokedLateDrawFailureDoesNotCountAsAMiss()
+    {
+        this.Miss();
+        this.WarmUp();
+        this.Start(true);
+        Assert.True(this.Deliver());
+        Assert.True(this.admission.TryConsume());
+        this.admission.SwapChainLifecycle(Native);
+        this.admission.EndFrame(drawFailed: true);
+        this.admission.EndFrame();
+        this.WarmUp();
+    }
+
     [Theory]
     [InlineData(Runtime, Queue, false, false)]
     [InlineData(Runtime + 1, Queue + 1, false, false)]

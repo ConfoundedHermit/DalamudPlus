@@ -53,6 +53,8 @@ internal partial class InterfaceManager
         var bindings = this.gameBindings = GamePresentationBindings.Resolve(Service<TargetSigScanner>.Get());
         this.inspectedChain = (nint)SwapChainHelper.GameDeviceSwapChain;
         this.protectGameDevice = inspection.RequestProtection;
+        this.gameReShadeMode = this.dalamudConfiguration.ReShadeHandlingMode;
+        this.SelectLateReShade(inspection);
         this.gamePresentation = new GamePresentation(() =>
         {
             this.gamePresentHook?.Dispose();
@@ -65,7 +67,7 @@ internal partial class InterfaceManager
         this.gamePresentHook = new SafetyHookHook<GamePresentDelegate>(bindings.Present, this.GamePresentDetour, assembly, deferBackup: true);
         this.gameResizeHook.Enable();
         this.gamePresentHook.Enable();
-        Log.Information("Drawing on the game texture before Present. NvPresent participation {Participation}.", inspection.NvPresent);
+        Log.Information("Drawing on the game texture. NvPresent participation {Participation}.", inspection.NvPresent);
     }
 
     private unsafe ComPtr<ID3D11Texture2D> AcquireGameTexture()
@@ -98,6 +100,7 @@ internal partial class InterfaceManager
             }
             catch (Exception ex)
             {
+                this.lateReShade?.Admission.Invalidate();
                 if (!this.gameDrawFailed)
                     Log.Error(ex, "Failed to draw the game frame");
                 this.gameDrawFailed = true;
@@ -119,8 +122,19 @@ internal partial class InterfaceManager
             }
         }
 
-        // Release all graphics resources and locks before the driver can wait on worker presents.
-        this.gamePresentHook!.Original(kernel);
+        // No device locks or back-buffer references may cross the native call. Only its outer
+        // synchronous ReShade callbacks can consume the prepared main viewport.
+        ReShadeLateBridge.PresentDepth++;
+        try
+        {
+            this.gamePresentHook!.Original(kernel);
+        }
+        finally
+        {
+            ReShadeLateBridge.PresentDepth--;
+            if (call.Admitted)
+                this.FinishLateReShade();
+        }
     }
 
     private unsafe void DrawGameFrame(nint kernel)
@@ -146,6 +160,8 @@ internal partial class InterfaceManager
         }
 
         this.RenderDalamudDraw(backend);
+        if (backend != null && this.gamePresentation.ValidFrame)
+            this.lateReShade?.Admission.Publish();
         this.gameDrawFailed = false;
     }
 
@@ -153,6 +169,7 @@ internal partial class InterfaceManager
     {
         ResetWindowSystemInput();
         this.lastWantCapture = false;
+        this.lateReShade?.Admission.Invalidate();
         previous.SuspendGameFrame();
         if (Service<GamepadState>.GetNullable() is { EnableGamepadNav: true } gamepad)
             gamepad.EnableGamepadNav = false;
@@ -174,14 +191,19 @@ internal partial class InterfaceManager
             using var inspection = InspectForNvPresent(chain);
             this.protectGameDevice = inspection?.RequestProtection == true;
             this.inspectedChain = (nint)chain;
+            this.SelectLateReShade(inspection);
         }
 
         using var texture = this.AcquireGameTexture();
         if (texture.IsEmpty())
             return null;
 
-        var backend = this.GetReadyBackend(chain, texture.Get(), this.protectGameDevice) as Dx11Win32Backend;
-        return backend?.PrepareGameFrame(chain, texture.Get(), this.protectGameDevice) == true ? backend : null;
+        if (this.GetReadyBackend(chain, texture.Get(), this.protectGameDevice) is not Dx11Win32Backend backend ||
+            !backend.PrepareGameFrame(chain, texture.Get(), this.protectGameDevice))
+            return null;
+
+        this.lateReShade?.BeginFrame(chain, texture.Get());
+        return backend;
     }
 
     private unsafe ComPtr<IDXGISwapChain> AcquireGameChain(nint kernel)
@@ -205,7 +227,10 @@ internal partial class InterfaceManager
         {
             var device = KernelDevice.Instance();
             if (device != null && (nint)device->SwapChain == kernel)
+            {
+                this.lateReShade?.OnResize();
                 this.ResizeBuffers?.InvokeSafely();
+            }
         }
 
         // Direct draws never retain the back buffer. The next Present samples whatever survived resize.

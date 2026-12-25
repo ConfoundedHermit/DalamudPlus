@@ -4,6 +4,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 
 using Dalamud.Hooking.Internal;
+using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Interface.Internal.Unwrapper;
 
 using Xunit;
@@ -30,6 +31,12 @@ public class SwapChainInspectionTests
             Assert.Equal(nvidia ? NvPresentDetector.DetectionResult.Detected : NvPresentDetector.DetectionResult.NotDetected, result.NvPresent);
             Assert.Equal(nvidia, result.UseGamePresentation);
             Assert.Equal(nvidia, result.RequestProtection);
+            var late = result.LateTarget(proxy.Address, ReShadeHandlingMode.Default);
+            if (nvidia)
+                Assert.Equal(((nint)ReShade, terminal.Address), late);
+            else
+                Assert.Null(late);
+            Assert.Null(result.LateTarget(terminal.Address, ReShadeHandlingMode.Default));
             Assert.Equal(1, result.TraversalDepth);
             Assert.Equal(!nvidia, result.DisplayMethodsVerified);
             Assert.Equal(proxy.GetSlot(8), result.GameMethods.Present);
@@ -63,6 +70,22 @@ public class SwapChainInspectionTests
     }
 
     [Fact]
+    public void AfterEffectsRequiresDefaultModeAndUnchangedProxyEntries()
+    {
+        using var terminal = new SwapChainProxyFixture(0);
+        using var proxy = new SwapChainProxyFixture(terminal.Address);
+        using var result = SwapChainInspection.Inspect(proxy.Address, ReShade, (chain, method) =>
+            chain == terminal.Address ? (Nvidia, "NvPresent64.dll") : proxy.Resolve(chain, method));
+
+        Assert.NotNull(result.LateTarget(proxy.Address, ReShadeHandlingMode.Default));
+        foreach (var mode in Enum.GetValues<ReShadeHandlingMode>().Where(mode => mode != ReShadeHandlingMode.Default))
+            Assert.Null(result.LateTarget(proxy.Address, mode));
+
+        proxy.SetSlot(13, proxy.GetSlot(8));
+        Assert.Null(result.LateTarget(proxy.Address, ReShadeHandlingMode.Default));
+    }
+
+    [Fact]
     public void NvidiaOutsideReShadeNeverQueriesItsInnerChain()
     {
         using var proxy = new SwapChainProxyFixture(0);
@@ -72,6 +95,7 @@ public class SwapChainInspectionTests
         Assert.Equal(NvPresentDetector.DetectionResult.Detected, result.NvPresent);
         Assert.True(result.UseGamePresentation);
         Assert.True(result.RequestProtection);
+        Assert.Null(result.LateTarget(nvidia.Address, ReShadeHandlingMode.Default));
         Assert.False(result.GameMethods.Verified);
         Assert.False(result.TerminalMethods.Verified);
         Assert.Equal(0, nvidia.Queries);

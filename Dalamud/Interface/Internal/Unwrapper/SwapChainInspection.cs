@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.IO;
 
+using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Support;
 
 using TerraFX.Interop.DirectX;
@@ -96,6 +97,20 @@ internal sealed unsafe class SwapChainInspection : IDisposable
             result.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Identifies a single verified ReShade proxy above NVIDIA for the Default late event.</summary>
+    /// <param name="chain">The current game swap chain.</param>
+    /// <param name="mode">The ReShade preference at startup.</param>
+    /// <returns>The proxy module and opaque native identity, or null to keep direct drawing.</returns>
+    internal (nint Module, nint NativeChain)? LateTarget(nint chain, ReShadeHandlingMode mode)
+    {
+        if (mode != ReShadeHandlingMode.Default || this.TraversalDepth != 1 || !this.RequestProtection ||
+            this.reShadeModule == 0 || this.inner.Get() == null || chain != (nint)this.game.Get() || !this.GameMethods.StillMatches(this.game.Get()))
+            return null;
+
+        // Event 74 and the runtime expose this identity. Never use it as a hook or query target.
+        return (this.reShadeModule, (nint)this.inner.Get());
     }
 
     /// <summary>Checks the entire inspected path before using the captured display addresses.</summary>

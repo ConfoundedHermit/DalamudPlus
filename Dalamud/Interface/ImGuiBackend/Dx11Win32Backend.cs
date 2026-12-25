@@ -8,6 +8,7 @@ using Dalamud.Interface.ImGuiBackend.Delegates;
 using Dalamud.Interface.ImGuiBackend.Helpers;
 using Dalamud.Interface.ImGuiBackend.InputHandler;
 using Dalamud.Interface.ImGuiBackend.Renderers;
+using Dalamud.Interface.Internal.ReShadeHandling;
 using Dalamud.Utility;
 
 using TerraFX.Interop.DirectX;
@@ -36,6 +37,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     private bool requestProtection;
     private bool restoreProtection;
     private nint gameTextureId;
+    private ImDrawDataPtr pendingGameDraw;
     private bool imguiContextCreated;
     private bool implotContextCreated;
 
@@ -188,6 +190,9 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
     /// <summary>Gets the guard that delays a worker resize until the game texture is released.</summary>
     internal Lock GameTargetLock => this.gameTarget!.Value.Guard;
 
+    /// <summary>Gets a value indicating whether the main draw is awaiting a synchronous ReShade event.</summary>
+    internal bool HasPendingGameDraw => !this.pendingGameDraw.IsNull;
+
     /// <inheritdoc/>
     public void Dispose()
     {
@@ -200,51 +205,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         this.imguiInput.ProcessWndProcW(hWnd, msg, wParam, lParam);
 
     /// <inheritdoc/>
-    public void Render()
-    {
-        this.imguiRenderer.OnNewFrame();
-        this.NewRenderFrame?.Invoke();
-        this.imguiInput.NewFrame(this.targetWidth, this.targetHeight);
-        this.NewInputFrame?.Invoke();
-
-        ImGui.NewFrame();
-        ImGuizmo.BeginFrame();
-
-        this.BuildUi?.Invoke();
-
-        ImGui.Render();
-
-        try
-        {
-            if (this.UsesGameTexture)
-            {
-                // BuildUi can reenter resize. The renderer discards owned blur data if the target vanished.
-                using var target = this.GameTargetLock.EnterScope();
-                using var texture = this.AcquireGameTexture();
-                using var guard = this.EnterGameDevice();
-                this.imguiRenderer.RenderGameTexture(ImGui.GetDrawData(), texture.Get());
-            }
-            else
-            {
-                this.imguiRenderer.RenderDrawData(ImGui.GetDrawData());
-            }
-        }
-        catch when (this.UsesGameTexture)
-        {
-            // A failed main draw skips all detached windows for this frame.
-            var viewports = ImGui.GetPlatformIO().Viewports;
-            for (var i = 1; i < viewports.Size; i++)
-                Dx11Renderer.ReturnPendingBlurData(viewports[i].DrawData);
-            throw;
-        }
-        finally
-        {
-            // A failed main draw must still complete the platform frame before the next NewFrame.
-            ImGui.UpdatePlatformWindows();
-        }
-
-        ImGui.RenderPlatformWindowsDefault();
-    }
+    public void Render() => this.Render(deferGameDraw: false);
 
     /// <inheritdoc/>
     public void OnPreResize() => this.imguiRenderer.OnPreResize();
@@ -274,6 +235,85 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
         BOOL fullscreen;
         this.swapChain.Get()->GetFullscreenState(&fullscreen, null);
         return fullscreen;
+    }
+
+    /// <summary>Builds the UI and renders detached windows on the game thread.</summary>
+    /// <param name="deferGameDraw">Leave the main draw for ReShade during this same native Present.</param>
+    internal void Render(bool deferGameDraw)
+    {
+        this.imguiRenderer.OnNewFrame();
+        this.NewRenderFrame?.Invoke();
+        this.imguiInput.NewFrame(this.targetWidth, this.targetHeight);
+        this.NewInputFrame?.Invoke();
+
+        ImGui.NewFrame();
+        ImGuizmo.BeginFrame();
+
+        this.BuildUi?.Invoke();
+
+        ImGui.Render();
+
+        try
+        {
+            if (this.UsesGameTexture)
+            {
+                // ImGui owns these lists until NewFrame. The outer game call prevents reentry and
+                // consumes or discards them before returning. Never carry a back buffer into Present.
+                this.pendingGameDraw = ImGui.GetDrawData();
+                if (!deferGameDraw)
+                    this.DrawPendingGameFrame();
+            }
+            else
+            {
+                this.imguiRenderer.RenderDrawData(ImGui.GetDrawData());
+            }
+        }
+        catch when (this.UsesGameTexture)
+        {
+            // A failed main draw skips all detached windows for this frame.
+            var viewports = ImGui.GetPlatformIO().Viewports;
+            for (var i = 1; i < viewports.Size; i++)
+                Dx11Renderer.ReturnPendingBlurData(viewports[i].DrawData);
+            throw;
+        }
+        finally
+        {
+            // A failed main draw must still complete the platform frame before the next NewFrame.
+            ImGui.UpdatePlatformWindows();
+        }
+
+        ImGui.RenderPlatformWindowsDefault();
+    }
+
+    /// <summary>Consumes one prepared draw after validating the live game buffer.</summary>
+    /// <param name="admission">For an event draw, the reservation to consume once the target is held.</param>
+    /// <returns>Whether the main target and the reservation remained valid.</returns>
+    internal bool DrawPendingGameFrame(ReShadeEventAdmission? admission = null)
+    {
+        if (!this.HasPendingGameDraw)
+            return false;
+
+        using var target = this.GameTargetLock.EnterScope();
+        using var texture = this.AcquireGameTexture();
+        using var guard = this.EnterGameDevice();
+        if (texture.IsEmpty() || (admission != null && !admission.TryConsume()))
+        {
+            this.DiscardPendingGameFrame();
+            return false;
+        }
+
+        var data = this.pendingGameDraw;
+        this.pendingGameDraw = default;
+        this.imguiRenderer.RenderGameTexture(data, texture.Get());
+        return true;
+    }
+
+    /// <summary>Releases callback payloads when resize or a missed event prevents a main draw.</summary>
+    internal void DiscardPendingGameFrame()
+    {
+        var data = this.pendingGameDraw;
+        this.pendingGameDraw = default;
+        Dx11Renderer.ReturnPendingBlurData(data);
     }
 
     /// <summary>Stops capturing input and the old back buffer until a compatible target returns.</summary>
@@ -402,6 +442,7 @@ internal sealed unsafe class Dx11Win32Backend : IWin32Backend
             return;
         }
 
+        this.DiscardPendingGameFrame();
         this.imguiRenderer?.Dispose();
         this.imguiInput?.Dispose();
 

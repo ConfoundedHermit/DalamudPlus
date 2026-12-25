@@ -135,6 +135,13 @@ internal sealed class SettingsTabExperimental : SettingsTab
                 fallbackValue: ReShadeHandlingMode.Default,
                 warning: static rshm =>
                 {
+                    if (Service<InterfaceManager>.Get() is { UsesGamePresentation: true } manager)
+                    {
+                        return manager.DrawingAfterReShade
+                                   ? Loc.Localize("DalamudReShadeAfterEffects", "Dalamud draws after ReShade effects this session.")
+                                   : Loc.Localize("DalamudReShadeDirect", "Dalamud draws directly on the game texture this session. ReShade effects may apply to the UI.");
+                    }
+
                     var warning = string.Empty;
                     warning += rshm is ReShadeHandlingMode.UnwrapReShade or ReShadeHandlingMode.None ||
                                Service<DalamudConfiguration>.Get().SwapChainHookMode ==

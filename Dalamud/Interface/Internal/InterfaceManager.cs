@@ -631,6 +631,7 @@ internal partial class InterfaceManager : IInternalDisposableService
     {
         this.gamePresentHook?.Disable();
         this.gameResizeHook?.Disable();
+        Interlocked.Exchange(ref this.lateReShade, null)?.Dispose();
         this.gamePresentation?.Dispose();
         Interlocked.Exchange(ref this.disconnectTableCallbacks, null)?.Invoke();
         this.wndProcHookManager.PreWndProc -= this.WndProcHookManagerOnPreWndProc;
@@ -710,7 +711,10 @@ internal partial class InterfaceManager : IInternalDisposableService
         {
             try
             {
-                this.DisposeFrameResources();
+                if (activeBackend is Dx11Win32Backend { HasPendingGameDraw: true } pending)
+                    this.pendingGameFrame = pending;
+                else
+                    this.DisposeFrameResources();
             }
             finally
             {
@@ -729,6 +733,8 @@ internal partial class InterfaceManager : IInternalDisposableService
             try
             {
                 this.DrawFrame(activeBackend);
+                if (activeBackend is Dx11Win32Backend { HasPendingGameDraw: true })
+                    return;
             }
             catch when (this.gamePresentation?.ValidFrame == true && activeBackend is Dx11Win32Backend game)
             {
@@ -759,7 +765,10 @@ internal partial class InterfaceManager : IInternalDisposableService
             ImGui.GetIO().ConfigFlags |= ImGuiConfigFlags.ViewportsEnable;
 
         // Call drawing functions, which in turn will call Draw event.
-        activeBackend.Render();
+        if (activeBackend is Dx11Win32Backend { UsesGameTexture: true } game && this.DrawingAfterReShade)
+            game.Render(deferGameDraw: true);
+        else
+            activeBackend.Render();
     }
 
     private unsafe void InitBackend(IDXGISwapChain* swapChain, ID3D11Texture2D* texture, bool protect, out IWin32Backend newBackend)
@@ -1093,7 +1102,7 @@ internal partial class InterfaceManager : IInternalDisposableService
         switch (this.dalamudConfiguration.ReShadeHandlingMode)
         {
             // If ReShade is not found, do no special handling.
-            case var _ when ReShadeAddonInterface.ReShadeModule is null:
+            case var _ when ReShadeAddonInterface.ReShadeModule is null || inspection is { DisplayMethodsVerified: false }:
                 goto default;
 
             // This is the only mode honored when SwapChainHookMode is set to VTable.

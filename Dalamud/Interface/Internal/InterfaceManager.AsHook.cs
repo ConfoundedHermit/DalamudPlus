@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 
+using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Utility;
 
 using TerraFX.Interop.DirectX;
@@ -73,6 +75,25 @@ internal unsafe partial class InterfaceManager
         uint height,
         DXGI_FORMAT newFormat,
         uint swapChainFlags);
+
+    // A displaced table can outlive Dalamud. Disconnect its callbacks from the manager before clearing hooks.
+    private static Action WrapTableCallbacks(
+        SwapChainMethods methods,
+        ref DxgiSwapChainPresentDelegate? present,
+        ref ResizeBuffersDelegate resize)
+    {
+        var originalPresent = Marshal.GetDelegateForFunctionPointer<DxgiSwapChainPresentDelegate>(methods.Present);
+        var originalResize = Marshal.GetDelegateForFunctionPointer<ResizeBuffersDelegate>(methods.ResizeBuffers);
+        var onPresent = present ?? throw new InvalidOperationException("Missing swap chain Present callback.");
+        var onResize = resize;
+        present = (chain, interval, flags) => Volatile.Read(ref onPresent)(chain, interval, flags);
+        resize = (chain, count, width, height, format, flags) => Volatile.Read(ref onResize)(chain, count, width, height, format, flags);
+        return () =>
+        {
+            Volatile.Write(ref onPresent, originalPresent);
+            Volatile.Write(ref onResize, originalResize);
+        };
+    }
 
     private void ReShadeDxgiSwapChainOnPresentDetour(
         ReShadeDxgiSwapChain* swapChain,

@@ -23,6 +23,20 @@ namespace Dalamud.Interface.ImGuiBackend.Renderers;
     Justification = "Multiple fixed/using scopes")]
 internal unsafe partial class Dx11Renderer
 {
+    /// <summary>Retains a secondary viewport's current texture until the caller finishes copying it.</summary>
+    /// <param name="handle">The viewport's live renderer user data.</param>
+    /// <returns>A texture reference to release before resizing or destroying the viewport.</returns>
+    internal ComPtr<ID3D11Texture2D> AcquireViewportTexture(void* handle)
+    {
+        ThreadSafety.AssertMainThread();
+
+        // GCHandle.FromIntPtr cannot validate an arbitrary or already freed handle.
+        if (this.releaseUnmanagedResourceCalled || this.secondaryViewportHandles?.Contains((nint)handle) != true)
+            throw new InvalidOperationException("The secondary viewport is not active on this renderer.");
+
+        return ViewportData.Attach(handle).AcquireTexture();
+    }
+
     private class ViewportHandler : IDisposable
     {
         private readonly Dx11Renderer renderer;
@@ -96,6 +110,8 @@ internal unsafe partial class Dx11Renderer
             {
                 viewport.RendererUserData = ViewportData.Create(this.renderer, (HWND)hWnd).Handle;
             }
+
+            this.renderer.secondaryViewportHandles?.Add((nint)viewport.RendererUserData);
         }
     }
 
@@ -137,6 +153,9 @@ internal unsafe partial class Dx11Renderer
         public void* Handle => GCHandle.ToIntPtr(this.selfGcHandle).ToPointer();
 
         private DXGI_FORMAT RtvFormat => this.parent.rtvFormat;
+
+        // Only the game may acquire, present or resize the wrapped main swap-chain buffer.
+        private bool IsGameViewport => this.parent.useGameTexture && ReferenceEquals(this, this.parent.mainViewport);
 
         public static ViewportData Attach(void* handle) =>
             (ViewportData)GCHandle.FromIntPtr(new IntPtr(handle)).Target ?? throw new InvalidOperationException();
@@ -204,7 +223,7 @@ internal unsafe partial class Dx11Renderer
                 null,
                 swapChain1.GetAddressOf()).ThrowOnError();
 
-            if (ReShadePeeler.PeelSwapChain(&swapChain1))
+            if (!renderer.useGameTexture && ReShadePeeler.PeelSwapChain(&swapChain1))
             {
                 swapChain1.Get()->ResizeBuffers(sd1.BufferCount, sd1.Width, sd1.Height, sd1.Format, sd1.Flags)
                     .ThrowOnError();
@@ -258,7 +277,7 @@ internal unsafe partial class Dx11Renderer
             dxgiFactory.Get()->CreateSwapChain((IUnknown*)renderer.device.Get(), &desc, swapChain.GetAddressOf())
                 .ThrowOnError();
 
-            if (ReShadePeeler.PeelSwapChain(&swapChain))
+            if (!renderer.useGameTexture && ReShadePeeler.PeelSwapChain(&swapChain))
             {
                 swapChain.Get()->ResizeBuffers(
                         desc.BufferCount,
@@ -277,6 +296,7 @@ internal unsafe partial class Dx11Renderer
             if (!this.selfGcHandle.IsAllocated)
                 return;
 
+            this.parent.secondaryViewportHandles?.Remove((nint)this.Handle);
             this.ResetBuffers();
             this.dcompVisual.Reset();
             this.dcompTarget.Reset();
@@ -284,9 +304,19 @@ internal unsafe partial class Dx11Renderer
             this.selfGcHandle.Free();
         }
 
+        public ComPtr<ID3D11Texture2D> AcquireTexture()
+        {
+            if (this.width < 1 || this.height < 1 || this.swapChain.IsEmpty())
+                throw new InvalidOperationException("The viewport has no drawable back buffer.");
+
+            // A before-render capture can precede the first draw after a resize.
+            this.EnsureRenderTarget();
+            return new(this.renderTarget.Get());
+        }
+
         public void Draw(ImDrawDataPtr drawData, bool clearRenderTarget)
         {
-            if (this.width < 1 || this.height < 1)
+            if (this.IsGameViewport || this.width < 1 || this.height < 1)
                 return;
 
             this.EnsureRenderTarget();
@@ -297,9 +327,18 @@ internal unsafe partial class Dx11Renderer
                 clearRenderTarget);
         }
 
+        public void ReplaceGameChain(IDXGISwapChain* chain)
+        {
+            if (this.SwapChain == chain)
+                return;
+
+            using var replacement = new ComPtr<IDXGISwapChain>(chain);
+            replacement.Swap(ref this.swapChain);
+        }
+
         public void PresentIfSwapChainAvailable()
         {
-            if (this.width < 1 || this.height < 1)
+            if (this.IsGameViewport || this.width < 1 || this.height < 1)
                 return;
 
             if (!this.swapChain.IsEmpty())
@@ -321,7 +360,7 @@ internal unsafe partial class Dx11Renderer
             if (this.width < 1 || this.height < 1)
                 return;
 
-            if (resizeSwapChain && !this.swapChain.IsEmpty())
+            if (resizeSwapChain && !this.IsGameViewport && !this.swapChain.IsEmpty())
             {
                 DXGI_SWAP_CHAIN_DESC desc;
                 this.swapChain.Get()->GetDesc(&desc).ThrowOnError();

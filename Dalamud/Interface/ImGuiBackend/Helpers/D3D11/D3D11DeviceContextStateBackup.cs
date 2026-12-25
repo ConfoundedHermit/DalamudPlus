@@ -42,15 +42,16 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
+        // D3D11 rejects inputs that overlap writable views left by the pass.
+        this.outputMergerState.Dispose();
+        this.computeShaderState.Dispose();
         this.inputAssemblerState.Dispose();
         this.rasterizerState.Dispose();
-        this.outputMergerState.Dispose();
         this.vertexShaderState.Dispose();
         this.hullShaderState.Dispose();
         this.domainShaderState.Dispose();
         this.geometryShaderState.Dispose();
         this.pixelShaderState.Dispose();
-        this.computeShaderState.Dispose();
     }
 
     /// <summary>
@@ -117,12 +118,14 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     public struct RasterizerState : IDisposable
     {
-        private const int Count = TerraFX.Interop.DirectX.D3D11.D3D11_VIEWPORT_AND_SCISSORRECT_MAX_INDEX;
+        private const int Capacity = TerraFX.Interop.DirectX.D3D11.D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
 
         private ComPtr<ID3D11DeviceContext> context;
         private ComPtr<ID3D11RasterizerState> state;
-        private fixed byte viewports[24 * Count];
-        private fixed ulong scissorRects[16 * Count];
+        private uint viewportCount;
+        private uint scissorRectCount;
+        private fixed byte viewports[24 * Capacity];
+        private fixed byte scissorRects[16 * Capacity];
 
         /// <summary>
         /// Creates a new instance of <see cref="RasterizerState"/> from <paramref name="ctx"/>.
@@ -135,10 +138,10 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             state.context.Attach(ctx);
             ctx->AddRef();
             ctx->RSGetState(state.state.GetAddressOf());
-            uint n = Count;
-            ctx->RSGetViewports(&n, (D3D11_VIEWPORT*)state.viewports);
-            n = Count;
-            ctx->RSGetScissorRects(&n, (RECT*)state.scissorRects);
+            state.viewportCount = Capacity;
+            ctx->RSGetViewports(&state.viewportCount, (D3D11_VIEWPORT*)state.viewports);
+            state.scissorRectCount = Capacity;
+            ctx->RSGetScissorRects(&state.scissorRectCount, (RECT*)state.scissorRects);
             return state;
         }
 
@@ -152,8 +155,8 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             fixed (RasterizerState* pThis = &this)
             {
                 ctx->RSSetState(pThis->state);
-                ctx->RSSetViewports(Count, (D3D11_VIEWPORT*)pThis->viewports);
-                ctx->RSSetScissorRects(Count, (RECT*)pThis->scissorRects);
+                ctx->RSSetViewports(pThis->viewportCount, (D3D11_VIEWPORT*)pThis->viewports);
+                ctx->RSSetScissorRects(pThis->scissorRectCount, (RECT*)pThis->scissorRects);
 
                 pThis->context.Dispose();
                 pThis->state.Dispose();
@@ -228,17 +231,27 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
 
                 var uavc = (uint)this.uavCount;
                 while (uavc > uavlb && pThis->uavs[uavc - 1] == 0)
-                    uavlb--;
+                    uavc--;
                 uavc -= uavlb;
 
-                ctx->OMSetRenderTargetsAndUnorderedAccessViews(
-                    rtvc,
-                    (ID3D11RenderTargetView**)pThis->rtvs,
-                    pThis->dsv,
-                    uavc == 0 ? 0 : uavlb,
-                    uavc,
-                    uavc == 0 ? null : (ID3D11UnorderedAccessView**)pThis->uavs,
-                    null);
+                if (uavc == 0)
+                {
+                    ctx->OMSetRenderTargets(rtvc, (ID3D11RenderTargetView**)pThis->rtvs, pThis->dsv);
+                }
+                else
+                {
+                    // Render targets share the output slots with UAVs. Restore only the captured range.
+                    var preserveCounters = stackalloc uint[UavCountMax];
+                    new Span<uint>(preserveCounters, (int)uavc).Fill(uint.MaxValue);
+                    ctx->OMSetRenderTargetsAndUnorderedAccessViews(
+                        rtvc,
+                        (ID3D11RenderTargetView**)pThis->rtvs,
+                        pThis->dsv,
+                        uavlb,
+                        uavc,
+                        (ID3D11UnorderedAccessView**)pThis->uavs + uavlb,
+                        preserveCounters);
+                }
 
                 this.context.Reset();
                 this.blendState.Reset();
@@ -619,6 +632,14 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
             ctx->CSGetSamplers(0, SamplerCount, (ID3D11SamplerState**)state.samplers);
             ctx->CSGetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)state.resources);
             ctx->CSGetUnorderedAccessViews(0, (uint)state.uavCount, (ID3D11UnorderedAccessView**)state.uavs);
+            // Binding the game's render target leaves compute outputs bound.
+            if (new ReadOnlySpan<ulong>(state.uavs, state.uavCount).ContainsAnyExcept(0UL))
+            {
+                var empty = stackalloc nint[UavCountMax];
+                new Span<nint>(empty, state.uavCount).Clear();
+                ctx->CSSetUnorderedAccessViews(0, (uint)state.uavCount, (ID3D11UnorderedAccessView**)empty, null);
+            }
+
             return state;
         }
 
@@ -631,11 +652,13 @@ internal unsafe struct D3D11DeviceContextStateBackup : IDisposable
 
             fixed (ComputeShaderState* pThis = &this)
             {
+                var preserveCounters = stackalloc uint[UavCountMax];
+                new Span<uint>(preserveCounters, this.uavCount).Fill(uint.MaxValue);
+                ctx->CSSetUnorderedAccessViews(0, (uint)this.uavCount, (ID3D11UnorderedAccessView**)pThis->uavs, preserveCounters);
                 ctx->CSSetShader(pThis->shader, (ID3D11ClassInstance**)pThis->insts, pThis->instCount);
                 ctx->CSSetConstantBuffers(0, BufferCount, (ID3D11Buffer**)pThis->buffers);
                 ctx->CSSetSamplers(0, SamplerCount, (ID3D11SamplerState**)pThis->samplers);
                 ctx->CSSetShaderResources(0, ResourceCount, (ID3D11ShaderResourceView**)pThis->resources);
-                ctx->CSSetUnorderedAccessViews(0, (uint)this.uavCount, (ID3D11UnorderedAccessView**)pThis->uavs, null);
 
                 foreach (ref var b in new Span<ComPtr<ID3D11Buffer>>(pThis->buffers, BufferCount))
                     b.Dispose();

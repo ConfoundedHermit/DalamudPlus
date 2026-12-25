@@ -4,6 +4,9 @@ using System.Threading.Tasks;
 
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game;
+using Dalamud.Interface.ImGuiBackend;
+using Dalamud.Interface.ImGuiBackend.Helpers.D3D11;
+using Dalamud.Interface.ImGuiBackend.Renderers;
 using Dalamud.Interface.Internal;
 using Dalamud.Interface.Textures.Internal;
 using Dalamud.Plugin.Internal.Types;
@@ -83,7 +86,13 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         {
             ThreadSafety.AssertMainThread();
 
-            using var backBuffer = GetImGuiViewportBackBuffer(this.args.ViewportId);
+            var game = Service<InterfaceManager>.Get().Backend as Dx11Win32Backend;
+            if (game?.UsesGameTexture != true)
+                game = null;
+
+            using var target = game != null && this.args.ViewportId == ImGui.GetMainViewport().ID
+                                   ? game.GameTargetLock.EnterScope() : default;
+            using var backBuffer = GetImGuiViewportBackBuffer(this.args.ViewportId, game);
             D3D11_TEXTURE2D_DESC newDesc;
             backBuffer.Get()->GetDesc(&newDesc);
 
@@ -158,7 +167,7 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
                     this.debugName ?? $"{nameof(ViewportTextureWrap)}({this.args})");
             }
 
-            // context.Get()->CopyResource((ID3D11Resource*)this.tex.Get(), (ID3D11Resource*)backBuffer.Get());
+            using var guard = game == null ? default : game.EnterGameDevice();
             context.Get()->CopySubresourceRegion(
                 (ID3D11Resource*)this.tex.Get(),
                 0,
@@ -171,6 +180,7 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
 
             if (!this.args.KeepTransparency)
             {
+                using var state = game == null ? default : new D3D11DeviceContextStateBackup(device.Get()->GetFeatureLevel(), context.Get());
                 var rtvLocal = this.rtv.Get();
                 context.Get()->OMSetRenderTargets(1u, &rtvLocal, null);
                 Service<TextureManager>.Get().SimpleDrawer.StripAlpha(context.Get());
@@ -183,7 +193,12 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         }
         catch (Exception e)
         {
-            this.firstUpdateTaskCompletionSource.TrySetException(e);
+            // No caller can dispose a wrap whose first update failed.
+            if (this.firstUpdateTaskCompletionSource.TrySetException(e))
+            {
+                this.Dispose();
+                return;
+            }
         }
 
         if (this.args.AutoUpdate)
@@ -218,7 +233,7 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
         this.rtv.Reset();
     }
 
-    private static unsafe ComPtr<ID3D11Texture2D> GetImGuiViewportBackBuffer(uint viewportId)
+    private static unsafe ComPtr<ID3D11Texture2D> GetImGuiViewportBackBuffer(uint viewportId, Dx11Win32Backend? game)
     {
         ThreadSafety.AssertMainThread();
         var viewports = ImGui.GetPlatformIO().Viewports;
@@ -237,9 +252,20 @@ internal sealed class ViewportTextureWrap : IDalamudTextureWrap, IDeferredDispos
                 "Could not find a viewport with the given ID.");
         }
 
-        var texture = default(ComPtr<ID3D11Texture2D>);
-
         Debug.Assert(viewports[0].ID == ImGui.GetMainViewport().ID, "ImGui has changed");
+        if (game != null)
+        {
+            if (viewportIndex != 0)
+                return ((Dx11Renderer)game.Renderer).AcquireViewportTexture(viewports[viewportIndex].RendererUserData);
+
+            var gameTexture = game.AcquireGameTexture();
+            if (gameTexture.IsEmpty())
+                throw new InvalidOperationException("The game back buffer changed during capture.");
+
+            return gameTexture;
+        }
+
+        var texture = default(ComPtr<ID3D11Texture2D>);
         if (viewportId == viewports[0].ID)
         {
             var device = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Device.Instance();

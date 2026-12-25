@@ -1,6 +1,7 @@
 using System.Threading;
 
 using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Interface.Internal.Unwrapper;
 
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 
@@ -104,8 +105,18 @@ internal static unsafe class SwapChainHelper
     /// Make <see cref="GameDeviceSwapChain"/> store address of unwrapped swap chain, if it was wrapped with ReShade.
     /// </summary>
     /// <returns><c>true</c> if it was wrapped with ReShade.</returns>
-    public static bool UnwrapReShade()
+    /// <param name="inspection">The verified proxy path if NvPresent is loaded.</param>
+    public static bool UnwrapReShade(SwapChainInspection? inspection)
     {
+        if (inspection != null)
+        {
+            if (!inspection.DisplayMethodsVerified)
+                return false;
+
+            foundGameDeviceSwapChain = inspection.Terminal;
+            return true;
+        }
+
         using var swapChain = new ComPtr<IDXGISwapChain>(GameDeviceSwapChain);
         if (!ReShadeUnwrapper.Unwrap(&swapChain))
             return false;

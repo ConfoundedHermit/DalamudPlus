@@ -38,9 +38,11 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     private readonly D3D_FEATURE_LEVEL featureLevel;
     private readonly ViewportHandler viewportHandler;
     private readonly nint renderNamePtr;
-    private readonly DXGI_FORMAT rtvFormat;
     private readonly ViewportData mainViewport;
+    private readonly bool useGameTexture;
+    private readonly HashSet<nint>? secondaryViewportHandles;
 
+    private DXGI_FORMAT rtvFormat;
     private bool releaseUnmanagedResourceCalled;
 
     private ComPtr<ID3D11Device> device;
@@ -91,7 +93,12 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
     /// <param name="swapChain">The swap chain.</param>
     /// <param name="device">A pointer to an instance of <see cref="ID3D11Device"/>.</param>
     /// <param name="context">A pointer to an instance of <see cref="ID3D11DeviceContext"/>.</param>
-    public Dx11Renderer(IDXGISwapChain* swapChain, ID3D11Device* device, ID3D11DeviceContext* context)
+    /// <param name="gameFormat">The game texture format when drawing directly, or unknown for swap-chain rendering.</param>
+    public Dx11Renderer(
+        IDXGISwapChain* swapChain,
+        ID3D11Device* device,
+        ID3D11DeviceContext* context,
+        DXGI_FORMAT gameFormat = DXGI_FORMAT.DXGI_FORMAT_UNKNOWN)
     {
         var io = ImGui.GetIO();
         if (ImGui.GetIO().Handle->BackendRendererName is not null)
@@ -100,7 +107,11 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         {
             DXGI_SWAP_CHAIN_DESC desc;
             swapChain->GetDesc(&desc).ThrowOnError();
-            this.rtvFormat = desc.BufferDesc.Format;
+            this.useGameTexture = gameFormat != DXGI_FORMAT.DXGI_FORMAT_UNKNOWN;
+            if (this.useGameTexture)
+                this.secondaryViewportHandles = [];
+
+            this.rtvFormat = this.useGameTexture ? gameFormat : desc.BufferDesc.Format;
             this.device = new(device);
             this.context = new(context);
             this.featureLevel = device->GetFeatureLevel();
@@ -126,7 +137,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                 this.viewportHandler = new(this);
             }
 
-            this.mainViewport = ViewportData.Create(this, swapChain, null, null);
+            this.mainViewport = new(this, swapChain, (int)desc.BufferDesc.Width, (int)desc.BufferDesc.Height, null, null);
             var vp = ImGui.GetPlatformIO().Viewports[0];
             vp.RendererUserData = this.mainViewport.Handle;
         }
@@ -245,6 +256,66 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         return new UnknownTextureWrap((IUnknown*)srvTemp.Get(), specs.Width, specs.Height, true);
     }
 
+    /// <summary>Reclaims the blur payloads owned by a viewport that could not be submitted.</summary>
+    /// <param name="drawData">The viewport's draw commands, if any.</param>
+    internal static void ReturnPendingBlurData(ImDrawDataPtr drawData)
+    {
+        if (drawData.IsNull || !drawData.Valid)
+            return;
+
+        foreach (var list in new Span<ImDrawListPtr>(drawData.Handle->CmdLists, drawData.Handle->CmdListsCount))
+        {
+            var commands = new ImVectorWrapper<ImDrawCmd>(list.Handle->CmdBuffer.ToUntyped());
+            foreach (ref var cmd in commands.DataSpan)
+            {
+                if ((nint)cmd.UserCallback != (nint)CustomImDrawCallbackEnum.Blur || cmd.UserCallbackData == null)
+                    continue;
+
+                BlurCallbackDataPool.Return((BlurCallbackData*)cmd.UserCallbackData);
+                cmd.UserCallbackData = null;
+            }
+        }
+    }
+
+    /// <summary>Updates the chain and format used for secondary viewport configuration.</summary>
+    /// <param name="chain">The current chain on the same device and window.</param>
+    /// <param name="format">The verified game texture format, which can change on the same chain.</param>
+    internal void UpdateGameSwapChain(IDXGISwapChain* chain, DXGI_FORMAT format)
+    {
+        this.mainViewport.ReplaceGameChain(chain);
+        this.rtvFormat = format;
+    }
+
+    /// <summary>Draws the overlay on the game's current back buffer before native presentation.</summary>
+    /// <param name="drawData">The current main viewport draw data.</param>
+    /// <param name="texture">The game texture held for this draw, or null to discard a revoked frame.</param>
+    internal void RenderGameTexture(ImDrawDataPtr drawData, ID3D11Texture2D* texture)
+    {
+        if (drawData.IsNull || !drawData.Valid || drawData.CmdListsCount == 0)
+            return;
+
+        var completed = false;
+        try
+        {
+            if (texture is null || drawData.DisplaySize.X <= 0 || drawData.DisplaySize.Y <= 0)
+                return;
+
+            // The game can release its back buffer before entering its resize routine.
+            using var view = default(ComPtr<ID3D11RenderTargetView>);
+            this.device.Get()->CreateRenderTargetView((ID3D11Resource*)texture, null, view.GetAddressOf()).ThrowOnError();
+            if (view.IsEmpty())
+                throw new InvalidOperationException("The game texture has no render target view.");
+
+            this.RenderDrawDataInternal(texture, view, drawData, clearRenderTarget: false);
+            completed = true;
+        }
+        finally
+        {
+            if (!completed)
+                ReturnPendingBlurData(drawData);
+        }
+    }
+
     private void RenderDrawDataInternal(
         ID3D11Texture2D* renderTargetTexture,
         ID3D11RenderTargetView* renderTargetView,
@@ -259,7 +330,11 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         if (drawData.DisplaySize.X <= 0 || drawData.DisplaySize.Y <= 0)
             return;
 
-        // Set up render target
+        if (!clearRenderTarget && drawData.CmdListsCount == 0)
+            return;
+
+        // Restore the caller's target even if a secondary viewport only needs clearing or resource setup fails.
+        using var oldState = new D3D11DeviceContextStateBackup(this.featureLevel, this.context.Get());
         this.context.Get()->OMSetRenderTargets(1, &renderTargetView, null);
         if (clearRenderTarget)
         {
@@ -302,8 +377,6 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
             this.device.Get()->CreateBuffer(&desc, null, &buffer).ThrowOnError();
             this.indexBuffer.Attach(buffer);
         }
-
-        using var oldState = new D3D11DeviceContextStateBackup(this.featureLevel, this.context.Get());
 
         // Setup desired DX state
         this.SetupRenderState(drawData);
@@ -401,6 +474,7 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                     case ImDrawCallbackEnum.ResetRenderState:
                     {
                         // Special callback value used by the user to request the renderer to reset render state.
+                        this.context.Get()->OMSetRenderTargets(1, &renderTargetView, null);
                         this.SetupRenderState(drawData);
                         break;
                     }
@@ -410,12 +484,16 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
                         if ((nint)cmd.UserCallback == (nint)CustomImDrawCallbackEnum.Blur)
                         {
                             var data = (BlurCallbackData*)cmd.UserCallbackData;
+                            if (data == null)
+                                break;
+
                             var blurStrength = data->BlurStrength;
                             var rounding = data->Rounding;
                             var tintColor = data->TintColor;
                             var luminosityColor = data->LuminosityColor;
                             var noiseOpacity = data->NoiseOpacity;
                             BlurCallbackDataPool.Return(data);
+                            cmd.UserCallbackData = null;
 
                             var blurV4 = cmd.ClipRect - clipOff;
                             if (blurV4.X >= blurV4.Z || blurV4.Y >= blurV4.W)
@@ -648,9 +726,8 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         this.blurEighthSrv.Reset();
         this.blurEighthRtv.Reset();
 
-        this.blurTexWidth = width;
-        this.blurTexHeight = height;
-        this.blurTexFormat = format;
+        // A failed allocation must leave the set invalid for the next draw.
+        this.blurTexFormat = DXGI_FORMAT.DXGI_FORMAT_UNKNOWN;
 
         var halfWidth = Math.Max(1, width / 2);
         var halfHeight = Math.Max(1, height / 2);
@@ -726,6 +803,10 @@ internal unsafe partial class Dx11Renderer : IImGuiRenderer
         fixed (ID3D11RenderTargetView** pp = &this.blurEighthRtv.GetPinnableReference())
             this.device.Get()->CreateRenderTargetView(
                 (ID3D11Resource*)this.blurEighthTexture.Get(), null, pp).ThrowOnError();
+
+        this.blurTexWidth = width;
+        this.blurTexHeight = height;
+        this.blurTexFormat = format;
     }
 
     /// <summary>

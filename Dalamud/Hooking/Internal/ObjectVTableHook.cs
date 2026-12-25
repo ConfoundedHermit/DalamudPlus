@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 using Dalamud.Utility;
 
@@ -12,6 +14,8 @@ namespace Dalamud.Hooking.Internal;
 /// <summary>Manages a hook that works by replacing the vtable of target object.</summary>
 internal unsafe class ObjectVTableHook : IDisposable
 {
+    private static readonly ConcurrentBag<ObjectVTableHook> DisplacedTables = [];
+
     private readonly nint** ppVtbl;
     private readonly int numMethods;
 
@@ -22,6 +26,7 @@ internal unsafe class ObjectVTableHook : IDisposable
     /// with <see cref="Marshal.GetFunctionPointerForDelegate"/>.</summary>
     private readonly object?[] vtblOverridenTag;
 
+    private bool published;
     private bool released;
 
     /// <summary>Initializes a new instance of the <see cref="ObjectVTableHook"/> class.</summary>
@@ -63,9 +68,25 @@ internal unsafe class ObjectVTableHook : IDisposable
     /// <summary>Gets the address of the overriden vtable.</summary>
     public nint OverridenVTableAddress => (nint)Unsafe.AsPointer(ref this.vtblOverriden[0]);
 
+    /// <summary>Gets a value indicating whether a competing table replacement must be left untouched.</summary>
+    internal bool RequireOriginalTable { get; init; }
+
     /// <summary>Disables the hook.</summary>
     public void Disable()
     {
+        if (this.RequireOriginalTable)
+        {
+            var prior = Interlocked.CompareExchange(ref *(nint*)this.ppVtbl, this.OriginalVTableAddress, this.OverridenVTableAddress);
+            if (this.published && prior != this.OverridenVTableAddress)
+            {
+                // A later overlay may still call copied slots or restore this pinned table after shutdown.
+                DisplacedTables.Add(this);
+            }
+
+            this.published = false;
+            return;
+        }
+
         // already disabled
         if (*this.ppVtbl == this.pVtblOriginal)
             return;
@@ -90,6 +111,15 @@ internal unsafe class ObjectVTableHook : IDisposable
     /// <summary>Enables the hook.</summary>
     public void Enable()
     {
+        if (this.RequireOriginalTable)
+        {
+            var prior = Interlocked.CompareExchange(ref *(nint*)this.ppVtbl, this.OverridenVTableAddress, this.OriginalVTableAddress);
+            if (prior != this.OriginalVTableAddress && prior != this.OverridenVTableAddress)
+                throw new InvalidOperationException("The verified virtual table was replaced.");
+            this.published = true;
+            return;
+        }
+
         // already enabled
         if (*this.ppVtbl == Unsafe.AsPointer(ref this.vtblOverriden[0]))
             return;

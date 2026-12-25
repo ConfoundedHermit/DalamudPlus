@@ -25,6 +25,7 @@ using Dalamud.Interface.ImGuiNotification.Internal;
 using Dalamud.Interface.Internal.Asserts;
 using Dalamud.Interface.Internal.DesignSystem;
 using Dalamud.Interface.Internal.ReShadeHandling;
+using Dalamud.Interface.Internal.Unwrapper;
 using Dalamud.Interface.ManagedFontAtlas;
 using Dalamud.Interface.ManagedFontAtlas.Internals;
 using Dalamud.Interface.Style;
@@ -115,6 +116,7 @@ internal partial class InterfaceManager : IInternalDisposableService
     private Hook<DxgiSwapChainPresentDelegate>? dxgiSwapChainPresentHook;
     private Hook<ResizeBuffersDelegate>? dxgiSwapChainResizeBuffersHook;
     private ObjectVTableHook<IDXGISwapChain4.Vtbl<IDXGISwapChain4>>? dxgiSwapChainHook;
+    private Action? disconnectTableCallbacks;
     private ReShadeAddonInterface? reShadeAddonInterface;
 
     private IFontAtlas? dalamudAtlas;
@@ -619,6 +621,10 @@ internal partial class InterfaceManager : IInternalDisposableService
 
     private void ClearHooks()
     {
+        this.gamePresentHook?.Disable();
+        this.gameResizeHook?.Disable();
+        this.gamePresentation?.Dispose();
+        Interlocked.Exchange(ref this.disconnectTableCallbacks, null)?.Invoke();
         this.wndProcHookManager.PreWndProc -= this.WndProcHookManagerOnPreWndProc;
         Interlocked.Exchange(ref this.setCursorHook, null)?.Dispose();
         Interlocked.Exchange(ref this.dxgiSwapChainPresentHook, null)?.Dispose();
@@ -647,7 +653,25 @@ internal partial class InterfaceManager : IInternalDisposableService
 
         Debug.Assert(this.dalamudAtlas is not null, "dalamudAtlas should have been set already");
 
-        var activeBackend = this.backend ?? this.InitBackend(swapChain);
+        return this.GetReadyBackend(swapChain);
+    }
+
+    private unsafe IImGuiBackend? GetReadyBackend(IDXGISwapChain* swapChain, ID3D11Texture2D* texture = null, bool protect = false)
+    {
+        if (this.backend == null)
+        {
+            IWin32Backend? candidate = null;
+            try
+            {
+                this.InitBackend(swapChain, texture, protect, out candidate);
+            }
+            catch
+            {
+                if (candidate != this.backend)
+                    candidate?.Dispose();
+                throw;
+            }
+        }
 
         if (!this.dalamudAtlas!.HasBuiltAtlas)
         {
@@ -661,19 +685,62 @@ internal partial class InterfaceManager : IInternalDisposableService
             return null;
         }
 
-        return activeBackend;
+        return this.backend;
     }
 
     /// <summary>Draws Dalamud to the given scene representing the ImGui context.</summary>
-    /// <param name="activeBackend">The scene to draw to.</param>
-    private void RenderDalamudDraw(IImGuiBackend activeBackend)
+    /// <param name="activeBackend">The scene to draw to, or null to service queues while drawing is suspended.</param>
+    private void RenderDalamudDraw(IImGuiBackend? activeBackend)
     {
         this.CumulativePresentCalls++;
         this.IsMainThreadInPresent = true;
+        try
+        {
+            this.DrawAndRunRenderQueues(activeBackend);
+        }
+        finally
+        {
+            try
+            {
+                this.DisposeFrameResources();
+            }
+            finally
+            {
+                this.IsMainThreadInPresent = false;
+            }
+        }
+    }
 
-        while (this.runBeforeImGuiRender.TryDequeue(out var action))
+    private void DrawAndRunRenderQueues(IImGuiBackend? activeBackend)
+    {
+        while (this.gamePresentation?.ValidFrame != false && this.runBeforeImGuiRender.TryDequeue(out var action))
             action.InvokeSafely();
 
+        if (activeBackend != null && this.gamePresentation?.ValidFrame != false)
+        {
+            try
+            {
+                this.DrawFrame(activeBackend);
+            }
+            catch when (this.gamePresentation?.ValidFrame == true && activeBackend is Dx11Win32Backend game)
+            {
+                this.SuspendGameFrame(game);
+                this.RunAfterRenderQueue();
+                throw;
+            }
+        }
+
+        this.RunAfterRenderQueue();
+    }
+
+    private void RunAfterRenderQueue()
+    {
+        while (this.gamePresentation?.ValidFrame != false && this.runAfterImGuiRender.TryDequeue(out var after))
+            after.InvokeSafely();
+    }
+
+    private void DrawFrame(IImGuiBackend activeBackend)
+    {
         // Enable viewports if there are no issues.
         var viewportsEnable = this.dalamudConfiguration.IsDisableViewport ||
                               activeBackend.IsMainViewportFullScreen() ||
@@ -685,19 +752,16 @@ internal partial class InterfaceManager : IInternalDisposableService
 
         // Call drawing functions, which in turn will call Draw event.
         activeBackend.Render();
-
-        this.PostImGuiRender();
-        this.IsMainThreadInPresent = false;
     }
 
-    private unsafe IImGuiBackend InitBackend(IDXGISwapChain* swapChain)
+    private unsafe void InitBackend(IDXGISwapChain* swapChain, ID3D11Texture2D* texture, bool protect, out IWin32Backend newBackend)
     {
-        IWin32Backend newBackend;
         using (Timings.Start("IM Scene Init"))
         {
             try
             {
-                newBackend = new Dx11Win32Backend(swapChain);
+                newBackend = new Dx11Win32Backend(
+                    swapChain, texture, protect, texture == null ? null : (this.gamePresentation!.TargetLock, this.AcquireGameTexture));
                 this.assertHandler.Setup();
             }
             catch (DllNotFoundException ex)
@@ -799,17 +863,17 @@ internal partial class InterfaceManager : IInternalDisposableService
 
             // NOTE (Chiv) Explicitly deactivate on dalamud boot
             ImGui.GetIO().ConfigFlags &= ~ImGuiConfigFlags.NavEnableGamepad;
-
-            ImGuiHelpers.MainViewport = ImGui.GetMainViewport();
-
-            Log.Information("[IM] Scene & ImGui setup OK!");
         }
 
+        if (this.gamePresentation?.ValidFrame == false)
+            throw new OperationCanceledException("The game back buffer changed during interface initialization.");
+
+        ImGuiHelpers.MainViewport = ImGui.GetMainViewport();
         this.backend = newBackend;
         Service<InterfaceManagerWithScene>.Provide(new(this));
 
         this.wndProcHookManager.PreWndProc += this.WndProcHookManagerOnPreWndProc;
-        return newBackend;
+        Log.Information("[IM] Scene & ImGui setup OK!");
     }
 
     private void WndProcHookManagerOnPreWndProc(WndProcEventArgs args)
@@ -831,11 +895,8 @@ internal partial class InterfaceManager : IInternalDisposableService
             args.SuppressWithValue(r.Value);
     }
 
-    private void PostImGuiRender()
+    private void DisposeFrameResources()
     {
-        while (this.runAfterImGuiRender.TryDequeue(out var action))
-            action.InvokeSafely();
-
         if (!this.deferredDisposeTextures.IsEmpty)
         {
             var count = 0;
@@ -953,6 +1014,15 @@ internal partial class InterfaceManager : IInternalDisposableService
             0,
             this.SetCursorDetour);
 
+        // Decide before either ReShade handling or a DXGI hook can follow a wrapper into NvPresent.
+        using var inspection = InspectForNvPresent(SwapChainHelper.GameDeviceSwapChain);
+        if (inspection is { UseGamePresentation: true })
+        {
+            this.SetupGamePresentation(inspection);
+            this.setCursorHook.Enable();
+            return;
+        }
+
         if (ReShadeAddonInterface.ReShadeIsSignedByReShade &&
             this.dalamudConfiguration.ReShadeHandlingMode is ReShadeHandlingMode.ReShadeAddonPresent or ReShadeHandlingMode.ReShadeAddonReShadeOverlay)
         {
@@ -1021,7 +1091,7 @@ internal partial class InterfaceManager : IInternalDisposableService
             // This is the only mode honored when SwapChainHookMode is set to VTable.
             case ReShadeHandlingMode.Default:
             case ReShadeHandlingMode.UnwrapReShade:
-                if (SwapChainHelper.UnwrapReShade())
+                if (SwapChainHelper.UnwrapReShade(inspection))
                     Log.Information("Unwrapped ReShade");
                 else
                     Log.Warning("Could not unwrap ReShade");
@@ -1053,7 +1123,7 @@ internal partial class InterfaceManager : IInternalDisposableService
             case ReShadeHandlingMode.HookReShadeDxgiSwapChainOnPresent:
                 pfnReShadeDxgiSwapChainPresent = ReShadeAddonInterface.FindReShadeDxgiSwapChainOnPresent();
 
-                if (pfnReShadeDxgiSwapChainPresent == 0)
+                if (pfnReShadeDxgiSwapChainPresent == 0 || (inspection != null && !inspection.IsDirectReShadeMethod(pfnReShadeDxgiSwapChainPresent)))
                 {
                     Log.Warning("ReShade::DXGISwapChain::on_present could not be found");
                     goto default;
@@ -1067,14 +1137,40 @@ internal partial class InterfaceManager : IInternalDisposableService
                 break;
         }
 
+        using var installation = inspection == null ? default : HookManager.HookEnableSyncRoot.EnterScope();
+        var chain = (nint)SwapChainHelper.GameDeviceSwapChain;
+        var methods = inspection?.RequireDisplayMethods(chain);
+        var legacyCode = inspection != null && reShadeDxgiSwapChainPresentDelegate != null ? *(ulong*)pfnReShadeDxgiSwapChainPresent : 0UL;
+
+        void ValidateTargets(bool resizeHooked = false)
+        {
+            if (inspection == null)
+                return;
+
+            inspection.RequireDisplayMethods(chain, resizeHooked);
+            if (reShadeDxgiSwapChainPresentDelegate != null &&
+                (!inspection.IsDirectReShadeMethod(pfnReShadeDxgiSwapChainPresent) || *(ulong*)pfnReShadeDxgiSwapChainPresent != legacyCode))
+                throw new InvalidOperationException("The inspected ReShade presentation target changed during setup.");
+        }
+
+        Hook<T> CreateDisplayHook<T>(nint address, T detour) where T : Delegate
+        {
+            if (inspection == null)
+                return Hook<T>.FromAddress(address, detour);
+
+            // FromAddress follows entry jumps. Prepare a disabled hook at the exact retained address instead.
+            ValidateTargets();
+            return new SafetyHookHook<T>(address, detour, typeof(InterfaceManager).Assembly, deferBackup: true);
+        }
+
         switch (this.dalamudConfiguration.SwapChainHookMode)
         {
             case SwapChainHelper.HookMode.ByteCode:
             default:
             {
                 Log.Information("Hooking using bytecode...");
-                this.dxgiSwapChainResizeBuffersHook = Hook<ResizeBuffersDelegate>.FromAddress(
-                    (nint)SwapChainHelper.GameDeviceSwapChainVtbl->ResizeBuffers,
+                this.dxgiSwapChainResizeBuffersHook = CreateDisplayHook(
+                    methods?.ResizeBuffers ?? (nint)SwapChainHelper.GameDeviceSwapChainVtbl->ResizeBuffers,
                     dxgiSwapChainResizeBuffersDelegate);
                 Log.Information(
                     "Hooked IDXGISwapChain::ResizeBuffers using bytecode: {addr}",
@@ -1082,8 +1178,8 @@ internal partial class InterfaceManager : IInternalDisposableService
 
                 if (dxgiSwapChainPresentDelegate is not null)
                 {
-                    this.dxgiSwapChainPresentHook = Hook<DxgiSwapChainPresentDelegate>.FromAddress(
-                        (nint)SwapChainHelper.GameDeviceSwapChainVtbl->Present,
+                    this.dxgiSwapChainPresentHook = CreateDisplayHook(
+                        methods?.Present ?? (nint)SwapChainHelper.GameDeviceSwapChainVtbl->Present,
                         dxgiSwapChainPresentDelegate);
                     Log.Information(
                         "Hooked IDXGISwapChain::Present using bytecode: {addr}",
@@ -1092,7 +1188,7 @@ internal partial class InterfaceManager : IInternalDisposableService
 
                 if (reShadeDxgiSwapChainPresentDelegate is not null && pfnReShadeDxgiSwapChainPresent != 0)
                 {
-                    this.reShadeDxgiSwapChainPresentHook = Hook<ReShadeDxgiSwapChainPresentDelegate>.FromAddress(
+                    this.reShadeDxgiSwapChainPresentHook = CreateDisplayHook(
                         pfnReShadeDxgiSwapChainPresent,
                         reShadeDxgiSwapChainPresentDelegate);
                     Log.Information(
@@ -1106,7 +1202,18 @@ internal partial class InterfaceManager : IInternalDisposableService
             case SwapChainHelper.HookMode.VTable:
             {
                 Log.Information("Hooking using VTable...");
-                this.dxgiSwapChainHook = new(SwapChainHelper.GameDeviceSwapChain);
+                if (inspection != null && !SwapChainMethods.HasTable((IDXGISwapChain*)chain, sizeof(IDXGISwapChain4.Vtbl<IDXGISwapChain4>)))
+                    throw new InvalidOperationException("The inspected swap chain has no complete IDXGISwapChain4 table.");
+
+                this.dxgiSwapChainHook = new((void*)chain) { RequireOriginalTable = inspection != null };
+                if (methods is { } pair && (this.dxgiSwapChainHook.OriginalVTableAddress != *(nint*)chain ||
+                                            this.dxgiSwapChainHook.OverridenVTableSpan[8] != pair.Present ||
+                                            this.dxgiSwapChainHook.OverridenVTableSpan[13] != pair.ResizeBuffers))
+                    throw new InvalidOperationException("The inspected swap chain table changed during capture.");
+
+                if (methods.HasValue)
+                    this.disconnectTableCallbacks = WrapTableCallbacks(methods.Value, ref dxgiSwapChainPresentDelegate, ref dxgiSwapChainResizeBuffersDelegate);
+
                 this.dxgiSwapChainResizeBuffersHook = this.dxgiSwapChainHook.CreateHook(
                     nameof(IDXGISwapChain.ResizeBuffers),
                     dxgiSwapChainResizeBuffersDelegate);
@@ -1134,8 +1241,16 @@ internal partial class InterfaceManager : IInternalDisposableService
         }
 
         this.setCursorHook.Enable();
-        this.reShadeDxgiSwapChainPresentHook?.Enable();
+        ValidateTargets();
+        if (inspection == null)
+            this.reShadeDxgiSwapChainPresentHook?.Enable();
         this.dxgiSwapChainResizeBuffersHook.Enable();
+        if (inspection != null)
+        {
+            ValidateTargets(resizeHooked: this.dxgiSwapChainHook == null);
+            this.reShadeDxgiSwapChainPresentHook?.Enable();
+        }
+
         this.dxgiSwapChainPresentHook?.Enable();
         this.dxgiSwapChainHook?.Enable();
 

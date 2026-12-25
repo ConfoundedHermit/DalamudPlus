@@ -12,7 +12,7 @@ internal class SafetyHookHook<T> : Hook<T> where T : Delegate
     private readonly T detour;
 
     // SH does not write the hook until the first enable, so we have to store the unhooker
-    private readonly Unhooker unhooker;
+    private Unhooker? unhooker;
 
     private nint handle;
 
@@ -22,12 +22,14 @@ internal class SafetyHookHook<T> : Hook<T> where T : Delegate
     /// <param name="address">A memory address to install a hook.</param>
     /// <param name="detour">Callback function. Delegate must have a same original function prototype.</param>
     /// <param name="callingAssembly">Calling assembly.</param>
-    internal SafetyHookHook(IntPtr address, T detour, Assembly callingAssembly)
+    /// <param name="deferBackup">Wait for target validation before registering bytes for shutdown restoration.</param>
+    internal SafetyHookHook(IntPtr address, T detour, Assembly callingAssembly, bool deferBackup = false)
         : base(address)
     {
         using var scope = HookManager.HookEnableSyncRoot.EnterScope();
 
-        this.unhooker = HookManager.RegisterUnhooker(address);
+        if (!deferBackup)
+            this.unhooker = HookManager.RegisterUnhooker(address);
 
         this.detour = detour;
         this.handle = SafetyHookNative.Create(address, Marshal.GetFunctionPointerForDelegate(detour), out var error);
@@ -82,6 +84,7 @@ internal class SafetyHookHook<T> : Hook<T> where T : Delegate
         using var scope = HookManager.HookEnableSyncRoot.EnterScope();
 
         this.CheckDisposed();
+        this.unhooker ??= HookManager.RegisterUnhooker(this.Address);
 
         if (SafetyHookNative.Enable(this.handle, out var error) == 0)
             throw new InvalidOperationException($"Could not enable safetyhook hook at 0x{this.Address:X}: {error.Describe()}");

@@ -38,11 +38,14 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
     private readonly WndProcDelegate wndProcDelegate;
     private readonly nint platformNamePtr;
 
+    private readonly ConsoleManager console;
     private readonly IConsoleVariable<bool> cvLogMouseEvents;
 
     private ViewportHandler viewportHandler;
 
     private int mouseButtonsDown;
+    private HWND capturedWindow;
+    private bool suspended;
     private bool mouseTracked;
     private long lastTime;
 
@@ -91,7 +94,8 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
         this.cursors[(int)ImGuiMouseCursor.Hand] = LoadCursorW(default, IDC.IDC_HAND);
         this.cursors[(int)ImGuiMouseCursor.NotAllowed] = LoadCursorW(default, IDC.IDC_NO);
 
-        this.cvLogMouseEvents = Service<ConsoleManager>.Get().AddVariable(
+        this.console = Service<ConsoleManager>.Get();
+        this.cvLogMouseEvents = this.console.AddVariable(
             "imgui.log_mouse_events",
             "Log mouse events to console for debugging",
             false);
@@ -153,6 +157,10 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
     {
         this.ReleaseUnmanagedResources();
         GC.SuppressFinalize(this);
+
+        // A resize can cancel scene setup. Allow a retry without removing a replacement entry.
+        if (this.console.Entries.TryGetValue(this.cvLogMouseEvents.Name, out var current) && ReferenceEquals(current, this.cvLogMouseEvents))
+            this.console.RemoveEntry(this.cvLogMouseEvents);
     }
 
     /// <inheritdoc/>
@@ -161,6 +169,7 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
     /// <inheritdoc/>
     public void NewFrame(int targetWidth, int targetHeight)
     {
+        this.suspended = false;
         var io = ImGui.GetIO();
         var focusedWindow = GetForegroundWindow();
 
@@ -225,7 +234,7 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
     /// <returns>Return value, if not doing further processing.</returns>
     public LRESULT? ProcessWndProcW(HWND hWndCurrent, uint msg, WPARAM wParam, LPARAM lParam)
     {
-        if (ImGui.GetCurrentContext().IsNull)
+        if (this.suspended || ImGui.GetCurrentContext().IsNull)
             return null;
 
         var io = ImGui.GetIO();
@@ -293,7 +302,7 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
                 {
                     if (this.mouseButtonsDown == 0 && GetCapture() == nint.Zero)
                     {
-                        SetCapture(hWndCurrent);
+                        this.CaptureMouse(hWndCurrent);
                     }
 
                     this.mouseButtonsDown |= 1 << button;
@@ -460,6 +469,10 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
 
                 break;
 
+            case WM.WM_CAPTURECHANGED when hWndCurrent == this.capturedWindow:
+                this.capturedWindow = default;
+                break;
+
             case WM.WM_DISPLAYCHANGE:
                 this.viewportHandler.UpdateMonitors();
                 break;
@@ -486,6 +499,29 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
         }
 
         return null;
+    }
+
+    /// <summary>Returns input to the game when the overlay cannot draw on the current target.</summary>
+    internal void Suspend()
+    {
+        if (this.suspended)
+            return;
+
+        this.suspended = true;
+        var io = ImGui.GetIO();
+        io.WantCaptureMouse = io.WantCaptureKeyboard = io.WantTextInput = io.MouseDrawCursor = false;
+        if (this.capturedWindow != nint.Zero && GetCapture() == this.capturedWindow)
+            ReleaseCapture();
+        this.capturedWindow = default;
+        this.mouseButtonsDown = 0;
+        this.mouseTracked = false;
+    }
+
+    private void CaptureMouse(HWND window)
+    {
+        // The game can already own capture on the same HWND.
+        if (SetCapture(window) != window && GetCapture() == window)
+            this.capturedWindow = window;
     }
 
     private void UpdateMouseData(HWND focusedWindow)
@@ -646,6 +682,9 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
                 viewport.PlatformRequestResize = true;
                 return 0;
             case WM.WM_MOUSEACTIVATE:
+                if (this.suspended)
+                    return MA.MA_NOACTIVATE;
+
                 // We never want our platform windows to be active, or else Windows will think we
                 // want messages dispatched with its hWnd. We don't. The only way to activate a platform
                 // window is via clicking, it does not appear on the taskbar or alt-tab, so we just
@@ -670,7 +709,7 @@ internal sealed unsafe partial class Win32InputHandler : IImGuiInputHandler
 
                 // Also set the window capture to the main window, as focus will not cause
                 // future messages to be dispatched to the main window unless it is receiving capture
-                SetCapture(this.hWnd);
+                this.CaptureMouse(this.hWnd);
 
                 // We still want to return MA_NOACTIVATE
                 // https://docs.microsoft.com/en-us/windows/win32/inputdev/wm-mouseactivate

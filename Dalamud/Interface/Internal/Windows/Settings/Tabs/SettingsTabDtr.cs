@@ -18,7 +18,6 @@ namespace Dalamud.Interface.Internal.Windows.Settings.Tabs;
 internal sealed class SettingsTabDtr : SettingsTab
 {
     private List<string>? dtrOrder;
-    private List<string>? dtrIgnore;
     private int dtrSpacing;
     private bool dtrSwapDirection;
 
@@ -38,9 +37,7 @@ internal sealed class SettingsTabDtr : SettingsTab
         var dtrBar = Service<DtrBar>.Get();
 
         var order = configuration.DtrOrder!.Where(x => dtrBar.HasEntry(x)).ToList();
-        var ignore = configuration.DtrIgnore!.Where(x => dtrBar.HasEntry(x)).ToList();
-        var orderLeft = configuration.DtrOrder!.Where(x => !order.Contains(x)).ToList();
-        var ignoreLeft = configuration.DtrIgnore!.Where(x => !ignore.Contains(x)).ToList();
+        var ignore = configuration.DtrIgnorePreview ?? configuration.DtrIgnore!;
 
         if (order.Count == 0)
         {
@@ -111,11 +108,7 @@ internal sealed class SettingsTabDtr : SettingsTab
             var nextIsShow = isShown;
             if (ImGui.Checkbox($"{title}###dtrEntry{i}", ref nextIsShow) && nextIsShow != isShown)
             {
-                if (nextIsShow)
-                    ignore.Remove(title);
-                else
-                    ignore.Add(title);
-
+                configuration.SetDtrHidden(title, !nextIsShow, preview: true);
                 dtrBar.MakeDirty(title);
             }
 
@@ -128,11 +121,12 @@ internal sealed class SettingsTabDtr : SettingsTab
             ImGui.GetIO().MousePos = moveMouseTo[moveMouseToIndex];
         }
 
-        configuration.DtrOrder = [.. order, .. orderLeft];
-        configuration.DtrIgnore = [.. ignore, .. ignoreLeft];
-
         if (isOrderChange)
+        {
+            var orderLeft = configuration.DtrOrder!.Where(x => !order.Contains(x));
+            configuration.DtrOrder = [.. order, .. orderLeft];
             dtrBar.ApplySort();
+        }
 
         ImGuiHelpers.ScaledDummy(10);
 
@@ -150,8 +144,16 @@ internal sealed class SettingsTabDtr : SettingsTab
     public override void OnClose()
     {
         var configuration = Service<DalamudConfiguration>.Get();
-        configuration.DtrOrder = this.dtrOrder;
-        configuration.DtrIgnore = this.dtrIgnore;
+        configuration.FinishDtrVisibilityPreview(save: false);
+
+        if (this.dtrOrder != null && configuration.DtrOrder != this.dtrOrder)
+        {
+            // Keep entries registered after the preview started when rolling back an unsaved reorder.
+            configuration.DtrOrder = [.. this.dtrOrder.Union(configuration.DtrOrder!)];
+            this.dtrOrder = configuration.DtrOrder;
+            Service<DtrBar>.Get().ApplySort();
+            configuration.QueueSave();
+        }
 
         base.OnClose();
     }
@@ -164,7 +166,6 @@ internal sealed class SettingsTabDtr : SettingsTab
         this.dtrSwapDirection = configuration.DtrSwapDirection;
 
         this.dtrOrder = configuration.DtrOrder;
-        this.dtrIgnore = configuration.DtrIgnore;
 
         base.Load();
     }
@@ -177,7 +178,7 @@ internal sealed class SettingsTabDtr : SettingsTab
         configuration.DtrSwapDirection = this.dtrSwapDirection;
 
         this.dtrOrder = configuration.DtrOrder;
-        this.dtrIgnore = configuration.DtrIgnore;
+        configuration.FinishDtrVisibilityPreview(save: true);
 
         base.Save();
     }

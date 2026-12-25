@@ -77,6 +77,7 @@ internal class PluginInstallerWindow : Window, IDisposable
     private List<int> matchingPluginPositions = [];
     private List<LocalPlugin>? matchingInstalled;
     private ProfileRemoval? profileRemoval;
+    private bool reloadReposAfterDraw;
 
     private bool disposed;
     private DalamudChangelogManager? dalamudChangelogManager;
@@ -421,6 +422,13 @@ internal class PluginInstallerWindow : Window, IDisposable
         {
             if (this.profileRemoval is { Completion: null } request)
                 request.Start();
+
+            // Repository publication acquires the manager lock before listLock.
+            if (this.reloadReposAfterDraw)
+            {
+                this.reloadReposAfterDraw = false;
+                _ = Service<PluginManager>.Get().ReloadAllReposAsync();
+            }
         }
     }
 
@@ -3039,7 +3047,9 @@ internal class PluginInstallerWindow : Window, IDisposable
 
         ImGui.PushID($"installed{index}{plugin.Manifest.InternalName}");
 
-        var applicableChangelog = plugin.IsTesting ? remoteManifest?.TestingChangelog : remoteManifest?.Changelog;
+        var remoteVersion = plugin.IsTesting ? remoteManifest?.TestingAssemblyVersion : remoteManifest?.AssemblyVersion;
+        var remoteChangelog = plugin.IsTesting ? remoteManifest?.TestingChangelog : remoteManifest?.Changelog;
+        var applicableChangelog = remoteVersion == plugin.EffectiveVersion ? remoteChangelog : Service<PluginManager>.Get().GetInstalledChangelog(plugin);
         var hasChangelog = !applicableChangelog.IsNullOrWhitespace();
         var didDrawApplicableChangelogInsideCollapsible = false;
 
@@ -3280,7 +3290,7 @@ internal class PluginInstallerWindow : Window, IDisposable
                     }
 
                     configuration.QueueSave();
-                    _ = pluginManager.ReloadAllReposAsync();
+                    this.reloadReposAfterDraw = true;
                 }
             }
 

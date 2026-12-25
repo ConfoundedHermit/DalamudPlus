@@ -76,7 +76,7 @@ internal class PluginManager : IInternalDisposableService
     [ServiceManager.ServiceDependency]
     private readonly HappyHttpClient happyHttpClient = Service<HappyHttpClient>.Get();
 
-    private Task? repoRefreshTask;
+    private volatile Task? repoRefreshTask;
 
     static PluginManager()
     {
@@ -368,6 +368,20 @@ internal class PluginManager : IInternalDisposableService
         return this.CanUseTesting(manifest) && this.HasTestingOptIn(manifest);
     }
 
+    /// <summary>
+    /// Get the changelog of the installed version of a plugin.
+    /// </summary>
+    /// <param name="plugin">The installed plugin.</param>
+    /// <returns>The changelog, or null if there is none.</returns>
+    public string? GetInstalledChangelog(LocalPlugin plugin)
+    {
+        var isStored = this.configuration.InstalledPluginChangelogs.TryGetValue(plugin.EffectiveWorkingPluginId, out var stored);
+        if (isStored && stored != null && stored.Version == plugin.EffectiveVersion)
+            return stored.Text;
+
+        return plugin.Manifest.Changelog;
+    }
+
     /// <inheritdoc/>
     void IInternalDisposableService.DisposeService()
     {
@@ -428,20 +442,31 @@ internal class PluginManager : IInternalDisposableService
                            .DistinctBy(x => x.Url)
                            .Select(repo => new PluginRepository(this.happyHttpClient, repo.Url, repo.IsEnabled)));
 
-        this.Repos = repos;
-        await this.ReloadAllReposAsync();
+        Task refresh;
+        using (this.pluginListLock.EnterScope())
+        {
+            this.Repos = repos;
+            refresh = this.ReloadAllReposAsync();
+        }
+
+        await refresh;
     }
 
     /// <summary>
     /// Reload all plugin repositories. This is called after setting repos from config, but can also be called manually to refresh repos.
     /// </summary>
     /// <returns>Task that will resolve once all repos are reloaded.</returns>
-    public async Task ReloadAllReposAsync()
+    public Task ReloadAllReposAsync()
     {
+        using var scope = this.pluginListLock.EnterScope();
         if (this.repoRefreshTask is null or { IsCompleted: true })
-            this.repoRefreshTask = this.ReloadAllReposInternalAsync();
+        {
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            this.repoRefreshTask = completion.Task;
+            _ = this.ReloadAllReposInternalAsync(completion);
+        }
 
-        await this.repoRefreshTask;
+        return this.repoRefreshTask;
     }
 
     /// <summary>
@@ -1470,6 +1495,7 @@ internal class PluginManager : IInternalDisposableService
         var outputDir = new DirectoryInfo(Path.Combine(pluginVersionsDir.FullName, version?.ToString() ?? string.Empty));
         var tempOutputDir = stagingDirectory ?? Directory.CreateTempSubdirectory("dalamud_");
         var outputDirCreated = false;
+        LocalPlugin plugin;
 
         try
         {
@@ -1539,7 +1565,7 @@ internal class PluginManager : IInternalDisposableService
                            throw new Exception("Plugin had no valid manifest after copy");
 
             Log.Information("Staged plugin {InternalName} (testing={UseTesting})", tempManifest.Name, useTesting);
-            return await this.LoadPluginAsync(finalDllFile, finalManifest, reason, pluginToReplace: pluginToReplace);
+            plugin = await this.LoadPluginAsync(finalDllFile, finalManifest, reason, pluginToReplace: pluginToReplace);
         }
         catch when (outputDirCreated)
         {
@@ -1560,6 +1586,45 @@ internal class PluginManager : IInternalDisposableService
         {
             tempOutputDir.Delete(true);
         }
+
+        // A cache failure must not roll back a plugin that has already been registered.
+        try
+        {
+            this.StoreChangelog(plugin, useTesting ? repoManifest.TestingChangelog : repoManifest.Changelog);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Could not remember the changelog for {InternalName}", repoManifest.InternalName);
+        }
+
+        return plugin;
+    }
+
+    /// <summary>
+    /// Remember the changelog of a freshly installed plugin, and forget those of plugins that are no longer installed.
+    /// </summary>
+    /// <param name="plugin">The installed plugin.</param>
+    /// <param name="changelog">The changelog of the installed version.</param>
+    private void StoreChangelog(LocalPlugin plugin, string? changelog)
+    {
+        var changelogs = this.configuration.InstalledPluginChangelogs;
+        using (this.pluginListLock.EnterScope())
+        {
+            // Another install can finish while this one is loading, including a replacement with the same ID.
+            if (!this.installedPluginsList.Contains(plugin))
+                return;
+
+            var installedIds = this.installedPluginsList.Select(x => x.EffectiveWorkingPluginId).ToHashSet();
+            foreach (var id in changelogs.Keys.Where(x => !installedIds.Contains(x)))
+                changelogs.TryRemove(id, out _);
+
+            if (!changelog.IsNullOrWhitespace())
+                changelogs[plugin.EffectiveWorkingPluginId] = new InstalledPluginChangelog(plugin.EffectiveVersion, changelog);
+            else
+                changelogs.TryRemove(plugin.EffectiveWorkingPluginId, out _);
+        }
+
+        this.configuration.QueueSave();
     }
 
     /// <summary>
@@ -1839,47 +1904,53 @@ internal class PluginManager : IInternalDisposableService
     /// <summary>
     /// Reload the PluginMaster for each repo, filter, and event that the list has updated.
     /// </summary>
-    /// <param name="notify">Whether to notify that available plugins have changed afterward.</param>
+    /// <param name="completion">Shared by callers until the current repository list has been published.</param>
     /// <returns>A <see cref="Task"/> representing the asynchronous operation.</returns>
-    private async Task ReloadAllReposInternalAsync(bool notify = true)
+    private async Task ReloadAllReposInternalAsync(TaskCompletionSource completion)
     {
         Log.Information("Now reloading all repos...");
 
         try
         {
-            Debug.Assert(!this.Repos.First().IsThirdParty, "First repository should be main repository");
-            await this.Repos.First().ReloadAsync(); // Load official repo first
+            await this.MainRepo.ReloadAsync();
+            while (true)
+            {
+                var repos = this.Repos;
+                await Task.WhenAll(repos.Skip(1).Select(repo => repo.ReloadAsync()));
 
-            await Task.WhenAll(this.Repos.Skip(1).Select(repo => repo.ReloadAsync()));
+                // A settings save can replace the list during download or from a change handler.
+                // Keep existing waiters until the latest list has been loaded and published.
+                using var scope = this.pluginListLock.EnterScope();
+                if (repos != this.Repos)
+                    continue;
 
-            Log.Information("Repos reloaded, now refiltering...");
-
-            this.RefilterAvailablePlugins(notify);
+                this.RefilterAvailablePlugins();
+                if (repos == this.Repos)
+                {
+                    completion.SetResult();
+                    return;
+                }
+            }
         }
         catch (Exception ex)
         {
             Log.Error(ex, "Could not reload plugin repositories");
+            completion.TrySetResult();
         }
     }
 
     /// <summary>
     /// Apply visibility and eligibility filters to the available plugins, then event that the list has updated.
     /// </summary>
-    /// <param name="notify">Whether to notify that available plugins have changed afterwards.</param>
-    private void RefilterAvailablePlugins(bool notify = true)
+    private void RefilterAvailablePlugins()
     {
-        using var scope = this.pluginListLock.EnterScope();
-
         this.availablePluginsList.Clear();
         this.availablePluginsList.AddRange(this.Repos
                                                 .SelectMany(repo => repo.PluginMaster)
                                                 .Where(this.IsManifestEligible)
                                                 .Where(IsManifestVisible));
 
-        if (notify)
-        {
-            this.NotifyAvailablePluginsChanged();
-        }
+        this.NotifyAvailablePluginsChanged();
     }
 
     private void NotifyAvailablePluginsChanged()

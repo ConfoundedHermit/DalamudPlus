@@ -12,7 +12,7 @@ The project repository is [ConfoundedHermit/DalamudPlus](https://github.com/Conf
 
 Dalamud Plus adds rendering and diagnostic features alongside stability and security fixes.
 
-> - **Smooth Motion compatibility.** Play FFXIV with NVIDIA Smooth Motion and your Dalamud plugin overlays enabled together. Dalamud Plus builds the UI once per game frame and reuses it to keep overlays from flickering or disappearing on generated frames. It also coordinates rendering across threads to help prevent freezes and crashes.
+> - **Smooth Motion compatibility.** Play FFXIV with NVIDIA Smooth Motion and your Dalamud plugin overlays enabled together. Dalamud Plus builds the UI once per game frame and skips duplicate requests to draw it. If you use [ReShade](docs/FORK_CHANGES.md#reshade-route-selection), check **Active this session** under **Settings > Experimental** to see when the overlay draws relative to effects.
 > - **[Frame Timing Monitor](docs/FORK_CHANGES.md#frame-timing-monitor).** Run `/xlframetimes` and select **Enable monitoring** to investigate stutters and UI freezes. Click a spike in **Callback cadence** to inspect nearby work, or save and compare captures before and after a settings change.
 
 You can check the [full list of fork changes](docs/FORK_CHANGES.md) for details on what this fork adds.
@@ -77,7 +77,7 @@ dotnet test Dalamud.Test/Dalamud.Test.csproj -c Release -tl:off -p:WarningLevel=
 The [upstream build documentation](https://dalamud.dev/building) provides additional background. Runtime assembly names, namespaces, plugin APIs, configuration paths, and upstream dependency services retain their existing identities.
 
 ## Plugin development
-Dalamud features a growing API for in-game plugin development with game data and chat access and overlays.
+Dalamud plugins can access game data and chat, draw ImGui overlays, and place [native UI elements](docs/FORK_CHANGES.md#native-overlays) on a chosen game UI layer through the upstream `INativeOverlayProvider` service.
 The [upstream Developer FAQ](https://goatcorp.github.io/faq/development) and [API documentation](https://dalamud.dev) describe the shared plugin API.
 
 ## Reporting issues

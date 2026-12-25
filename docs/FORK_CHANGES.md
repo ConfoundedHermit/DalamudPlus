@@ -1,8 +1,8 @@
 # Dalamud Plus fork changes
 
-Changes to Dalamud Plus relative to the imported upstream Dalamud 15.0.4.3 baseline at `ccac3bfac`.
+Changes to Dalamud Plus relative to the imported upstream Dalamud 15.0.5.0 baseline at `c8eef8d3a`.
 
-Last reviewed on 2026-12-22 against `fix/smooth-motion-present-above` at **`b63c50897fdc16ef91e8cb840022cac6824bb536`** (`b63c50897`), based on `main` at `110dc52cb`.
+Last reviewed on 2026-12-25 against `main` at **`3eb1d1be0b992cf2b4223d7482eb75cc6f796772`** (`3eb1d1be0`).
 
 ## Rendering and presentation
 
@@ -11,22 +11,22 @@ Last reviewed on 2026-12-22 against `fix/smooth-motion-present-above` at **`b63c
 - Game-thread `Step` processes input, builds plugin/Dalamud UI, completes ImGui platform-window updates, captures the main viewport, and renders/presents secondary viewports.
 - The outer [game Present](../Dalamud/Interface/Internal/InterfaceManager.GamePresentation.cs) selects one drawing point before Step. Each publication allows at most one main draw into the game texture, either before native Present or in the selected synchronous callback on the same thread.
 - All routes require [verified kernel Present and resize routines](../Dalamud/Interface/Internal/GamePresentationBindings.cs). Setup checks unique signatures and the inspected code for both. A mismatch faults setup and cleans up partial hooks. A later change to the full-frame Present path skips overlay work for that call.
-- An early display callback on the owner thread can start initialization. [Scene publication](../Dalamud/Interface/Internal/InterfaceManager.Initialization.cs) requires the current game chain, texture and generation.
+- When an early display callback starts initialization on the owner thread, [scene publication](../Dalamud/Interface/Internal/InterfaceManager.Initialization.cs) rechecks the game chain, texture and generation.
 - Successful, skipped, and failed Steps converge on one original kernel Present call.
 
 New [DrawDataSnapshot](../Dalamud/Interface/ImGuiBackend/DrawDataSnapshot.cs) copies main-viewport draw commands, vertices, indices, and supporting headers into owned unmanaged buffers. Copied draw-list headers expose only the three copied vectors. Texture IDs and callback payloads are borrowed. Buffer/header growth preserves allocation ownership on failure. Replay is disabled before capture and published only after copying, callback processing, secondary submission, and `PostCopy` succeed.
 
-Custom draw callbacks run directly during the main draw by default on every route. Neither NvPresent detection nor automatic device protection selects callback capture.
+Snapshot replay keeps custom draw callbacks inline by default on every route. Neither NvPresent detection nor automatic device protection selects callback capture.
 
 For a Debug comparison on the same route, set `DALAMUD_FORCE_GAME_THREAD_CALLBACK_CAPTURE=1` before launch. [Dx11Renderer](../Dalamud/Interface/ImGuiBackend/Renderers/Dx11Renderer.Callbacks.cs) then runs eligible callbacks during Step and composites the captured pixels during the main draw. Live blur commands split the stream in order. Capture falls back to direct drawing if the frame needs more than four layers, layer preparation fails or geometry upload fails. Release ignores the variable. Renderer tests can select capture in either build.
 
-Eligible secondary viewports draw and present once per Step on their game/window-owning thread, before the native presentation handoff. Repeated setup, draw or Present failures delay retries for the affected window by up to 16 frames. A successful Present or a new size request resets the delay. A single monitor disables detached windows without a fullscreen query.
+Eligible secondary viewports draw and present once per Step on their game/window-owning thread, before the native presentation handoff. Repeated setup, draw or Present failures delay retries for the affected window by up to 16 frames. A successful Present or a new size request resets the delay. On single-monitor setups the viewport check skips the fullscreen query.
 
 Renderer resource setup retries the first three failures on the next eligible Step. Further failures double the retry interval up to 16 Steps. Successful setup resets the interval. Resize and device loss checks run before the delay applies.
 
 `RunBeforeImGuiRender` and `RunAfterImGuiRender` normally bracket the selected main draw after secondary presentation. `CumulativePresentCalls` counts eligible publications, even if the selected callback never arrives. Startup can service both queues while the font atlas is pending without counting a publication.
 
-[Blur](../Dalamud/Interface/ImGuiBackend/Renderers/Dx11Renderer.BlurRegions.cs) copies the live scene and clips each pass to the pixels needed for the mask, including neighboring samples. Unsupported or near-full regions keep the full copy and intermediate passes. The renderer can [reuse two sets of scratch textures](../Dalamud/Interface/ImGuiBackend/Renderers/Dx11Renderer.BlurScratch.cs) when they fit together in 64 MiB. An oversized set can run alone.
+[Blur](../Dalamud/Interface/ImGuiBackend/Renderers/Dx11Renderer.BlurRegions.cs) clips the scene copy and each pass to the pixels needed for the mask, including neighboring samples. Unsupported or near-full regions keep the full copy and intermediate passes. The renderer can [reuse two sets of scratch textures](../Dalamud/Interface/ImGuiBackend/Renderers/Dx11Renderer.BlurScratch.cs) when they fit together in 64 MiB. An oversized set can run alone.
 
 ## Frame Timing Monitor
 
@@ -48,11 +48,11 @@ CPU collector 7 and GPU collector 8 preserve route changes and callback roles in
 
 - Presentation uses nonblocking framework admission and skips the transaction on contention.
 - The interface render lock serializes backend initialization, readiness checks, queues, counters, and replay. A same-thread flag rejects recursive backend construction.
-- Backend configuration and callbacks are installed before publishing the backend and scene service.
+- Initialization subscribes to `PreWndProc` before publishing the backend. If scene publication fails, it removes the subscription, restores the previous viewport and disposes the unpublished backend.
 - Graphics transactions enter the native `ID3D11Multithread` gate before backend rendering/snapshot locks. Step holds snapshot write exclusion; replay and viewport capture use read exclusion.
 - Native framework update/finalize work uses the framework guard. Managed framework ticks execute before its acquisition.
 - Original kernel Present temporarily releases every recursive level of framework ownership on the calling thread, then restores the exact depth, including exceptional paths.
-- Test presents, unrelated targets and unavailable backends leave the queues untouched. On a terminal device the interface can still settle queued work.
+- Terminal rendering failure closes the optional texture queue without waiting for another frame. The interface can still settle queued public callbacks.
 
 The backend requests automatic D3D11 multithread protection wherever available on every route, including when Smooth Motion is off or NvPresent participation is unknown. The `ProtectAllRoutes` switch in [InterfaceManager.Routes.cs](../Dalamud/Interface/Internal/InterfaceManager.Routes.cs) controls this policy independently of explicit device locking and callback capture.
 
@@ -84,7 +84,7 @@ The texture/font changes apply this timing throughout rendering:
 - `ITextureProvider.CreateFromTexFile(TexFile)` directly converts/creates on the calling thread without loader throttling, replacing blocking on the asynchronous loader's result.
 - The alpha-fill drawer owns a 1x1 immutable white texture/SRV instead of fetching the shared white asset while holding graphics locks.
 - [Built-in PNG and raw assets](../Dalamud/Storage/Assets/DalamudAssetManager.cs) load independently of texture workers waiting on presentation. The asset manager starts loading `Empty4X4` when the texture service becomes available. Notifications skip pending fallback icons.
-- [Shared texture](../Dalamud/Interface/Textures/Internal/SharedImmediateTextures/SharedImmediateTexture.cs) rentals can cancel independently. Known owners skip the registration lock. Rendering lookups reuse a release delegate and still retire each acquired reference.
+- [Shared texture](../Dalamud/Interface/Textures/Internal/SharedImmediateTextures/SharedImmediateTexture.cs) rentals can release a cancelled request's reference without waiting for another framework tick. Known owners skip the registration lock. Rendering lookups reuse a release delegate and still retire each acquired reference.
 - The [texture tracker](../Dalamud/Interface/Textures/Internal/TextureManager.BlameTracker.cs) checks up to 256 tags per tick. It excludes released textures from totals and keeps previews and exports tied to the selected resource when rows move.
 
 ### Conversion, readback and export
@@ -93,14 +93,14 @@ The texture/font changes apply this timing throughout rendering:
 
 - [Prepared conversions](../Dalamud/Interface/Textures/Internal/TextureManager.ConversionHandoff.cs) can transfer to the before-render queue so the loader worker can take another request. The loader retains the input through result creation. Live requests that cannot reserve capacity keep their existing path.
 - [Single-image readbacks](../Dalamud/Interface/Textures/Internal/TextureManager.StagedReadback.cs) can copy once before drawing and poll the staging texture on later frames without waiting for the GPU. Inline reads and requests for all images still map immediately. The same applies to CPU-readable textures, unrelated devices and requests that exceed the budget.
-- [Conversion and readback](../Dalamud/Interface/Textures/Internal/TextureManager.FromExistingTexture.cs) retain the source view and require single-sample textures. Single-image operations use the first slice at mip zero. Matching full-size RGBA8 UNORM copies with one mip and slice can use `CopyResource`. `MakeOpaque` normally sets alpha in the conversion draw. A separate alpha pass remains available if the shader cannot load.
-- [File export](../Dalamud/Interface/Textures/Internal/TextureManager.Wic.cs) encodes to a temporary file before replacing the destination. An active encoder keeps its WIC factory reference through completion.
+- [Conversion and readback](../Dalamud/Interface/Textures/Internal/TextureManager.FromExistingTexture.cs) require single-sample textures. Conversion retains its own wrapper before queuing work and selects slice zero at mip zero even for array views or views starting at a later mip. Matching full-size RGBA8 UNORM copies with one mip and slice can use `CopyResource`. `MakeOpaque` normally sets alpha in the conversion draw. A separate alpha pass remains available if the shader cannot load.
+- [File export](../Dalamud/Interface/Textures/Internal/TextureManager.Wic.cs) creates a new temporary file exclusively and requests a backup when replacing an existing image. If replacement fails after renaming the original, the exporter attempts to restore it. Active encoders retain their WIC factory reference through completion.
 
 ## Initialization and render-state fixes
 
-Backend construction owns rollback for ImGui/ImPlot contexts, device references, renderer, input, and viewports. Renderer/input cleanup runs while the owned ImGui context is alive/current, followed by context, snapshot, and COM cleanup. Failure restores prior contexts, and repeated backend cleanup is guarded even after early device-acquisition failure.
+Backend cleanup makes the owned ImGui context current for renderer and input teardown. Rollback restores the ImGui and ImPlot contexts that were current before construction. Cleanup releases the snapshot and device references even if ImGui cleanup fails. Repeated cleanup is safe even when construction failed before device acquisition.
 
-Input initialization retains its viewport handler before failure can occur. Cleanup destroys windows before detaching callbacks and unregisters only a class it successfully registered. Renderer/input constructors release partial state before propagating failure. The scene faults on a repeated viewport window-class collision in the same target generation or a repeated configuration error.
+Input initialization retains its viewport handler before registration so it can undo partial setup. Cleanup unregisters only a window class that the handler successfully registered. The scene faults on a repeated viewport window-class collision in the same target generation or a repeated configuration error.
 
 After an interrupted UI build, the backend discards the frame and tries to finish ImGui and platform bookkeeping safely. It allows one retry after successful cleanup. Unsafe completion or a second consecutive failure suspends rendering while preserving the original kernel Present call.
 
@@ -122,7 +122,7 @@ Verified ReShade proxies expose the underlying interface through `QueryInterface
 
 ### ReShade route selection
 
-The [Experimental settings tab](../Dalamud/Interface/Internal/Windows/Settings/Tabs/SettingsTabExperimental.cs) shows **Active this session** separately from the preference for the next launch. Settings, logs and the Frame Timing Monitor use the same [route decision](../Dalamud/Interface/Internal/ReShadeHandling/ReShadeRoute.cs). The table lists candidates for verified layer orders. With no verified ReShade proxy, Dalamud draws in the game before native Present. ReShade effects can include the UI on this path.
+The [Experimental settings tab](../Dalamud/Interface/Internal/Windows/Settings/Tabs/SettingsTabExperimental.cs) shows **Active this session** separately from the preference for the next launch. Settings, logs and the Frame Timing Monitor use the same [route decision](../Dalamud/Interface/Internal/ReShadeHandling/ReShadeRoute.cs). The fork checks the graphics layer order before applying the existing ReShade modes. With ReShade above NvPresent, **Default** can draw at event 75 after normal effects without hooking NvPresent. With no verified ReShade proxy, Dalamud draws in the game before native Present. ReShade effects can include the UI on this path.
 
 | Requested mode | ReShade above system DXGI | ReShade above NvPresent |
 | --- | --- | --- |
@@ -139,11 +139,11 @@ A missed display callback disables that display route for the current chain. Whe
 
 ## Asynchronous shutdown and native callbacks
 
-[ServiceManager](../Dalamud/Service/ServiceManager.cs) introduces one shared asynchronous unload task for explicit unload and initialization-failure cleanup. New `IInternalAsyncDisposableService` supports awaitable global and scoped disposal, and `Dalamud.Unload` signals completion after the sequence finishes.
+[ServiceManager](../Dalamud/Service/ServiceManager.cs) introduces one shared asynchronous unload task for explicit unload and initialization-failure cleanup. New `IInternalAsyncDisposableService` supports awaitable global and scoped disposal. `Dalamud.Unload` awaits the shared task before signaling completion.
 
-Each global unset starts on the framework thread while available and not unloading, then can yield that thread while disposal completes. IoC registration is removed before disposal; service-locator access lasts until completion or failure logging.
+Global service disposal can yield the framework thread while the manager waits for each service to finish before unloading its dependencies. The existing lookup rules extend through asynchronous disposal. IoC registration ends before disposal starts, and `Service<T>` retains the instance until disposal finishes or the failure is logged.
 
-[Texture shutdown](../Dalamud/Interface/Textures/Internal/TextureManager.cs) closes both render queues and cancels unclaimed requests without another framework tick or Present. The [loader](../Dalamud/Utility/DynamicPriorityQueueLoader.cs) drains transfers and releases owned inputs, leaving borrowed streams open. Active callbacks retain their resources through completion. The texture manager waits for optional jobs and active graphics operations before releasing the drawing and imaging services.
+[Texture shutdown](../Dalamud/Interface/Textures/Internal/TextureManager.cs) closes both render queues and cancels unclaimed requests without another framework tick or Present. The [loader](../Dalamud/Utility/DynamicPriorityQueueLoader.cs) waits for work transferred to the render queue and releases owned inputs even if another cleanup fails. Active callbacks retain their resources through completion. The texture manager waits for optional jobs and active graphics operations before releasing the drawing and imaging services.
 
 New [InterfaceCallbackLifetime](../Dalamud/Interface/Internal/InterfaceCallbackLifetime.cs) tracks presentation, kernel Present, resize, ReShade events, the interface's main-window WndProc handler, cursor, and deferred setup. Native detour scopes cover original native continuations; event/setup scopes cover managed handlers. Stopping rejects new backend work while retaining hook resources for running callbacks. Late detours use saved native targets after hooks are disposed.
 
@@ -159,13 +159,13 @@ Scene-setup failure uses the same hook cleanup before releasing the chain, witho
 
 [Managed code](../Dalamud/Interface/Internal/ReShadeHandling/ReShadeAddonInterface.Registration.cs) binds the callbacks only when the module, API and mode match the completed registration. Framework route setup can adopt a completed registration missed at managed startup. It never adds listeners to a live dispatcher. Without a match, add-on requests fall back to game drawing. Shutdown stops admission, drains the managed receiver and detaches it. The rooted native callbacks remain inert until a compatible receiver attaches. Partial registration stays inert for the rest of the process.
 
-[ReShade discovery](../Dalamud/Interface/Internal/ReShadeHandling/ReShadeAddonInterface.Exports.cs) takes a fresh process-module snapshot at setup. It retains the selected module while checking its identity and exports. Steady-state presentation callbacks reuse that evidence.
+[ReShade discovery](../Dalamud/Interface/Internal/ReShadeHandling/ReShadeAddonInterface.Exports.cs) refreshes the process-module snapshot at each route setup. It retains the selected module while checking its identity and exports. Steady-state presentation callbacks reuse that evidence.
 
 ## Hook registration and diagnostics
 
 [HookManager](../Dalamud/Hooking/Internal/HookManager.cs) rejects a second undisposed hook with the same callback invocation list at the same resolved target. Reloaded, SafetyHook, and function-pointer-variable backends perform the check under the registration lock before native allocation/mutation. Disabled hooks reserve registration until disposal; duplicate creation throws `InvalidOperationException`.
 
-Managed callback identity uses method and receiver reference across delegate types. Native delegate comparison includes the native pointer, and invocation-list order/length matters. Different callbacks can chain, and one callback can target different addresses.
+Managed callback identity uses method and receiver reference across delegate types. Native delegate comparison includes the native pointer, and invocation-list order/length matters. The duplicate check is specific to each resolved address. Temporary presentation targets reject all hook chaining and process-wide backups.
 
 `HookInfo` retains the resolved target after disposal. Verbose address-description work is skipped when verbose logging is disabled. [HookWidget](../Dalamud/Interface/Internal/Windows/Data/Widgets/HookWidget.cs) captures a separate original continuation per diagnostic hook and disposes the previous manual hook before replacement.
 
@@ -173,14 +173,25 @@ Managed callback identity uses method and receiver reference across delegate typ
 
 [AddonLifecycle](../Dalamud/Game/Addon/Lifecycle/AddonLifecycle.cs) restores the prior `isInvokingListeners` value in `finally` around complete dispatch. Empty dispatch no longer leaves later mutations deferred, and nested dispatch no longer clears the outer guard.
 
+## Native overlays
+
+[NativeOverlay](../Dalamud/Game/NativeUi/NativeOverlay.cs) and [OverlayAddon](../Dalamud/Game/NativeUi/OverlayAddon.cs) track each native node across layers and plugin scopes so callbacks and unload can safely remove registrations.
+
+- The service drops the unused `AtkUnitBase.FireCallback` hook and registers `NamePlate` listeners on the framework thread. After late injection, it checks that `NamePlate` is ready before opening overlays and listens for logout in case it misses finalization. The global service and plugin scopes return their framework cleanup tasks for asynchronous disposal.
+- The service rejects duplicate registrations by object identity or native address across all layers and owners. Each addon assigns distinct IDs before attachment, including for queued nodes. Setup, update and teardown callbacks skip nodes that earlier callbacks removed.
+- If explicit detachment throws, the error reaches the caller and the node stops receiving updates. Its owner can retry removal before freeing the node. During unload, the service drops the departing owner's registrations even if a detach fails.
+- Overlay windows skip position and scale saves. [Node cleanup](../Dalamud/NativeUi/BaseTypes/Node/NodeBase.Base.cs) releases timelines even when the game destroys a node and schedules cleanup of leaked nodes on the framework thread when available. [Timeline labels](../Dalamud/NativeUi/Timelines/TimelineLabelSet.cs) release their keyframes. [Texture path lookup](../Dalamud/NativeUi/Extensions/AtkUldPartExtensions.cs) checks the texture type before reading a resource handle.
+
 ## Plugin archive installation
 
 [PluginManager](../Dalamud/Plugin/Internal/PluginManager.cs) hardens repository plugin installation and updates:
 
-- Each ZIP extracts into a fresh staging directory. Rooted entry names are rejected. Before writing an entry, the installer requires its canonical destination to be strictly inside the canonical staging root, using an ordinal comparison that includes the trailing directory separator.
+- The installer uses `Directory.CreateTempSubdirectory` for staging and rejects rooted entry names. Before writing an entry, the installer requires its canonical destination to be strictly inside the canonical staging root, using an ordinal comparison that includes the trailing directory separator.
 - Empty root directory markers from standard and legacy Windows ZIP writers are ignored without writing.
 - The staged manifest is validated and updated with local installation metadata before the destination version directory is recreated. Archive or manifest rejection leaves existing files in that directory untouched.
-- The installer attempts to remove staging on exit. If an exception escapes after the destination is recreated, the installer attempts to remove the new version and falls back to the existing `.broken` marker if removal fails. The installer does not roll back the previous files.
+- The installer only attempts to remove a failed installation after it has recreated the destination. A failure during copying or loading can still leave a `.broken` marker if cleanup fails.
+- The installer writes the changelog cache after staging cleanup. A cache failure logs a warning and leaves the installed plugin in place.
+- Under the plugin list lock, the installer rejects changelog writes from replaced instances and clears stale notes when a version supplies none. A null cache entry now falls back to the local manifest.
 
 ## File dialogs, console and plugin installer
 
@@ -188,11 +199,13 @@ Managed callback identity uses method and receiver reference across delegate typ
 - The [console](../Dalamud/Interface/Internal/Windows/ConsoleLogProcessor.cs) splits events and matches filters on one worker. Each batch handles up to 128 events, 256 new lines and 1,024 history rows. Filter changes keep the last complete view visible while matching catches up. A regex timeout suspends filtering while raw messages continue to arrive.
 - The installer builds [plugin and update lookups](../Dalamud/Interface/Internal/Windows/PluginInstaller/PluginAssociationIndex.cs), [scores and orders searches](../Dalamud/Interface/Internal/Windows/PluginInstaller/PluginSearch.cs) and [filters changelogs](../Dalamud/Interface/Internal/Windows/PluginInstaller/ChangelogFilter.cs) on background workers. Each keeps only the newest pending request. The UI discards obsolete results, matches updates by installed instance and preserves changelog publication order.
 - **Remove from all collections** runs [asynchronously](../Dalamud/Plugin/Internal/Profiles/ProfileManager.cs) after the installer releases its list lock. It preserves the selected plugin's load state in the default profile, removes matching entries from other profiles and applies once. Replacement or failure stops further edits. Completed changes remain in place.
+- [PluginManager](../Dalamud/Plugin/Internal/PluginManager.cs) checks for a replacement repository list before and after notifying subscribers. If the list changes during a download or notification, callers wait for the new third-party repositories to load. The [installer](../Dalamud/Interface/Internal/Windows/PluginInstaller/PluginInstallerWindow.cs) releases its list lock before requesting a refresh after a testing opt-in change.
 
 ## Configuration and plugin storage
 
 - [Window persistence](../Dalamud/Interface/Windowing/Persistence/WindowSystemPersistence.cs) skips a save when a window still uses its defaults and has no stored preset. Edits and removals still queue saves.
 - [Configuration](../Dalamud/Configuration/Internal/DalamudConfiguration.cs) coalesces queued saves while a background write is active. Ordinary framework updates return without waiting. Requests made during a write or its notification remain pending. Forced saves and disposal wait for the writer.
+- [Server Info Bar](../Dalamud/Interface/Internal/Windows/Settings/Tabs/SettingsTabDtr.cs) visibility previews stay out of background saves. The fork synchronizes [`UserHidden`](../Dalamud/Game/Gui/Dtr/DtrBarEntry.cs) writes with the preview so concurrent edits to different titles survive. Discarding a preview keeps choices made through plugin controls. Undoing a reorder keeps newly registered entries.
 - [Plugin storage](../Dalamud/Storage/ReliableFileStoragePluginScoped.cs) runs value-returning byte and text reads, backup lookups and decoding on workers with four read slots shared across plugins. `Exists` and reader callback overloads remain synchronous. File replacement waits for active readers, and scope and storage shutdown drain accepted reads and writes.
 
 ## Plugin services and text
@@ -200,6 +213,7 @@ Managed callback identity uses method and receiver reference across delegate typ
 - [`DalamudPluginInterface.CreateAsync<T>`](../Dalamud/Plugin/DalamudPluginInterface.cs) can finish casting the result without returning to the caller's scheduler. This avoids a deadlock when `Create<T>` blocks the framework thread.
 - [IPC call gates](../Dalamud/Plugin/Ipc/Internal/CallGateChannel.cs) cache signatures by weak delegate identity. Each call converts arguments and invokes the same captured target even if a plugin replaces the delegate during conversion.
 - [`SeString.Parse(ReadOnlySpan<byte>)`](../Dalamud/Game/Text/SeStringHandling/SeString.cs) decodes plain text up to the first NUL from one owned byte copy. It preserves malformed UTF-8 bytes until an edit or forced encoding. Structured input and explicit pointer lengths keep the general decoder. `TextValue` reads a single text provider directly.
+- The [SeString evaluator](../Dalamud/Game/Text/Evaluator/SeStringEvaluator.cs), payloads and UI use `ToString()` on Lumina strings and spans. The `ExtractText` extensions for [`CStringPointer`](../Dalamud/Utility/CStringExtensions.cs) and [`Utf8String`](../Dalamud/Utility/Utf8StringExtensions.cs) now call the span's `ToString()` internally.
 
 ## Developer plugin location settings
 
@@ -210,7 +224,8 @@ Managed callback identity uses method and receiver reference across delegate typ
 - Draft text stays separate from accepted paths. Enter submits a replacement for a fresh check; success requires filesystem validation and a duplicate check against the current accepted locations. Rejection restores the accepted input and retains feedback.
 - Editing again, cancelling, removing a row, or reloading settings prevents outstanding submissions from committing. Stable row identities and input revision IDs restore text retained by native ImGui after rejected or discarded edits.
 - [SettingsWindow](../Dalamud/Interface/Internal/Windows/Settings/SettingsWindow.cs) advances pending submissions even when tabs, search, or disabled developer mode hide the field. Save remains blocked until submitted replacements resolve or are cancelled; ordinary filesystem warnings do not block it.
-- Adding a location still checks only syntax and duplicates, allowing paths whose DLL/manifest do not exist yet. Paths require a rooted path and exact lowercase `.dll` extension. Additions retain case-insensitive duplicate checks; edits and warnings use ordinal comparison without normalization.
+- Adding a duplicate location stops before the editor can change startup assertions or request the developer badge. A failed addition shows the error for five seconds without scheduling a delayed task.
+- Switching tabs preserves accepted edits and pending path checks. The [Experimental tab](../Dalamud/Interface/Internal/Windows/Settings/Tabs/SettingsTabExperimental.cs) respects a startup ImGui assertion choice made during the current edit, even if the user adds another location before saving.
 
 ## Module-cache refactor
 
@@ -218,7 +233,7 @@ Managed callback identity uses method and receiver reference across delegate typ
 
 ## Native crash handler and tooling
 
-- The crash handler's private [miniz header](../DalamudCrashHandler/miniz.h) disables unused stdio-based ZIP APIs with `MINIZ_NO_STDIO`. Troubleshooting-pack exports continue to use callback and memory APIs.
+- The crash handler's private [miniz header](../DalamudCrashHandler/miniz.h) disables unused stdio-based ZIP APIs with `MINIZ_NO_STDIO`.
 - The standalone SRELL [sample](../lib/srell3_009/misc/sample01.cpp) and [Unicode generator](../lib/srell3_009/unicode/updataout.cpp) match diagnostic format specifiers to their argument types. These changes do not modify the regex engine used by Boot.
 
 ## Build and dependencies
@@ -229,13 +244,14 @@ Managed callback identity uses method and receiver reference across delegate typ
 | `sqlite-net-pcl`: **1.9.172 -> 1.11.285** | Updates the database dependency/native packaging graph to SQLitePCLRaw 3.0.3 and SourceGear.sqlite3 3.53.3. |
 | Injector direct `System.Security.Cryptography.Pkcs` **8.0.2** | Overrides PeNet's transitive 8.0.1 dependency. |
 | Standalone testbed direct `Newtonsoft.Json` **13.0.4** | Overrides the old 9.0.1 resolution through Veldrid in the project that disables central package management. |
+| [Lumina.Excel.Generator](../lib/Directory.Build.targets) YamlDotNet **16.3.0 -> 18.1.2** | Applies the override only to this generator and only while it references 16.3.0. |
 
 ## Fork identity and documentation
 
-- README and About/Changelog windows identify **Dalamud Plus / ConfoundedHermit/DalamudPlus** and direct fork support to its issue tracker.
+- The README and Changelog window direct support requests to the **Dalamud Plus** issue tracker. About links to `ConfoundedHermit/DalamudPlus` and identifies the upstream source separately.
 - CODEOWNERS changes from the upstream maintainer group to `@ConfoundedHermit`.
 - The contribution policy accepts AI-assisted contributions with contributor responsibility, replacing upstream's prohibition.
-- README replaces an obsolete component entry and adds build/test, release ZIP/checksum, injection/directory-override, Wine, and launcher-reversion instructions.
+- README removes the obsolete `Dalamud.Injector.Boot` entry and adds build/test, release ZIP/checksum, injection/directory-override, Wine, and launcher-reversion instructions.
 - New bug/feature issue forms collect reproduction/use cases, fork tag/commit, launcher/host, GPU/driver, frame generation, ReShade/overlays, plugin details, and supporting logs.
 - New [FORK-MAINTENANCE.md](FORK-MAINTENANCE.md) defines upstream mirror `master`, fork development/release `main`, upstream ingestion, automation settings, and release handling.
 
@@ -243,7 +259,7 @@ Managed callback identity uses method and receiver reference across delegate typ
 
 ### Build CI
 
-[Build CI](../.github/workflows/main.yml) uses explicit read-only repository permissions and removes upstream certificate signing, attestation, and distribution-repository deployment. The PR API-compatibility job moves from .NET 7 to .NET 10.0.100. Checkout steps across workflows are pinned to checkout v4.3.1 by SHA.
+[Build CI](../.github/workflows/main.yml) uses explicit read-only repository permissions and removes upstream certificate signing, attestation, and distribution-repository deployment. The Windows build stops if `Dalamud.csproj` fails so a successful injector build cannot mask the failure. Checkout steps across workflows are pinned to checkout v4.3.1 by SHA.
 
 Debug and Release jobs record the selected .NET environment and run VSTest crash-blame diagnostics with mini dumps, normal console logging, and TRX results under `TestResults`. ProcDump setup is best-effort, with standard blame diagnostics retained if setup fails. Failed jobs upload per-configuration results and matching `cimgui`, `cimplot`, and `cimguizmo` DLLs/PDBs as diagnostic artifacts retained for seven days.
 
@@ -257,25 +273,27 @@ New [release.yml](../.github/workflows/release.yml) handles published fork relea
 
 [Changelog generation](../.github/generate_changelog.py) changes from latest-numeric-tag/associated-PR queries and Discord posting to offline Git generation for an explicit fork tag. It accepts an ancestral previous tag or selects the nearest reachable earlier fork release. Direct and merge commits include authors and commit/compare links, with escaped subjects/authors.
 
-Release-note publication replaces only a marked generated section and preserves handwritten text. Tag pushes/manual dispatch produce Markdown artifacts; published releases use a separate write-permission job to update notes. PR API queries, the `requests` dependency, and Discord webhook publication are removed.
+The [changelog workflow](../.github/workflows/generate-changelog.yml) restricts tag pushes to `dalamud-plus/v*` and requires an explicit release tag for manual runs from `main`. On release publication, a separate job with write permission replaces only the generated section and preserves handwritten notes. The workflow drops the `requests` dependency and Discord webhook.
 
 ### Upstream integration
 
 New [upstream-sync.yml](../.github/workflows/upstream-sync.yml) and [sync_upstream.py](../.github/sync_upstream.py) maintain the clean upstream mirror and open integration PRs into `main`. They fetch tips without tags, stop on mirror divergence or merge conflicts, prepare a merge on a detached checkout, and publish the mirror/candidate branch through a non-forcing atomic push. Candidate branches identify the source revision pair, and existing closed PRs for that pair are respected.
 
-The fork imported upstream **15.0.4.1** on 2026-11-19 (`3bb250ae6`), **15.0.4.2** on 2026-12-01 (`bc2ec5942`), and **15.0.4.3** on 2026-12-12 (`937dc9dba`). The plugin API level remains 15. The [maintenance guide](FORK-MAINTENANCE.md#ingest-upstream-changes) directs manual conflict resolution to a separate integration branch and draft PR. Landing it with a merge commit preserves the imported upstream history.
+The [maintenance guide](FORK-MAINTENANCE.md#ingest-upstream-changes) directs manual conflict resolution to a separate integration branch and draft PR. Landing it with a merge commit preserves the imported upstream history.
 
 ### Dependency updates and backups
 
-[Submodule automation](../tools/update-fork-submodule.py) replaces forced master-targeting branches with detached worktrees and immutable update branches targeting fork `main`. It can update ClientStructs or Lumina.Excel and opens PRs for those updates. Scheduled runs require `ENABLE_SUBMODULE_UPDATES=true`.
+[Submodule automation](../tools/update-fork-submodule.py) prepares ClientStructs and Lumina.Excel updates in detached worktrees. It opens PRs from immutable branches targeting `main` in place of forced updates to branches targeting `master`. Scheduled runs require `ENABLE_SUBMODULE_UPDATES=true`.
 
-[Backup automation](../tools/mirror-fork.py) replaces unconditional daily forced pushes to upstream forge mirrors with optional fork-owned GitLab/Codeberg destinations. Pushes are atomic per destination, without forcing or deleting refs. Scheduled runs require `ENABLE_MIRROR_BACKUP=true` and configured destinations/keys.
+[Backup automation](../tools/mirror-fork.py) replaces daily forced pushes with optional backups to fork-owned GitLab and Codeberg mirrors every six hours. Pushes are atomic per destination, without forcing or deleting refs. Scheduled runs require `ENABLE_MIRROR_BACKUP=true` and configured destinations/keys.
 
-Upstream sync, dependency updates, and backups run on six-hour schedules, with manual dispatch available. `tag-build.yml` and `rollup.yml` are removed from `main`, retiring automatic numeric tagging and the upstream `api16` rollup.
+The new upstream sync runs every six hours or on manual dispatch. `tag-build.yml` and `rollup.yml` are removed from `main`, retiring automatic numeric tagging and the upstream `api16` rollup.
 
 ## Regression-test additions
 
 New fixtures cover snapshot allocation and resize, backend construction and admission, draw-list and texture dispatch synchronization, secondary viewports, native presentation lock handoff, asynchronous shutdown, duplicate hooks and add-on dispatch.
+
+[Native overlay tests](../Dalamud.Test/Game/NativeUi/OverlayAddonTests.cs) use stack-allocated nodes to check distinct IDs, removal during callbacks, owner isolation, reattachment and detach retries. They also distinguish resource and kernel textures. The [self-test window](../Dalamud/Interface/Internal/Windows/SelfTest/SelfTestWindow.cs) cleans up the current step before skipping it.
 
 [Swap-chain tests](../Dalamud.Test/Interface/SwapChainInspectionTests.cs) check exact NvPresent ownership, conflicting method owners, misleading filenames, bounded ReShade traversal and cycles. [Initialization tests](../Dalamud.Test/Interface/BackendInitializationAdmissionTests.cs) exercise failures and retries against a controlled game target. [Shutdown tests](../Dalamud.Test/Interface/InterfaceShutdownTests.cs) dispatch registered chain and runtime callbacks, check revocation without a second resize notification and verify that cleanup drains the old receiver before another can attach.
 
@@ -289,8 +307,12 @@ The blocking simulated ReShade dispatcher uses a dedicated long-running task ins
 
 New `DevPluginPathValidationCacheTests`, `DevPluginLocationEditorTests`, and `DevPluginPathInputTests` cover bounded/background checks, stale observations, invalidation and queue order, submitted-edit acceptance/rejection, cancellation and duplicates, hidden fields, and native ImGui input restoration.
 
-Cache test coordination uses dedicated driver threads, and editor/shutdown coordinators await progress signals so shared ThreadPool probes and unload work can run on constrained runners. [Dalamud.Test.csproj](../Dalamud.Test/Dalamud.Test.csproj) always refreshes `Dalamud.Boot.dll` and the three native ImGui binding DLLs from the current configuration's build outputs. Commit `07df6f342` records 355 passing tests in Release and Debug, with Debug limited to two logical processors; the earlier hosted Release access violation remains unresolved in that record.
+Cache test coordination uses dedicated driver threads, and editor/shutdown coordinators await progress signals so shared ThreadPool probes and unload work can run on constrained runners. [Dalamud.Test.csproj](../Dalamud.Test/Dalamud.Test.csproj) always refreshes `Dalamud.Boot.dll` and the three native ImGui binding DLLs from the current configuration's build outputs.
 
 New [archive extraction](../Dalamud.Test/Plugin/PluginArchiveExtractionTests.cs), [path validation](../Dalamud.Test/Plugin/PluginArchivePathValidationTests.cs), and [install failure](../Dalamud.Test/Plugin/PluginArchiveInstallFailureTests.cs) fixtures cover ZIP layout compatibility, containment checks, preservation of an existing version on manifest rejection, and cleanup after a load exception.
 
+[Changelog tests](../Dalamud.Test/Plugin/InstalledPluginChangelogTests.cs) cover replacement, stale writes, blank notes and manifest fallback. [Repository tests](../Dalamud.Test/Plugin/PluginRepositoryRefreshTests.cs) change a URL during a download and check that existing callers wait for the new list. [Settings tests](../Dalamud.Test/Interface/SettingsIntegrationTests.cs) exercise concurrent visibility changes, preview save and discard, and startup assertion preferences.
+
 File dialog, console, plugin installer and profile removal tests exercise blocked workers, stale results, progress during edits and partial failure. [Configuration](../Dalamud.Test/Configuration/DalamudConfigurationTests.cs) and [scoped storage](../Dalamud.Test/Storage/ReliableFileStorageTests.Scoped.cs) tests cover queued writes, competing reads and unload. Plugin creation, IPC and SeString fixtures check scheduler behavior, delegate replacement and malformed input.
+
+The shutdown and automatic export tests let the coordinator release blocked work and use cancellation to bound the wait. [IPC unload tests](../Dalamud.Test/Plugin/CallGateChannelTests.cs) allow time between collection attempts while the channel remains alive. [Storage tests](../Dalamud.Test/Storage/ReliableFileStorageTests.cs) run their concurrent workload separately from other test collections.

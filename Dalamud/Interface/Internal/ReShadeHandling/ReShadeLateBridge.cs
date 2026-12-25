@@ -50,14 +50,15 @@ internal sealed unsafe class ReShadeLateBridge : IDisposable
 
     /// <summary>Attaches only after Boot confirms the complete early registration and live proxy methods.</summary>
     /// <param name="module">The verified ReShade module.</param>
+    /// <param name="proxy">The game-facing swap chain held by the inspection.</param>
     /// <param name="present">The proxy's Present address.</param>
     /// <param name="resize">The proxy's ResizeBuffers address.</param>
     /// <param name="admission">The game's event and publication state.</param>
     /// <param name="draw">Attempts to consume a reserved publication.</param>
     /// <returns>The attached receiver, or null to continue drawing at game Present.</returns>
-    internal static ReShadeLateBridge? TryAttach(nint module, nint present, nint resize, ReShadeEventAdmission admission, Action draw)
+    internal static ReShadeLateBridge? TryAttach(nint module, nint proxy, nint present, nint resize, ReShadeEventAdmission admission, Action draw)
     {
-        if (module == 0 || present == 0 || resize == 0 || present == resize ||
+        if (module == 0 || proxy == 0 || present == 0 || resize == 0 || present == resize ||
             admission == null || draw == null || Volatile.Read(ref receiver) != null)
             return null;
 
@@ -68,7 +69,7 @@ internal sealed unsafe class ReShadeLateBridge : IDisposable
                 boot = (nint)GetModuleHandleW(name);
 
             using var library = ModuleReference.FromAddress(boot);
-            if (library?.DangerousGetHandle() != boot || !NativeLibrary.TryGetExport(boot, "BootReShadeBindLate", out var address))
+            if (library?.DangerousGetHandle() != boot || !NativeLibrary.TryGetExport(boot, "BootReShadeBindLateV2", out var address))
                 return null;
 
             using var owner = ModuleReference.FromAddress(address);
@@ -86,8 +87,8 @@ internal sealed unsafe class ReShadeLateBridge : IDisposable
                 (nint)(delegate* unmanaged[Cdecl]<nint, nint, RECT*, RECT*, uint, RECT*, void>)&Present,
                 (nint)(delegate* unmanaged[Cdecl]<nint, void>)&ReShadePresent,
             };
-            var bind = (delegate* unmanaged[Cdecl]<nint, nint, nint, nint*, int>)address;
-            if (bind(module, present, resize, callbacks) != 1)
+            var bind = (delegate* unmanaged[Cdecl]<nint, nint, nint, nint, nint*, int>)address;
+            if (bind(module, proxy, present, resize, callbacks) != 1)
                 return null;
 
             var target = new ReShadeLateBridge(admission, draw);

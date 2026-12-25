@@ -1,56 +1,12 @@
 #include "reshade_module.h"
 
-#include <format>
-#include <memory>
+#include <new>
 #include <span>
-
-#include <bcrypt.h>
 #include <Psapi.h>
 
 #include "utils.h"
 
 namespace {
-    // Official Full x64 releases only. Each row also pins the proxy's Present and ResizeBuffers.
-    constexpr reshade::build builds[] = {
-        {5487616, "EC9245D05C11751F2AC0D2256E6921AD8FB36BE9172EF6D587856591EB729A25", 18, 0x3c9d0, 0x3d790, 0x16c860, 0x16cc80},
-        {5592064, "0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7", 20, 0x3fe90, 0x40cb0, 0x17f910, 0x17ffc0},
-        {5761536, "3077D9683D2A567DC86C2D936D817B6E9CB7BDD31F060EB8223F6ABD6ADDC75B", 21, 0x3fbe0, 0x40ac0, 0x171fb0, 0x1723d0},
-        {5757440, "DF86E94E6ED75C8CC19866A33064CA6467E6122F8BCDB595F8D234241540852B", 21, 0x3fbd0, 0x40ab0, 0x172350, 0x172770},
-    };
-
-    const reshade::build* identify(HMODULE image) {
-        const auto path = utils::loaded_module(image).path();
-        if (!path)
-            return nullptr;
-
-        const auto handle = CreateFileW(path->c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (handle == INVALID_HANDLE_VALUE)
-            return nullptr;
-
-        const std::unique_ptr<void, decltype(&CloseHandle)> file(handle, CloseHandle);
-        LARGE_INTEGER size;
-        if (!GetFileSizeEx(handle, &size))
-            return nullptr;
-
-        for (const auto& candidate : builds) {
-            if (candidate.size != size.QuadPart)
-                continue;
-
-            const auto bytes = std::make_unique_for_overwrite<UCHAR[]>(candidate.size);
-            DWORD read;
-            UCHAR digest[32];
-            if (!ReadFile(handle, bytes.get(), candidate.size, &read, nullptr) || read != candidate.size ||
-                BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, bytes.get(), read, digest, sizeof(digest)) < 0)
-                return nullptr;
-
-            std::string hex;
-            for (const auto b : digest)
-                std::format_to(std::back_inserter(hex), "{:02X}", b);
-            return hex == candidate.sha256 ? &candidate : nullptr;
-        }
-        return nullptr;
-    }
-
     bool is_initialized_image(HMODULE image) {
         // DONT_RESOLVE_DLL_REFERENCES mappings expose the same image and exports,
         // but the loader has no entry point for them. Never call an unresolved image.
@@ -64,24 +20,37 @@ namespace {
             ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const BYTE*>(image) + dos.e_lfanew, &nt, sizeof(nt), nullptr) &&
             nt.Signature == IMAGE_NT_SIGNATURE && nt.FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 &&
             nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+            // The signed, limited edition exports the same API but cannot register event 72.
+            // Exclude certificate-bearing images. Actual delivery still has to qualify at runtime.
+            nt.OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_SECURITY &&
+            !nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].Size &&
             nt.OptionalHeader.AddressOfEntryPoint != 0 && nt.OptionalHeader.AddressOfEntryPoint < loaded.SizeOfImage &&
             loaded.EntryPoint == reinterpret_cast<const BYTE*>(image) + nt.OptionalHeader.AddressOfEntryPoint;
     }
 
-    bool is_entry(HMODULE image, FARPROC address, DWORD rva) {
+    bool is_entry(HMODULE image, const void* address) {
         MEMORY_BASIC_INFORMATION page;
-        return reinterpret_cast<uintptr_t>(address) == reinterpret_cast<uintptr_t>(image) + rva &&
-            VirtualQuery(reinterpret_cast<const void*>(address), &page, sizeof(page)) == sizeof(page) &&
+        return address && VirtualQuery(address, &page, sizeof(page)) == sizeof(page) &&
             page.AllocationBase == image && page.Type == MEM_IMAGE && page.State == MEM_COMMIT &&
             (page.Protect == PAGE_EXECUTE || page.Protect == PAGE_EXECUTE_READ ||
              page.Protect == PAGE_EXECUTE_READWRITE || page.Protect == PAGE_EXECUTE_WRITECOPY);
     }
 
     reshade::module_reference unique_module() noexcept {
-        HMODULE images[1024];
+        HMODULE local[256];
+        HMODULE* images = local;
         DWORD needed;
-        if (!EnumProcessModules(GetCurrentProcess(), images, sizeof(images), &needed) || needed > sizeof(images))
+        if (!EnumProcessModules(GetCurrentProcess(), local, sizeof(local), &needed))
             return {nullptr, FreeLibrary};
+
+        std::unique_ptr<HMODULE[]> overflow;
+        if (needed > sizeof(local)) {
+            const auto capacity = needed;
+            overflow.reset(new (std::nothrow) HMODULE[capacity / sizeof(HMODULE)]);
+            images = overflow.get();
+            if (!images || !EnumProcessModules(GetCurrentProcess(), images, capacity, &needed) || needed > capacity)
+                return {nullptr, FreeLibrary};
+        }
 
         reshade::module_reference selected(nullptr, FreeLibrary);
         for (const auto image : std::span(images, needed / sizeof(HMODULE))) {
@@ -108,12 +77,15 @@ namespace {
     }
 }
 
-bool reshade::build::matches_proxy(HMODULE image, void* present, void* resize) const noexcept {
-    // The verified image is retained for the process lifetime. A second dispatcher
-    // could have loaded between registration and managed swap chain discovery.
-    return unique_module().get() == image &&
-        is_entry(image, reinterpret_cast<FARPROC>(present), present_rva) &&
-        is_entry(image, reinterpret_cast<FARPROC>(resize), resize_rva);
+bool reshade::matches_proxy(HMODULE image, const void* proxy, const void* present, const void* resize) noexcept {
+    // The managed inspection holds the actual ReShade proxy while binding. Recheck its
+    // live IDXGISwapChain slots in case another overlay changed them during discovery.
+    const void* table = nullptr;
+    const void* slots[14]{};
+    return proxy && present != resize && unique_module().get() == image &&
+        ReadProcessMemory(GetCurrentProcess(), proxy, &table, sizeof(table), nullptr) && table &&
+        ReadProcessMemory(GetCurrentProcess(), table, slots, sizeof(slots), nullptr) &&
+        slots[8] == present && slots[13] == resize && is_entry(image, present) && is_entry(image, resize);
 }
 
 reshade::verified_module reshade::find_module() try {
@@ -123,11 +95,13 @@ reshade::verified_module reshade::find_module() try {
 
     const auto addon = GetProcAddress(selected.get(), "ReShadeRegisterAddon");
     const auto event = GetProcAddress(selected.get(), "ReShadeRegisterEventForAddon");
-    const auto binding = identify(selected.get());
-    if (!binding || !is_entry(selected.get(), addon, binding->addon_rva) || !is_entry(selected.get(), event, binding->event_rva))
+    const auto version = GetProcAddress(selected.get(), "ReShadeVersion");
+    if (!version || !utils::loaded_module(selected.get()).owns_address(reinterpret_cast<const void*>(version)) ||
+        addon == event || !is_entry(selected.get(), reinterpret_cast<const void*>(addon)) ||
+        !is_entry(selected.get(), reinterpret_cast<const void*>(event)))
         return {};
 
-    return {std::move(selected), binding, reinterpret_cast<decltype(verified_module::register_addon)>(addon),
+    return {std::move(selected), reinterpret_cast<decltype(verified_module::register_addon)>(addon),
             reinterpret_cast<decltype(verified_module::register_event)>(event)};
 } catch (...) {
     return {};

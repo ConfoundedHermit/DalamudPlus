@@ -29,7 +29,7 @@ internal partial class InterfaceManager
 
         var methods = inspection.GameMethods;
         var admission = new ReShadeEventAdmission();
-        var bridge = ReShadeLateBridge.TryAttach(target.Module, methods.Present, methods.ResizeBuffers, admission, this.DrawAfterReShade);
+        var bridge = ReShadeLateBridge.TryAttach(target.Module, this.inspectedChain, methods.Present, methods.ResizeBuffers, admission, this.DrawAfterReShade);
         if (bridge == null)
         {
             Log.Information("ReShade has no matching startup registration. Drawing before effects.");

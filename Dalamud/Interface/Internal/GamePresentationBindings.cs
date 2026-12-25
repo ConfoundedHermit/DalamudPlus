@@ -5,6 +5,8 @@ using Dalamud.Game;
 
 using Iced.Intel;
 
+using KernelSwapChain = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.SwapChain;
+
 namespace Dalamud.Interface.Internal;
 
 /// <summary>Resolves the game's presentation and resize entry points from the current client.</summary>
@@ -12,6 +14,8 @@ internal sealed unsafe class GamePresentationBindings
 {
     // The hook owns the entry prologue. Monitor the remaining instructions for this session.
     private const int HookPrologue = 0x20;
+
+    private static readonly int DxgiOffset = (int)Marshal.OffsetOf<KernelSwapChain>(nameof(KernelSwapChain.DXGISwapChain));
 
     private readonly byte[] presentBody;
 
@@ -37,8 +41,8 @@ internal sealed unsafe class GamePresentationBindings
             throw new InvalidOperationException("Game presentation requires the original game code.");
 
         var module = scanner.Module;
-        var call = Single(scanner.ScanAllText("E8 ?? ?? ?? ?? C6 46 79 00 EB 40"), "Present");
-        var marker = Single(scanner.ScanAllText("48 8B F9 45 33 E4 48 8B 49 68 48 85 C9 74 ?? 48 8B 01"), "Resize");
+        var call = Single(scanner.ScanAllText("E8 ?? ?? ?? ?? C6 46 79 00 EB"), "Present");
+        var marker = Single(scanner.ScanAllText($"48 ?? ?? 45 ?? E4 48 8B 49 {DxgiOffset:X2} 48 85 C9 74 ?? 48 8B 01"), "Resize");
         using var pe = new PEReader((byte*)scanner.SearchBase, module.ModuleMemorySize, isLoadedImage: true);
         var directory = pe.PEHeaders.PEHeader!.ExceptionTableDirectory;
         var image = new ReadOnlySpan<byte>((void*)scanner.SearchBase, module.ModuleMemorySize);
@@ -106,19 +110,28 @@ internal sealed unsafe class GamePresentationBindings
     {
         // self->DXGISwapChain->Present(interval, 0), using IDXGISwapChain slot 8.
         // Imports use RIP-relative calls. A second indirect dispatch could present a partial frame.
-        ReadOnlySpan<byte> dispatch = [0x49, 0x8B, 0x4F, 0x68, 0x45, 0x33, 0xC0, 0x8B, 0xD7, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x40];
+        Instruction chain = default, flags = default, interval = default, table = default;
         var found = false;
         foreach (var instruction in Decoder.Create(64, code.ToArray()))
         {
             if (instruction.IsInvalid)
                 return false;
-            if (instruction.FlowControl is not (FlowControl.IndirectCall or FlowControl.IndirectBranch) || instruction.IsIPRelativeMemoryOperand)
-                continue;
+            if (instruction.FlowControl is FlowControl.IndirectCall or FlowControl.IndirectBranch && !instruction.IsIPRelativeMemoryOperand)
+            {
+                if (found || chain.IP < HookPrologue ||
+                    !LoadsPointer(chain, Register.RCX, Register.R15, DxgiOffset) ||
+                    !UsesRegisters(flags, Mnemonic.Xor, Register.R8D, Register.R8D) ||
+                    !UsesRegisters(interval, Mnemonic.Mov, Register.EDX, Register.EDI) ||
+                    !LoadsPointer(table, Register.RAX, Register.RCX, 0) || !CallsSlot(instruction, 8))
+                    return false;
 
-            var end = (int)instruction.NextIP;
-            if (found || end < HookPrologue + dispatch.Length || !code[..end].EndsWith(dispatch))
-                return false;
-            found = true;
+                found = true;
+            }
+
+            chain = flags;
+            flags = interval;
+            interval = table;
+            table = instruction;
         }
 
         return found;
@@ -126,25 +139,47 @@ internal sealed unsafe class GamePresentationBindings
 
     private static bool CoversResize(ReadOnlySpan<byte> code)
     {
+        // Verify both register operations left open by the resize signature.
+        var decoder = Decoder.Create(64, code.ToArray());
+        if (!UsesRegisters(decoder.Decode(), Mnemonic.Mov, Register.RDI, Register.RCX) ||
+            !UsesRegisters(decoder.Decode(), Mnemonic.Xor, Register.R12D, Register.R12D))
+            return false;
+
         // The resize hook must cover both ResizeBuffers (slot 13) and GetBuffer(0, ...) (slot 9).
-        ReadOnlySpan<byte> getBuffer = [0x33, 0xD2, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x48];
+        Instruction index = default, table = default;
         var resized = false;
-        foreach (var instruction in Decoder.Create(64, code.ToArray()))
+        foreach (var instruction in decoder)
         {
             if (instruction.IsInvalid)
                 return false;
-            if (instruction.FlowControl != FlowControl.IndirectCall || instruction.Op0Kind != OpKind.Memory ||
-                instruction.MemoryBase != Register.RAX || instruction.MemoryIndex != Register.None)
-                continue;
-
-            if (instruction.MemoryDisplacement64 == 13 * sizeof(ulong))
+            if (CallsSlot(instruction, 13))
                 resized = true;
-            else if (resized && code[..(int)instruction.NextIP].EndsWith(getBuffer))
+            else if (resized && CallsSlot(instruction, 9) && LoadsPointer(table, Register.RAX, Register.RCX, 0) &&
+                     UsesRegisters(index, Mnemonic.Xor, Register.EDX, Register.EDX))
                 return true;
+
+            index = table;
+            table = instruction;
         }
 
         return false;
     }
+
+    // Compare decoded operands so equivalent encodings of the same operation are interchangeable.
+    private static bool UsesRegisters(in Instruction op, Mnemonic mnemonic, Register destination, Register source) =>
+        op.Mnemonic == mnemonic && op.Op0Kind == OpKind.Register && op.Op0Register == destination &&
+        op.Op1Kind == OpKind.Register && op.Op1Register == source;
+
+    private static bool LoadsPointer(in Instruction op, Register destination, Register source, int offset) =>
+        op.Code == Code.Mov_r64_rm64 && op.Op0Register == destination && op.Op1Kind == OpKind.Memory &&
+        IsAddress(op, source, offset);
+
+    private static bool CallsSlot(in Instruction op, int slot) =>
+        op.Code == Code.Call_rm64 && op.Op0Kind == OpKind.Memory && IsAddress(op, Register.RAX, slot * sizeof(ulong));
+
+    private static bool IsAddress(in Instruction op, Register source, int offset) =>
+        op.MemoryBase == source && op.MemoryIndex == Register.None && op.MemorySegment == Register.DS &&
+        op.MemoryDisplacement64 == (ulong)offset;
 
     private static RuntimeFunction FindFunction(ReadOnlySpan<byte> image, ReadOnlySpan<RuntimeFunction> functions, int address)
     {

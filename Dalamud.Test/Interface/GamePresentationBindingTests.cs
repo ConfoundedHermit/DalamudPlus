@@ -46,6 +46,38 @@ public class GamePresentationBindingTests
     }
 
     [Theory]
+    [InlineData(Present + 0x40 + 5, "31C0")] // xor r8d,r8d
+    [InlineData(Present + 0x40 + 7, "89FA")] // mov edx,edi
+    [InlineData(Marker + 1, "89CF")] // mov rdi,rcx
+    [InlineData(Marker + 4, "31E4")] // xor r12d,r12d
+    [InlineData(Marker + 0x40, "31D2")] // xor edx,edx
+    [InlineData(Present + 0x40 + 12, "FF9040000000")] // Same slot with a wider displacement.
+    public void EquivalentEncodingsPreserveTheDispatch(int offset, string encoding)
+    {
+        var image = CreateImage();
+        Convert.FromHexString(encoding).CopyTo(image, offset);
+        using var client = new Client(image);
+        Assert.True(client.Bind().HasFullFramePresent());
+    }
+
+    [Theory]
+    [InlineData(Present + 0x40 + 5, "31C8")] // Flags depend on another register.
+    [InlineData(Present + 0x40 + 7, "89FE")] // Interval written to the wrong register.
+    [InlineData(Present + 0x40 + 9, "488B02")] // Table read from the wrong object.
+    [InlineData(Present + 0x40 + 12, "FF6040")] // Jump instead of call.
+    [InlineData(Marker + 1, "89F9")] // Wrong destination for the swap chain.
+    [InlineData(Marker + 4, "09E4")] // Does not clear r12d.
+    [InlineData(Marker + 0x40, "31CA")] // Nonzero buffer index possible.
+    [InlineData(Marker + 0x40 + 2, "488B02")] // GetBuffer on a different table.
+    public void ChangedOperandsDoNotQualify(int offset, string encoding)
+    {
+        var image = CreateImage();
+        Convert.FromHexString(encoding).CopyTo(image, offset);
+        using var client = new Client(image);
+        Assert.Throws<InvalidOperationException>(() => client.Bind());
+    }
+
+    [Theory]
     [InlineData(Call + 1)]
     [InlineData(Present)]
     [InlineData(Present + 0x32)]
@@ -116,6 +148,7 @@ public class GamePresentationBindingTests
         BitConverter.GetBytes(Present - Call - 5).CopyTo(image, Call + 1);
         byte[] dispatch = [0x49, 0x8B, 0x4F, 0x68, 0x45, 0x33, 0xC0, 0x8B, 0xD7, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x40];
         dispatch.CopyTo(image, Present + 0x40 + padding);
+        new byte[] { 0x48, 0x8B, 0xF9, 0x45, 0x33, 0xE4 }.CopyTo(image, Marker);
         new byte[] { 0xFF, 0x50, 0x68 }.CopyTo(image, Marker + 0x20);
         new byte[] { 0x33, 0xD2, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x48 }.CopyTo(image, Marker + 0x40);
 

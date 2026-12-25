@@ -72,7 +72,7 @@ target_include_directories(Dalamud.Boot PRIVATE
     "${LIB_DIR}/safetyhook"
     "${LIB_DIR}/srell3_009/single-header"
     "${LIB_DIR}/TsudaKageyu-minhook/include")
-target_link_libraries(Dalamud.Boot PRIVATE Version Shlwapi Comctl32 Dxgi Bcrypt)
+target_link_libraries(Dalamud.Boot PRIVATE Version Shlwapi Comctl32 Dxgi)
 
 add_custom_command(TARGET Dalamud.Boot POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different

@@ -5,7 +5,7 @@
 #include <fstream>
 
 #include <Windows.h>
-#include <processsnapshot.h>
+#include <Psapi.h>
 #include <nlohmann/json.hpp>
 
 #include "globals.h"
@@ -16,7 +16,6 @@
 namespace {
     std::atomic_flag attempted{};
     std::atomic<HMODULE> completed{};
-    const reshade::build* registered_build;
 
     bool default_mode(const char* path) {
         if (!*path)
@@ -36,11 +35,7 @@ namespace {
     }
 
     bool known_layout(HMODULE ntdll) {
-        if (!ntdll || GetProcAddress(ntdll, "wine_get_version"))
-            return false;
-
-        // SameTebFlags is private. Require a known x64 layout and verify the primary
-        // thread's flags too. Refuse unknown OS builds and incomplete enumerations.
+        // Only these x64 layouts permit reading the private SameTebFlags field.
         const auto version = utils::loaded_module(ntdll).get_file_version();
         if (!version || version->get().dwFileVersionMS != MAKELONG(0, 10))
             return false;
@@ -52,23 +47,33 @@ namespace {
         }
     }
 
-    // Windows can already have dedicated loader workers for mapping imports.
-    // Never admit general thread pool workers, even when idle or starting in ntdll.
-    bool only_loader_workers(HMODULE ntdll) {
+    bool exclusive_startup(const reshade::snapshot_api& api, HMODULE ntdll, bool known, const void* entry) {
         HPSS snapshot;
-        if (PssCaptureSnapshot(GetCurrentProcess(), PSS_CAPTURE_THREADS, 0, &snapshot) != ERROR_SUCCESS)
+        if (api.capture(GetCurrentProcess(), PSS_CAPTURE_THREADS, 0, &snapshot) != ERROR_SUCCESS)
             return false;
 
         bool primary = false;
         HPSSWALK marker;
-        DWORD status = PssWalkMarkerCreate(nullptr, &marker);
+        DWORD status = api.create_marker(nullptr, &marker);
         if (status == ERROR_SUCCESS) {
             PSS_THREAD_ENTRY thread{};
-            while ((status = PssWalkSnapshot(snapshot, PSS_WALK_THREADS, marker, &thread, sizeof(thread))) == ERROR_SUCCESS) {
+            while ((status = api.walk(snapshot, PSS_WALK_THREADS, marker, &thread, sizeof(thread))) == ERROR_SUCCESS) {
+                if (thread.ProcessId != GetCurrentProcessId() || thread.Flags != PSS_THREAD_FLAGS_NONE)
+                    break;
+
+                // Without a known layout, require the executable's initial thread alone.
+                // An ntdll start address cannot distinguish a loader worker from a pool thread.
+                if (!known) {
+                    if (primary || thread.ThreadId != GetCurrentThreadId() || !entry || thread.Win32StartAddress != entry)
+                        break;
+                    primary = true;
+                    continue;
+                }
+
                 constexpr size_t same_teb_flags = 0x17ee;
                 constexpr USHORT initial_thread = 0x400, ran_process_init = 0x20, loader_worker = 0x2000;
                 USHORT flags;
-                if (thread.ProcessId != GetCurrentProcessId() || !thread.TebBaseAddress ||
+                if (!thread.TebBaseAddress ||
                     !ReadProcessMemory(GetCurrentProcess(), static_cast<BYTE*>(thread.TebBaseAddress) + same_teb_flags,
                                        &flags, sizeof(flags), nullptr))
                     break;
@@ -81,9 +86,9 @@ namespace {
                     break;
                 }
             }
-            PssWalkMarkerFree(marker);
+            api.free_marker(marker);
         }
-        PssFreeSnapshot(GetCurrentProcess(), snapshot);
+        api.release(GetCurrentProcess(), snapshot);
         return primary && status == ERROR_NO_MORE_ITEMS;
     }
 }
@@ -109,18 +114,30 @@ const char* reshade::register_at_entrypoint(const char* configuration_path) noex
         return "could not retain Boot";
     module_reference boot(retained, FreeLibrary);
     const auto ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (retained != g_hModule || !known_layout(ntdll))
+    const auto kernel = GetModuleHandleW(L"kernel32.dll");
+    if (retained != g_hModule || !ntdll || !kernel || GetProcAddress(ntdll, "wine_get_version"))
         return unsafe_start;
 
-    // All module discovery, hashing, configuration and callback preparation precede
-    // this guard. The pinned registration calls support use during DLL initialization.
+    const snapshot_api api(kernel);
+    if (!api)
+        return unsafe_start;
+
+    const bool known = known_layout(ntdll);
+    MODULEINFO executable{};
+    if (!known && (!GetModuleInformation(GetCurrentProcess(), g_hGameInstance, &executable, sizeof(executable)) ||
+                   executable.lpBaseOfDll != g_hGameInstance))
+        return unsafe_start;
+
+    // Finish discovery, configuration and callback preparation before taking the loader lock.
     const startup_window window(ntdll);
-    if (!window || !only_loader_workers(ntdll))
+    if (!window || !exclusive_startup(api, ntdll, known, executable.EntryPoint))
         return unsafe_start;
 
     // No game code, message pump, thread creation, CLR or DXGI calls between the
     // owner check and completion. The qualified SDK calls run synchronously here.
-    if (!module.register_addon(retained, module.binding->api))
+    // Request the SDK contract used by our seven callbacks. ReShade checks compatibility.
+    constexpr uint32_t addon_api = 18;
+    if (!module.register_addon(retained, addon_api))
         return "add-on registration failed";
 
     // ReShade now owns this registration, even if a later callback cannot be published.
@@ -129,7 +146,6 @@ const char* reshade::register_at_entrypoint(const char* configuration_path) noex
     for (const auto& listener : events)
         module.register_event(owner, listener.id, listener.entry);
 
-    registered_build = module.binding;
     completed.store(image, std::memory_order_release);
     return "registered inert callbacks at the native entrypoint";
 } catch (...) {
@@ -138,8 +154,8 @@ const char* reshade::register_at_entrypoint(const char* configuration_path) noex
 
 // The managed side verifies swap chain order after NvPresent loads. This only arms
 // our entry points and never changes ReShade's live listener registry.
-extern "C" __declspec(dllexport) int __cdecl BootReShadeBindLate(
-    HMODULE module, void* present, void* resize, void* const* callbacks) noexcept {
+extern "C" __declspec(dllexport) int __cdecl BootReShadeBindLateV2(
+    HMODULE module, const void* proxy, const void* present, const void* resize, void* const* callbacks) noexcept {
     return module && completed.load(std::memory_order_acquire) == module &&
-        registered_build->matches_proxy(module, present, resize) && reshade::bind_callbacks(callbacks);
+        reshade::matches_proxy(module, proxy, present, resize) && reshade::bind_callbacks(callbacks);
 }

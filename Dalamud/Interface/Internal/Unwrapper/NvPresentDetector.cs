@@ -5,6 +5,9 @@ namespace Dalamud.Interface.Internal.Unwrapper;
 /// <summary>Identifies NvPresent from the owner of a swap chain's IUnknown methods.</summary>
 internal static class NvPresentDetector
 {
+    /// <summary>The module used for both the setup check and swap chain ownership.</summary>
+    internal const string ModuleName = "NvPresent64.dll";
+
     /// <summary>Describes the evidence available from recognized swap-chain implementations.</summary>
     internal enum DetectionResult
     {
@@ -22,5 +25,5 @@ internal static class NvPresentDetector
     /// <param name="modulePath">The path of the module owning all three IUnknown slots.</param>
     /// <returns>Whether that owner is NvPresent, independently of any forwarding implementation.</returns>
     internal static bool IsOwner(string modulePath) =>
-        string.Equals(Path.GetFileName(modulePath), "NvPresent64.dll", StringComparison.OrdinalIgnoreCase);
+        string.Equals(Path.GetFileName(modulePath), ModuleName, StringComparison.OrdinalIgnoreCase);
 }

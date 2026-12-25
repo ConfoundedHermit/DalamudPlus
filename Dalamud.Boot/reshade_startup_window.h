@@ -1,8 +1,28 @@
 #pragma once
 
 #include <Windows.h>
+#include <processsnapshot.h>
 
 namespace reshade {
+    // Snapshot support is optional. Resolve every operation, including cleanup,
+    // before taking the loader lock so a missing export only disables registration.
+    struct snapshot_api {
+        decltype(&PssCaptureSnapshot) capture;
+        decltype(&PssFreeSnapshot) release;
+        decltype(&PssWalkMarkerCreate) create_marker;
+        decltype(&PssWalkMarkerFree) free_marker;
+        decltype(&PssWalkSnapshot) walk;
+
+        explicit snapshot_api(HMODULE kernel) noexcept
+            : capture(reinterpret_cast<decltype(capture)>(GetProcAddress(kernel, "PssCaptureSnapshot"))),
+              release(reinterpret_cast<decltype(release)>(GetProcAddress(kernel, "PssFreeSnapshot"))),
+              create_marker(reinterpret_cast<decltype(create_marker)>(GetProcAddress(kernel, "PssWalkMarkerCreate"))),
+              free_marker(reinterpret_cast<decltype(free_marker)>(GetProcAddress(kernel, "PssWalkMarkerFree"))),
+              walk(reinterpret_cast<decltype(walk)>(GetProcAddress(kernel, "PssWalkSnapshot"))) {}
+
+        explicit operator bool() const noexcept { return capture && release && create_marker && free_marker && walk; }
+    };
+
     // A snapshot can exclude existing application threads only. Serialize normal
     // thread initialization from before that snapshot through the final SDK call.
     // Never wait for another loader operation or run managed code under this guard.

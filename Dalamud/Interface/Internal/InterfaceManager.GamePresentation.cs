@@ -37,15 +37,14 @@ internal partial class InterfaceManager
 
     private static unsafe SwapChainInspection? InspectForNvPresent(IDXGISwapChain* chain)
     {
-        // Loading the DLL alone does not establish participation. Avoid changing hook selection
-        // or requiring game-specific signatures for ordinary installations.
-        fixed (char* module = "NvPresent64.dll")
+        // Finish the shared ReShade discovery before sampling NvPresent at hook selection.
+        var reShade = ReShadeAddonInterface.AllReShadeModules;
+        fixed (char* module = NvPresentDetector.ModuleName)
         {
             if (GetModuleHandleW(module) == 0)
                 return null;
         }
 
-        var reShade = ReShadeAddonInterface.AllReShadeModules;
         return SwapChainInspection.Inspect(chain, reShade.Length == 1 ? reShade[0].BaseAddress : 0);
     }
 

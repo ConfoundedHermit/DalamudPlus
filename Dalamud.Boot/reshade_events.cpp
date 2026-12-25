@@ -29,7 +29,7 @@ namespace reshade {
     using namespace api;
     static_assert(sizeof(bool) == 1);
 
-    // Array order is the BootReShadeBindLate ABI. Never subscribe to overlay.
+    // Array order is the BootReShadeBindLateV2 ABI. Never subscribe to overlay.
     const std::array<event, 7> events{{
         {6, reinterpret_cast<void*>(&forward_event<0, swapchain*, bool>)}, // init_swapchain
         {8, reinterpret_cast<void*>(&forward_event<1, swapchain*, bool>)}, // destroy_swapchain

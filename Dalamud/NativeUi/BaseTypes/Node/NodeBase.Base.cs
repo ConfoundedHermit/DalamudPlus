@@ -150,6 +150,17 @@ internal abstract unsafe partial class NodeBase : IDisposable
         }
     }
 
+    /// <summary>Copies the concrete node's overrides for the slots shared by all supported node types.</summary>
+    /// <param name="space">Allocator for the modified table.</param>
+    /// <param name="source">Original node table.</param>
+    /// <returns>The copied node table.</returns>
+    internal static AtkResNode.AtkResNodeVirtualTable* CopyVirtualTable(IMemorySpace* space, AtkResNode.AtkResNodeVirtualTable* source)
+    {
+        var copy = space->Malloc<AtkResNode.AtkResNodeVirtualTable>();
+        IMemorySpace.Copy(source, copy, 1);
+        return copy;
+    }
+
     /// <summary>
     /// Dispose associated resources. If a resource modifies native state directly guard it with isNativeDestructor.
     /// </summary>
@@ -180,10 +191,7 @@ internal abstract unsafe partial class NodeBase : IDisposable
         // Back up original destructor pointer
         this.originalVirtualTable = this.ResNode->VirtualTable;
 
-        // Overwrite virtual table with a custom copy,
-        // Note: Currently there are only 2 virtual functions, but there's no harm in copying more for if they ever add more virtual functions to the game.
-        this.modifiedVirtualTable = (AtkResNode.AtkResNodeVirtualTable*)IMemorySpace.GetUISpace()->AllocateZeroedArray<nint>(4);
-        NativeMemory.Copy(this.ResNode->VirtualTable, this.modifiedVirtualTable, 0x8 * 4);
+        this.modifiedVirtualTable = CopyVirtualTable(IMemorySpace.GetUISpace(), this.originalVirtualTable);
         this.ResNode->VirtualTable = this.modifiedVirtualTable;
 
         // Pin managed function to virtual table entry

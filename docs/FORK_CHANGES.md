@@ -179,7 +179,9 @@ Managed callback identity uses method and receiver reference across delegate typ
 
 - The service drops the unused `AtkUnitBase.FireCallback` hook and registers `NamePlate` listeners on the framework thread. After late injection, it checks that `NamePlate` is ready before opening overlays and listens for logout in case it misses finalization. The global service and plugin scopes return their framework cleanup tasks for asynchronous disposal.
 - The service rejects duplicate registrations by object identity or native address across all layers and owners. Each addon assigns distinct IDs before attachment, including for queued nodes. Setup, update and teardown callbacks skip nodes that earlier callbacks removed.
-- If explicit detachment throws, the error reaches the caller and the node stops receiving updates. Its owner can retry removal before freeing the node. During unload, the service drops the departing owner's registrations even if a detach fails.
+- If explicit detachment throws, the error reaches the caller and the node stops receiving updates. Its owner can retry removal before freeing the node. A failed unload detach keeps the node alive for a retry at finalization. If that fails, the service releases the registration after native destruction.
+- After late injection, the service watches an existing unready `NamePlate` until setup, replacement, logout or disposal. Overlay addons and nodes copy only the virtual slots declared by ClientStructs. Addons retain zeroed padding for the lifecycle wrapper.
+- An overlay node that throws during updates continues to receive callbacks. Only the first failure is logged until the next successful update.
 - Overlay windows skip position and scale saves. [Node cleanup](../Dalamud/NativeUi/BaseTypes/Node/NodeBase.Base.cs) releases timelines even when the game destroys a node and schedules cleanup of leaked nodes on the framework thread when available. [Timeline labels](../Dalamud/NativeUi/Timelines/TimelineLabelSet.cs) release their keyframes. [Texture path lookup](../Dalamud/NativeUi/Extensions/AtkUldPartExtensions.cs) checks the texture type before reading a resource handle.
 
 ## Plugin archive installation
@@ -210,6 +212,8 @@ Managed callback identity uses method and receiver reference across delegate typ
 
 ## Plugin services and text
 
+- Older [server info bar wrappers](../Dalamud/Game/Gui/Dtr/DtrBarEntry.cs) can still implement the original read-only visibility getter. Setting visibility on a read-only wrapper throws `NotSupportedException`.
+- The [plugin loader](../Dalamud/Plugin/Internal/Loader/LegacyClientStructs.cs) redirects legacy `SoundManager` and `ThreadManager` critical section field references to [overlapping fields](../lib/Compatibility/CriticalSections.cs) when using the host ClientStructs. Only the in-memory copy changes. The [Excel build](../lib/Directory.Build.targets) adds [forwarding getters](../lib/Compatibility/ExperimentalSheets.cs) for the former experimental `FishParameter` and `MainCommand` names.
 - [`DalamudPluginInterface.CreateAsync<T>`](../Dalamud/Plugin/DalamudPluginInterface.cs) can finish casting the result without returning to the caller's scheduler. This avoids a deadlock when `Create<T>` blocks the framework thread.
 - [IPC call gates](../Dalamud/Plugin/Ipc/Internal/CallGateChannel.cs) cache signatures by weak delegate identity. Each call converts arguments and invokes the same captured target even if a plugin replaces the delegate during conversion.
 - [`SeString.Parse(ReadOnlySpan<byte>)`](../Dalamud/Game/Text/SeStringHandling/SeString.cs) decodes plain text up to the first NUL from one owned byte copy. It preserves malformed UTF-8 bytes until an edit or forced encoding. Structured input and explicit pointer lengths keep the general decoder. `TextValue` reads a single text provider directly.

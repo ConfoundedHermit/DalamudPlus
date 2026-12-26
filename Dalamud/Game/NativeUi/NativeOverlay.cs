@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 
 using Dalamud.Game.Addon.Lifecycle;
 using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
+using Dalamud.Game.NativeWrapper;
 using Dalamud.IoC;
 using Dalamud.IoC.Internal;
 using Dalamud.Logging.Internal;
@@ -41,6 +42,7 @@ internal sealed unsafe class NativeOverlay : IInternalAsyncDisposableService, IN
     private readonly AddonLifecycleEventListener addonNameplateSetupListener;
     private readonly AddonLifecycleEventListener addonNameplateFinalizeListener;
 
+    private IFramework.OnUpdateDelegate? pendingNameplateCheck;
     private bool disposed;
 
     [ServiceManager.ServiceConstructor]
@@ -59,7 +61,7 @@ internal sealed unsafe class NativeOverlay : IInternalAsyncDisposableService, IN
         return this.frameworkService.RunOnFrameworkThread(() =>
         {
             this.disposed = true;
-            this.clientState.Logout -= this.OnLateInjectionLogout;
+            this.StopLateInjectionWatch();
             this.addonLifecycle.UnregisterListener(this.addonNameplateSetupListener);
             this.addonLifecycle.UnregisterListener(this.addonNameplateFinalizeListener);
 
@@ -121,6 +123,39 @@ internal sealed unsafe class NativeOverlay : IInternalAsyncDisposableService, IN
             addon.DetachNodes(owner);
     }
 
+    /// <summary>Recover setup and logout for a NamePlate that predates the lifecycle hook.</summary>
+    /// <param name="findNameplate">Looks up the current addon on the framework thread.</param>
+    internal void CheckExistingNameplate(Func<AtkUnitBasePtr> findNameplate)
+    {
+        var existing = findNameplate();
+        if (existing.IsNull) return;
+
+        this.clientState.Logout += this.OnLateInjectionLogout;
+        if (existing.IsReady)
+        {
+            this.OpenAllOverlays();
+            return;
+        }
+
+        // The unwrapped addon cannot send PostSetup. Never dereference a pointer from a previous tick.
+        this.pendingNameplateCheck = _ =>
+        {
+            if (this.pendingNameplateCheck is null) return;
+
+            var current = findNameplate();
+            if (current != existing)
+            {
+                this.StopLateInjectionWatch();
+            }
+            else if (current.IsReady)
+            {
+                this.StopWaitingForNameplate();
+                this.OpenAllOverlays();
+            }
+        };
+        this.frameworkService.Update += this.pendingNameplateCheck;
+    }
+
     /// <summary>
     /// Throws if the provided depth layer is invalid.
     /// </summary>
@@ -140,14 +175,26 @@ internal sealed unsafe class NativeOverlay : IInternalAsyncDisposableService, IN
         this.addonLifecycle.RegisterListener(this.addonNameplateSetupListener);
         this.addonLifecycle.RegisterListener(this.addonNameplateFinalizeListener);
 
-        // A NamePlate that predates injection may have no lifecycle wrapper for PreFinalize.
-        var unitManager = RaptureAtkUnitManager.Instance();
-        var nameplate = unitManager is null ? null : unitManager->GetAddonByName("NamePlate");
-        if (nameplate is not null && nameplate->IsReady)
+        this.CheckExistingNameplate(FindNameplate);
+
+        static AtkUnitBasePtr FindNameplate()
         {
-            this.clientState.Logout += this.OnLateInjectionLogout;
-            this.OpenAllOverlays();
+            var unitManager = RaptureAtkUnitManager.Instance();
+            return unitManager is null ? default : unitManager->GetAddonByName("NamePlate"u8);
         }
+    }
+
+    private void StopWaitingForNameplate()
+    {
+        if (this.pendingNameplateCheck is null) return;
+        this.frameworkService.Update -= this.pendingNameplateCheck;
+        this.pendingNameplateCheck = null;
+    }
+
+    private void StopLateInjectionWatch()
+    {
+        this.StopWaitingForNameplate();
+        this.clientState.Logout -= this.OnLateInjectionLogout;
     }
 
     private void OnLateInjectionLogout(int type, int code)
@@ -155,6 +202,7 @@ internal sealed unsafe class NativeOverlay : IInternalAsyncDisposableService, IN
 
     private void OnNameplateSetup(AddonEvent type, AddonArgs args)
     {
+        this.StopLateInjectionWatch();
         this.OpenAllOverlays();
     }
 
@@ -163,7 +211,7 @@ internal sealed unsafe class NativeOverlay : IInternalAsyncDisposableService, IN
 
     private void CloseAllOverlays()
     {
-        this.clientState.Logout -= this.OnLateInjectionLogout;
+        this.StopLateInjectionWatch();
         foreach (var (_, addon) in this.overlayAddons)
         {
             addon.Close();

@@ -2,6 +2,7 @@
 using System.Runtime.InteropServices;
 
 using Dalamud.Configuration.Internal;
+using Dalamud.Game.Addon.Lifecycle;
 using Dalamud.NativeUi.Classes;
 using Dalamud.NativeUi.Enums;
 using Dalamud.NativeUi.Extensions;
@@ -14,7 +15,6 @@ namespace Dalamud.NativeUi.BaseTypes.Addon;
 
 internal unsafe partial class NativeAddon
 {
-    private const int VirtualTableEntryCount = 200;
     private bool isSetup;
 
     private AtkUnitBase.Delegates.Dtor destructorFunction = null!;
@@ -33,6 +33,17 @@ internal unsafe partial class NativeAddon
     private AtkUnitBase.AtkUnitBaseVirtualTable* modifiedVirtualTable;
     private AtkUnitBase.AtkUnitBaseVirtualTable* originalVirtualTable;
 
+    /// <summary>Copies the base slots and leaves zeroed padding for the lifecycle wrapper.</summary>
+    /// <param name="space">Allocator for the modified table.</param>
+    /// <param name="source">Base addon table.</param>
+    /// <returns>The padded copy.</returns>
+    internal static AtkUnitBase.AtkUnitBaseVirtualTable* CopyVirtualTable(IMemorySpace* space, AtkUnitBase.AtkUnitBaseVirtualTable* source)
+    {
+        var copy = (AtkUnitBase.AtkUnitBaseVirtualTable*)space->AllocateZeroedArray<nint>(AddonVirtualTable.VirtualTableEntryCount);
+        IMemorySpace.Copy(source, copy, 1);
+        return copy;
+    }
+
     /// <summary>
     /// Replaces original virtual table with a modified custom virtual table.
     /// </summary>
@@ -40,10 +51,7 @@ internal unsafe partial class NativeAddon
     {
         this.originalVirtualTable = this.InternalAddon->VirtualTable;
 
-        // Overwrite virtual table with a custom copy,
-        // Note: currently there are 73 virtual functions, but there's no harm in copying more for when they add new virtual functions to the game
-        this.modifiedVirtualTable = (AtkUnitBase.AtkUnitBaseVirtualTable*)IMemorySpace.GetUISpace()->AllocateZeroedArray<nint>(VirtualTableEntryCount);
-        NativeMemory.Copy(this.InternalAddon->VirtualTable, this.modifiedVirtualTable, 0x8 * VirtualTableEntryCount);
+        this.modifiedVirtualTable = CopyVirtualTable(IMemorySpace.GetUISpace(), this.originalVirtualTable);
         this.InternalAddon->VirtualTable = this.modifiedVirtualTable;
 
         this.initializeFunction = this.Initialize;
@@ -125,6 +133,11 @@ internal unsafe partial class NativeAddon
     /// </summary>
     /// <param name="addon">Pointer to the addons native memory.</param>
     protected virtual void OnFinalize(AtkUnitBase* addon)
+    {
+    }
+
+    /// <summary>Releases managed references once the game has destroyed the addon and its nodes.</summary>
+    protected virtual void OnDestroyed()
     {
     }
 
@@ -352,6 +365,15 @@ internal unsafe partial class NativeAddon
             // Free our custom virtual table, the game doesn't know this exists and won't clear it on its own.
             // Note: Free doesn't actually have a size argument. Pending update in CS on next API break.
             IMemorySpace.Free(this.modifiedVirtualTable, 0);
+
+            try
+            {
+                this.OnDestroyed();
+            }
+            catch (Exception e)
+            {
+                this.Log.Error(e, "Exception in NativeAddon.Destructor");
+            }
         }
 
         return result;

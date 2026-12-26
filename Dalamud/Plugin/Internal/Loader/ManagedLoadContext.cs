@@ -101,7 +101,9 @@ internal class ManagedLoadContext : AssemblyLoadContext
         if (!this.loadInMemory)
             return this.LoadFromAssemblyPath(path);
 
-        using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var image = File.ReadAllBytes(path);
+        LegacyClientStructs.RedirectFields(image, this);
+        using var file = new MemoryStream(image, 0, image.Length, writable: false, publiclyVisible: true);
 
         var pdbPath = Path.ChangeExtension(path, ".pdb");
         if (File.Exists(pdbPath))

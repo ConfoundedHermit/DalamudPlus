@@ -41,6 +41,11 @@ internal class PluginUpdateStatus
         /// The update succeeded.
         /// </summary>
         Success,
+
+        /// <summary>
+        /// A different update for this installation is already running.
+        /// </summary>
+        ConflictingUpdate,
     }
 
     /// <summary> Gets data about the affected plugin. </summary>
@@ -67,6 +72,7 @@ internal class PluginUpdateStatus
         StatusKind.FailedDownload => Loc.Localize("InstallerUpdateStatusFailedDownload", "Download failed"),
         StatusKind.FailedUnload => Loc.Localize("InstallerUpdateStatusFailedUnload", "Unload failed"),
         StatusKind.FailedLoad => Loc.Localize("InstallerUpdateStatusFailedLoad", "Load failed"),
+        StatusKind.ConflictingUpdate => Loc.Localize("InstallerUpdateStatusConflictingUpdate", "Another update is running. Try again when it finishes."),
         StatusKind.Success => Loc.Localize("InstallerUpdateStatusSuccess", "Success"),
         _ => "???",
     };

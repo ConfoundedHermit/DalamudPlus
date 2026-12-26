@@ -94,7 +94,13 @@ public interface IDtrBarEntry : IReadOnlyDtrBarEntry, IDisposable
     /// Setting this changes and saves the user's Dalamud settings. Only set it in response to user input, such as a
     /// toggle in your settings. Use <see cref="Shown"/> to control visibility from code.
     /// </remarks>
-    new bool UserHidden { get; set; }
+    /// <exception cref="NotSupportedException">The entry only supports reading the user's preference.</exception>
+    new bool UserHidden
+    {
+        // API 15 plugins may implement only the original read-only contract.
+        get => ((IReadOnlyDtrBarEntry)this).UserHidden;
+        set => throw new NotSupportedException("This entry does not support changing the user's visibility preference.");
+    }
 
     /// <summary>
     /// Gets or sets an action to be invoked when the user clicks on the dtr entry.

@@ -8,10 +8,15 @@ using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 
+using Serilog;
+using Serilog.Core;
+using Serilog.Events;
+
 using Xunit;
 
 namespace Dalamud.Test.Game.NativeUi;
 
+[Collection("Native framework render synchronization")]
 public unsafe class OverlayAddonTests
 {
     [Fact]
@@ -97,12 +102,163 @@ public unsafe class OverlayAddonTests
         Assert.Equal(logout ? 1 : 0, other.Detaches);
 
         if (logout)
+        {
+            overlay.Destroy();
             overlay.Setup();
+        }
+
         overlay.Tick();
         Assert.Equal(0, removed.Updates);
         Assert.Equal(logout ? 2 : 1, last.Attaches);
         Assert.Equal(logout ? 1 : 0, last.Updates);
         Assert.Equal(1, other.Updates);
+    }
+
+    [Fact]
+    public void UpdateReportsOncePerFailingNodeUntilItRecovers()
+    {
+        var error = new InvalidOperationException();
+        var sink = new FailureLog(error);
+        using var logger = new LoggerConfiguration().WriteTo.Sink(sink).CreateLogger();
+        var previous = Log.Logger;
+        TestOverlay overlay;
+        try
+        {
+            // NativeAddon captures its contextual logger during construction.
+            Log.Logger = logger;
+            overlay = CreateOverlay();
+        }
+        finally
+        {
+            Log.Logger = previous;
+        }
+
+        AtkResNode* nodes = stackalloc AtkResNode[2];
+        var first = new Node(nodes) { OnUpdate = () => throw error };
+        var second = new Node(nodes + 1) { OnUpdate = first.OnUpdate };
+        overlay.Setup();
+        overlay.AddNode(first);
+        overlay.AddNode(second);
+        for (var i = 0; i < 100; i++)
+            overlay.Tick();
+
+        Assert.Equal(2, sink.Count);
+        Assert.Equal(100, first.Updates);
+        first.OnUpdate = null;
+        overlay.Tick();
+        first.OnUpdate = second.OnUpdate;
+        overlay.Tick();
+        Assert.Equal(3, sink.Count);
+        overlay.RemoveNode(first);
+        overlay.Tick();
+        Assert.Equal(102, first.Updates);
+        Assert.Equal(103, second.Updates);
+        Assert.Equal(3, sink.Count);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FailedScopeDetachRetainsNodeUntilUnlinkedOrDestroyed(bool retrySucceeds)
+    {
+        var overlay = CreateOverlay();
+        AtkResNode* nodes = stackalloc AtkResNode[2];
+        var failed = new Node(nodes) { OnDetach = () => throw new InvalidOperationException() };
+        var other = new Node(nodes + 1);
+        overlay.Setup();
+        overlay.AddNode(failed);
+        overlay.AddNode(other);
+        overlay.DetachNodes(overlay);
+        overlay.Tick();
+        Assert.True(overlay.ContainsNode(failed, failed.NodePointer));
+        Assert.False(overlay.ContainsNode(other, other.NodePointer));
+        Assert.Equal(0, failed.Updates);
+
+        if (retrySucceeds)
+            failed.OnDetach = null;
+        overlay.FinalizeNodes();
+        Assert.Equal(2, failed.Detaches);
+        Assert.Equal(!retrySucceeds, overlay.ContainsNode(failed, failed.NodePointer));
+        if (!retrySucceeds)
+        {
+            overlay.DetachNodes(overlay);
+            Assert.Throws<InvalidOperationException>(() => overlay.RemoveNode(failed));
+            Assert.Equal(2, failed.Detaches);
+        }
+
+        overlay.Destroy();
+        Assert.False(overlay.ContainsNode(failed, failed.NodePointer));
+        overlay.Setup();
+        Assert.Equal(1, failed.Attaches);
+    }
+
+    [Fact]
+    public void DestructionWithoutFinalizeDropsLinkedNodesAndWaitsForSetup()
+    {
+        var overlay = CreateOverlay();
+        var otherOwner = CreateOverlay();
+        AtkResNode* nodes = stackalloc AtkResNode[2];
+        var failed = new Node(nodes) { OnDetach = () => throw new InvalidOperationException() };
+        var linked = new Node(nodes + 1);
+        overlay.Setup();
+        overlay.AddNode(failed);
+        overlay.AttachNode(linked, linked.NodePointer, otherOwner);
+        overlay.DetachNodes(overlay);
+
+        // A PreFinalize listener can suppress the original callback.
+        overlay.Destroy();
+        Assert.False(overlay.ContainsNode(failed, failed.NodePointer));
+        Assert.False(overlay.ContainsNode(linked, linked.NodePointer));
+        var replacement = new Node(nodes);
+        overlay.AddNode(replacement);
+        Assert.Equal(0, replacement.Attaches);
+        overlay.Setup();
+        overlay.Tick();
+        Assert.Equal(1, replacement.Updates);
+        Assert.Equal(0, linked.Updates);
+        Assert.Equal(1, failed.Detaches);
+    }
+
+    [Fact]
+    public void ReentrantRemoveCannotForgetANodeWhileDetachIsInProgress()
+    {
+        var overlay = CreateOverlay();
+        AtkResNode native = default;
+        var node = new Node(&native);
+        Exception? nestedFailure = null;
+        node.OnDetach = () =>
+        {
+            nestedFailure = Record.Exception(() => overlay.RemoveNode(node));
+            throw new InvalidOperationException();
+        };
+
+        overlay.Setup();
+        overlay.AddNode(node);
+        overlay.DetachNodes(overlay);
+        Assert.IsType<InvalidOperationException>(nestedFailure);
+        Assert.True(overlay.ContainsNode(node, node.NodePointer));
+        overlay.Tick();
+        Assert.Equal(0, node.Updates);
+
+        node.OnDetach = null;
+        overlay.FinalizeNodes();
+        Assert.Equal(2, node.Detaches);
+        Assert.False(overlay.ContainsNode(node, node.NodePointer));
+    }
+
+    [Fact]
+    public void DisposalDuringFinalizeDoesNotRequeueTheDetachingNode()
+    {
+        var overlay = CreateOverlay();
+        AtkResNode native = default;
+        var node = new Node(&native) { OnDetach = () => overlay.DetachNodes(overlay) };
+        overlay.Setup();
+        overlay.AddNode(node);
+        overlay.FinalizeNodes();
+        overlay.Setup();
+        Assert.Equal(1, node.Detaches);
+        Assert.Equal(1, node.Attaches);
+        Assert.False(overlay.ContainsNode(node, node.NodePointer));
     }
 
     [Fact]
@@ -175,6 +331,19 @@ public unsafe class OverlayAddonTests
         public void Tick() => this.OnUpdate(null);
 
         public void FinalizeNodes() => this.OnFinalize(null);
+
+        public void Destroy() => this.OnDestroyed();
+    }
+
+    private sealed class FailureLog(Exception error) : ILogEventSink
+    {
+        public int Count { get; private set; }
+
+        public void Emit(LogEvent logEvent)
+        {
+            if (ReferenceEquals(logEvent.Exception, error))
+                this.Count++;
+        }
     }
 
     private readonly record struct ValueNode(nint NodePointer) : IOverlayNode

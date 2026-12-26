@@ -1097,7 +1097,9 @@ internal class PluginInstallerWindow : Window, IDisposable
                             this.updatedPlugins = task.Result.Where(res => res.Status == PluginUpdateStatus.StatusKind.Success).ToList();
                             this.updatePluginCount = this.updatedPlugins.Count;
 
-                            var errorPlugins = task.Result.Where(res => res.Status != PluginUpdateStatus.StatusKind.Success).ToList();
+                            var errorPlugins = task.Result.Where(res => res.Status is PluginUpdateStatus.StatusKind.FailedDownload
+                                                                 or PluginUpdateStatus.StatusKind.FailedUnload
+                                                                 or PluginUpdateStatus.StatusKind.FailedLoad).ToList();
                             var errorPluginCount = errorPlugins.Count;
 
                             if (errorPluginCount > 0)
@@ -1111,7 +1113,8 @@ internal class PluginInstallerWindow : Window, IDisposable
                                                  .TrimEnd();
                                 errorMessage += Locs.ErrorModal_HintBlame(hintInsert);
 
-                                this.DisplayErrorContinuation(task, errorMessage);
+                                this.updateStatus = OperationStatus.Idle;
+                                this.ShowErrorModal(errorMessage);
                             }
 
                             if (this.updatePluginCount > 0)
@@ -1127,7 +1130,7 @@ internal class PluginInstallerWindow : Window, IDisposable
 
                                 this.categoryManager.CurrentGroupKind = PluginCategoryManager.GroupKind.Installed;
                             }
-                            else if (this.updatePluginCount == 0)
+                            else if (errorPluginCount == 0)
                             {
                                 notifications.AddNotification(Locs.Notifications_NoUpdatesFound, Locs.Notifications_NoUpdatesFoundTitle, NotificationType.Info);
                             }

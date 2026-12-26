@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 
 using Dalamud.Plugin;
@@ -95,6 +97,8 @@ public class PluginArchiveInstallFailureTests
             var plugin = (LocalPlugin)RuntimeHelpers.GetUninitializedObject(typeof(LocalPlugin));
             typeof(LocalPlugin).GetField("manifest", PrivateInstance)!.SetValue(
                 plugin, new LocalPluginManifest { InternalName = pluginName, WorkingPluginId = Guid.NewGuid() });
+            typeof(LocalPlugin).GetField("<DllFile>k__BackingField", PrivateInstance)!.SetValue(
+                plugin, new FileInfo(Path.Combine(pluginDirectory.FullName, "0.9", pluginName + ".dll")));
 
             var failure = await Assert.ThrowsAsync<Exception>(
                 () => InstallArchiveAsync(installRoot, manifest, stream, plugin, stagingDirectory));
@@ -114,8 +118,13 @@ public class PluginArchiveInstallFailureTests
         DirectoryInfo installRoot, RemotePluginManifest manifest, Stream stream, LocalPlugin plugin, DirectoryInfo? stagingDirectory = null)
     {
         var manager = (PluginManager)RuntimeHelpers.GetUninitializedObject(typeof(PluginManager));
-        typeof(PluginManager).GetField("pluginDirectory", PrivateInstance)!.SetValue(manager, installRoot);
+        Set("pluginDirectory", installRoot);
+        Set("pluginListLock", new Lock());
+        Set("installingDirectories", new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        Set("installedPluginsList", new List<LocalPlugin> { plugin });
         var install = typeof(PluginManager).GetMethod("InstallPluginInternalAsync", PrivateInstance)!;
         return (Task)install.Invoke(manager, [manifest, false, PluginLoadReason.Update, stream, plugin, stagingDirectory])!;
+
+        void Set<T>(string field, T value) => typeof(PluginManager).GetField(field, PrivateInstance)!.SetValue(manager, value);
     }
 }

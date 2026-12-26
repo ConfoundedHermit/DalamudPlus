@@ -191,7 +191,9 @@ Managed callback identity uses method and receiver reference across delegate typ
 - The installer uses `Directory.CreateTempSubdirectory` for staging and rejects rooted entry names. Before writing an entry, the installer requires its canonical destination to be strictly inside the canonical staging root, using an ordinal comparison that includes the trailing directory separator.
 - Empty root directory markers from standard and legacy Windows ZIP writers are ignored without writing.
 - The staged manifest is validated and updated with local installation metadata before the destination version directory is recreated. Archive or manifest rejection leaves existing files in that directory untouched.
-- The installer only attempts to remove a failed installation after it has recreated the destination. A failure during copying or loading can still leave a `.broken` marker if cleanup fails.
+- If an update fails, the installer restores the previous registration and keeps the update available for retry. It tries to reload the previous version only if it was running, an active profile still wants it and it remains eligible for automatic loading. Manual bulk updates report failed plugins and leave the update button available for retry.
+- Overlapping updates for the same installation share a result. Each destination directory has one writer. A `<version>.broken` marker excludes an interrupted or failed replacement from startup until loading succeeds. Disabled plugins undergo a metadata check without activation. Failed fresh installs still use a plugin-wide `.broken` marker if cleanup fails.
+- If an asynchronous plugin throws or cancels during activation, the loader awaits its disposal before recovery. A disposal failure is logged separately.
 - The installer writes the changelog cache after staging cleanup. A cache failure logs a warning and leaves the installed plugin in place.
 - Under the plugin list lock, the installer rejects changelog writes from replaced instances and clears stale notes when a version supplies none. A null cache entry now falls back to the local manifest.
 

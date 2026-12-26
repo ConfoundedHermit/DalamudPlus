@@ -17,5 +17,5 @@ internal class StringTooltipEntry : TooltipEntry
     /// <summary>
     /// Gets or sets the text node options.
     /// </summary>
-    public TextOptions Options { get; set; } = new();
+    public required TextOptions Options { get; set; }
 }

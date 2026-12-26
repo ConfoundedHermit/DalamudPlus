@@ -55,6 +55,11 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
     private readonly Lock writerLock = new();
     private readonly Lock saveQueueLock = new();
     private readonly Lock dtrVisibilityLock = new();
+    private readonly Lock tooltipLock = new();
+    private volatile List<string> tooltipIgnore = [];
+    private volatile List<string> tooltipOrder = [];
+    private volatile List<string>? tooltipIgnorePreview;
+    private volatile List<string>? tooltipOrderPreview;
 
     [JsonIgnore]
     private string? configPath;
@@ -584,12 +589,24 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
     /// <summary>
     /// Gets or sets the order of plugins using the <see cref="ITooltip"/> service (internal name).
     /// </summary>
-    public List<string> TooltipOrder { get; set; } = [];
+    public List<string> TooltipOrder
+    {
+        get => this.tooltipOrder;
+        set => this.tooltipOrder = value ?? [];
+    }
 
     /// <summary>
     /// Gets or sets the list of plugins that the user has disabled custom tooltips for (internal name).
     /// </summary>
-    public List<string> TooltipIgnore { get; set; } = [];
+    public List<string> TooltipIgnore
+    {
+        get => this.tooltipIgnore;
+        set => this.tooltipIgnore = value ?? [];
+    }
+
+    /// <summary>Gets the displayed order, including any unsaved rearrangement.</summary>
+    [JsonIgnore]
+    internal List<string> EffectiveTooltipOrder => this.tooltipOrderPreview ?? this.TooltipOrder;
 
     /// <summary>
     /// Gets the visibility preview while the user edits the server info bar.
@@ -705,6 +722,89 @@ internal sealed class DalamudConfiguration : IInternalDisposableService
         if (save && this.DtrIgnorePreview is { } preview)
             this.DtrIgnore = preview;
         this.DtrIgnorePreview = null;
+    }
+
+    /// <summary>Check tooltip visibility, including edits in the settings tab.</summary>
+    /// <param name="name">The plugin internal name.</param>
+    /// <returns>Whether the plugin's tooltips are hidden.</returns>
+    internal bool IsTooltipHidden(string name) => (this.tooltipIgnorePreview ?? this.TooltipIgnore).Contains(name);
+
+    /// <summary>Keep plugin changes in both the saved settings and any open preview.</summary>
+    /// <param name="name">The plugin internal name.</param>
+    /// <param name="hidden">Whether to hide this plugin's tooltips.</param>
+    /// <param name="preview">Whether the change belongs to the settings draft only.</param>
+    internal void SetTooltipHidden(string name, bool hidden, bool preview)
+    {
+        using var scope = this.tooltipLock.EnterScope();
+        var saved = this.TooltipIgnore;
+        var displayed = this.tooltipIgnorePreview ?? saved;
+        if ((preview || this.tooltipIgnorePreview != null) && displayed.Contains(name) != hidden)
+            this.tooltipIgnorePreview = Updated(displayed);
+
+        if (!preview && saved.Contains(name) != hidden)
+        {
+            this.TooltipIgnore = Updated(saved);
+            this.QueueSave();
+        }
+
+        List<string> Updated(List<string> entries)
+            => hidden ? [.. entries, name] : [.. entries.Where(entry => entry != name)];
+    }
+
+    /// <summary>Append a newly seen plugin without mutating a list being serialized.</summary>
+    /// <param name="name">The plugin internal name.</param>
+    internal void EnsureTooltipOrder(string name)
+    {
+        if (this.TooltipOrder.Contains(name))
+            return;
+
+        using var scope = this.tooltipLock.EnterScope();
+        if (!this.TooltipOrder.Contains(name))
+            this.TooltipOrder = [.. this.TooltipOrder, name];
+        if (this.tooltipOrderPreview is { } preview && !preview.Contains(name))
+            this.tooltipOrderPreview = [.. preview, name];
+    }
+
+    /// <summary>Remove a temporary source from both orders when its self-test ends.</summary>
+    /// <param name="name">The source internal name.</param>
+    internal void RemoveTooltipOrder(string name)
+    {
+        using var scope = this.tooltipLock.EnterScope();
+        if (this.tooltipOrderPreview is { } preview)
+            this.tooltipOrderPreview = [.. preview.Where(entry => entry != name)];
+
+        if (this.TooltipOrder.Contains(name))
+        {
+            this.TooltipOrder = [.. this.TooltipOrder.Where(entry => entry != name)];
+            this.QueueSave();
+        }
+    }
+
+    /// <summary>Swap two visible plugins in the full order, retaining the positions of inactive plugins.</summary>
+    /// <param name="active">The visible plugins in display order.</param>
+    /// <param name="from">Index of the plugin being moved.</param>
+    /// <param name="to">Index of the neighboring plugin.</param>
+    internal void PreviewTooltipSwap(IReadOnlyList<string> active, int from, int to)
+    {
+        using var scope = this.tooltipLock.EnterScope();
+        var order = this.EffectiveTooltipOrder.Union(active).ToList();
+        var first = order.IndexOf(active[from]);
+        var second = order.IndexOf(active[to]);
+        (order[first], order[second]) = (order[second], order[first]);
+        this.tooltipOrderPreview = order;
+    }
+
+    /// <summary>Apply or discard the tooltip settings draft.</summary>
+    /// <param name="save">Whether the user saved the settings.</param>
+    internal void FinishTooltipPreview(bool save)
+    {
+        using var scope = this.tooltipLock.EnterScope();
+        if (save && this.tooltipIgnorePreview is { } ignore)
+            this.TooltipIgnore = ignore;
+        if (save && this.tooltipOrderPreview is { } order)
+            this.TooltipOrder = order;
+        this.tooltipIgnorePreview = null;
+        this.tooltipOrderPreview = null;
     }
 
     /// <summary>

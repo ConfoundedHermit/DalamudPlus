@@ -52,6 +52,7 @@ internal class TooltipSelfTestStep : ISelfTestStep
 
     private SubStep currentSubStep;
     private SubStepState state;
+    private uint expectedItemId;
 
     private enum SubStep
     {
@@ -125,16 +126,11 @@ internal class TooltipSelfTestStep : ISelfTestStep
         this.currentSubStep = SubStep.CheckNormalItem;
         this.state = SubStepState.NotStarted;
 
-        var configuration = Service<DalamudConfiguration>.Get();
-        if (configuration.TooltipOrder.Remove(TooltipPluginScoped.InternalSourceName))
-            configuration.QueueSave();
+        Service<DalamudConfiguration>.Get().RemoveTooltipOrder(TooltipPluginScoped.InternalSourceName);
     }
 
     private static PropertyInfo[] GetProperties<T>()
         => typeof(ItemTooltipArgs).GetProperties().Where(property => property.PropertyType == typeof(T)).ToArray();
-
-    private static void PrintItem(uint itemId, ItemKind kind)
-        => Service<ChatGui>.Get().Print(SeString.CreateItemLink(itemId, kind));
 
     private static void CheckItem(ItemTooltipArgs args, uint itemId, ItemKind kind)
     {
@@ -296,20 +292,21 @@ internal class TooltipSelfTestStep : ISelfTestStep
         }
     }
 
+    private void PrintItem(uint itemId, ItemKind kind)
+    {
+        this.expectedItemId = ItemUtil.GetRawId(itemId, kind);
+        Service<ChatGui>.Get().Print(SeString.CreateItemLink(itemId, kind));
+    }
+
     private void StartItemCheck(uint itemId, ItemKind kind)
     {
-        var rawItemId = ItemUtil.GetRawId(itemId, kind);
-
         this.CreateFakeScopedService().RegisterListener(TooltipType.Item, this.CreateListener(args =>
         {
-            if (args.ItemId != rawItemId)
-                return;
-
             CheckItem(args, itemId, kind);
             this.MarkHovered();
         }));
 
-        PrintItem(itemId, kind);
+        this.PrintItem(itemId, kind);
     }
 
     private void StartAddEntries()
@@ -324,7 +321,7 @@ internal class TooltipSelfTestStep : ISelfTestStep
             this.MarkHovered();
         }));
 
-        PrintItem(NormalItemId, ItemKind.Normal);
+        this.PrintItem(NormalItemId, ItemKind.Normal);
     }
 
     private void StartEditValues()
@@ -337,7 +334,7 @@ internal class TooltipSelfTestStep : ISelfTestStep
             this.MarkHovered();
         }));
 
-        PrintItem(HqItemId, ItemKind.Hq);
+        this.PrintItem(HqItemId, ItemKind.Hq);
     }
 
     private void StartUnregister()
@@ -366,7 +363,7 @@ internal class TooltipSelfTestStep : ISelfTestStep
         typeTooltip.UnregisterListener(TooltipType.Item);
         disposedTooltip.DisposeService();
 
-        PrintItem(NormalItemId, ItemKind.Normal);
+        this.PrintItem(NormalItemId, ItemKind.Normal);
     }
 
     private void StartUnregisterInCallback()
@@ -383,7 +380,7 @@ internal class TooltipSelfTestStep : ISelfTestStep
         tooltip.RegisterListener(TooltipType.Item, selfRemoving);
         tooltip.RegisterListener(TooltipType.Item, this.CreateListener(_ => this.MarkHovered()));
 
-        PrintItem(HqItemId, ItemKind.Hq);
+        this.PrintItem(HqItemId, ItemKind.Hq);
     }
 
     private void StartHideByUser()
@@ -399,7 +396,7 @@ internal class TooltipSelfTestStep : ISelfTestStep
 
         tooltip.RegisterListener(TooltipType.Item, this.CreateListener(_ => throw new InvalidOperationException("Listener was called while hidden by the user")));
 
-        PrintItem(NormalItemId, ItemKind.Normal);
+        this.PrintItem(NormalItemId, ItemKind.Normal);
     }
 
     private SelfTestStepResult ConfirmSubStep()
@@ -458,7 +455,9 @@ internal class TooltipSelfTestStep : ISelfTestStep
                 CheckEqual(TooltipType.Item, type);
                 CheckEqual(type, args.Type);
 
-                callback((ItemTooltipArgs)args);
+                var item = (ItemTooltipArgs)args;
+                if (item.ItemId == this.expectedItemId)
+                    callback(item);
             }
             catch (Exception ex)
             {

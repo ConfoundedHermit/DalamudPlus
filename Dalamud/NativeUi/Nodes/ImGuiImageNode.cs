@@ -19,6 +19,7 @@ namespace Dalamud.NativeUi.Nodes;
 internal class ImGuiImageNode : SimpleImageNode
 {
     private CancellationTokenSource? pendingLoad;
+    private float alphaBeforeLoad;
 
     /// <summary>
     /// Gets or sets the texture from either the game or from disk.
@@ -31,13 +32,14 @@ internal class ImGuiImageNode : SimpleImageNode
             if (this.pendingLoad is not null)
             {
                 this.EndPendingLoad();
-                this.Alpha = 1.0f;
+                this.Alpha = this.alphaBeforeLoad;
             }
 
             // If path represents a file system path, we need to load via ImGui.
             if (Path.IsPathRooted(value))
             {
-                // Start by hiding the node.
+                // Hide the node temporarily, preserving the caller's tint alpha.
+                this.alphaBeforeLoad = this.Color.W;
                 this.Alpha = 0.0f;
 
                 this.pendingLoad = new CancellationTokenSource();
@@ -105,15 +107,20 @@ internal class ImGuiImageNode : SimpleImageNode
 
         this.EndPendingLoad();
 
-        if (this.LoadedTexture is not null)
-        {
-            this.Log.Verbose("Disposing texture: {DalamudTextureWrap}", this.LoadedTexture);
-        }
-
-        this.LoadedTexture?.Dispose();
+        var texture = this.LoadedTexture;
         this.LoadedTexture = null;
-
-        base.Dispose(isNativeDestructor);
+        try
+        {
+            texture?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            this.Log.Error(ex, "Failed to dispose the image node's texture.");
+        }
+        finally
+        {
+            base.Dispose(isNativeDestructor);
+        }
     }
 
     private unsafe void ApplyLoadedTexture(IDalamudTextureWrap newTexture, CancellationToken token)
@@ -128,7 +135,7 @@ internal class ImGuiImageNode : SimpleImageNode
 
         this.LoadTexture(newTexture);
         this.TextureSize = newTexture.Size;
-        this.Alpha = 1.0f;
+        this.Alpha = this.alphaBeforeLoad;
         this.MarkDirty();
     }
 

@@ -1,8 +1,8 @@
+using System.Collections.Generic;
 using System.Numerics;
 
 using Dalamud.Game.Tooltip.Entries;
 using Dalamud.Game.Tooltip.Enums;
-using Dalamud.Game.Tooltip.StyleOptions;
 using Dalamud.NativeUi.BaseTypes.Node;
 using Dalamud.NativeUi.Classes;
 using Dalamud.NativeUi.Enums;
@@ -23,6 +23,7 @@ namespace Dalamud.Game.Tooltip.Nodes;
 internal class CustomTooltipNode : ResNode
 {
     private const float TooltipInnerMaxWidth = 342.0f;
+    private const float SourceLabelHeight = 20.0f;
 
     private readonly WindowBackgroundTextureNode backgroundTextureNode;
     private readonly TextNode pluginSourceNode;
@@ -46,6 +47,7 @@ internal class CustomTooltipNode : ResNode
             Alignment = VerticalListAlignment.None,
             Width = TooltipInnerMaxWidth,
             Position = new Vector2(16.0f, 9.0f),
+            FirstItemSpacing = SourceLabelHeight,
             FitContents = true,
             ClipListContents = true,
         };
@@ -53,7 +55,7 @@ internal class CustomTooltipNode : ResNode
 
         this.pluginSourceNode = new TextNode
         {
-            Size = new Vector2(TooltipInnerMaxWidth, 20.0f),
+            Size = new Vector2(TooltipInnerMaxWidth, SourceLabelHeight),
             Position = new Vector2(16.0f, 9.0f),
             AlignmentType = ClientStructs.AlignmentType.Right,
             FontSize = 10,
@@ -72,79 +74,30 @@ internal class CustomTooltipNode : ResNode
         set => this.pluginSourceNode.String = value;
     }
 
+    /// <inheritdoc/>
+    protected override bool BatchObjectListUpdates => true;
+
     /// <summary>
-    /// Adds the specified tooltip entry to this tooltip node.
+    /// Adds the tooltip entries and sizes the panel to the completed layout.
     /// </summary>
-    /// <param name="entry">Tooltip entry data.</param>
-    public void AddEntry(TooltipEntry entry)
+    /// <param name="entries">Tooltip entries in display order.</param>
+    public void AddEntries(IEnumerable<TooltipEntry> entries)
     {
-        switch (entry)
-        {
-            case StringTooltipEntry { String: var text, Options: { } textOptions }:
-                var newTextNode = new TextNode
-                {
-                    Width = 342.0f,
-                    String = text,
-                    TextColor = textOptions.TextColor,
-                    TextOutlineColor = textOptions.TextOutlineColor,
-                    AlignmentType = (ClientStructs.AlignmentType)textOptions.TextAlignment,
-                    FontType = (ClientStructs.FontType)textOptions.FontType,
-                    TextFlags = (ClientStructs.TextFlags)textOptions.TextFlags,
-                    FontSize = textOptions.TextSize,
-                    LineSpacing = textOptions.LineSpacing,
-                    CharSpacing = textOptions.CharacterSpacing,
-                };
-
-                newTextNode.Height = newTextNode.GetTextDrawSize().Y;
-                this.contentsNode.AddNode(newTextNode);
-                break;
-
-            case ImageTooltipEntry { ImagePath: var path, Options: { } imageOptions, Size: var size }:
-                var newImageNode = new ImGuiImageNode
-                {
-                    Size = size,
-                    FitTexture = true,
-                    Color = imageOptions.Color,
-                    TexturePath = path,
-                };
-
-                UpdateImageAlignment(imageOptions, newImageNode, size);
-
-                this.contentsNode.AddNode(newImageNode);
-                break;
-
-            case IconTooltipEntry { IconId: var iconId, Options: { } iconOptions, Size: var size }:
-                var newIconNode = new IconImageNode
-                {
-                    IconId = iconId,
-                    FitTexture = true,
-                    Size = size,
-                    Color = iconOptions.Color,
-                };
-
-                this.contentsNode.AddNode(newIconNode);
-                break;
-
-            case TextureTooltipEntry { Texture: var texture, Options: { } textureOptions, Size: var size }:
-                var newTextureNode = new ImGuiImageNode
-                {
-                    Size = size,
-                    FitTexture = true,
-                    Color = textureOptions.Color,
-                };
-
-                // It is assumed by this point that this Texture in TextureTooltipEntry has already been copied
-                // via CreateWrapSharingLowLevelResource(), from whatever texture kind it was previously.
-                newTextureNode.LoadTexture(texture);
-
-                UpdateImageAlignment(textureOptions, newTextureNode, size);
-
-                this.contentsNode.AddNode(newTextureNode);
-                break;
-        }
-
+        this.contentsNode.AddNode(CreateEntryNodes(entries));
         this.Size = new Vector2(TooltipInnerMaxWidth + 34.0f, this.contentsNode.Height + 18.0f);
     }
+
+    /// <summary>Gets the horizontal offset for an image within the tooltip.</summary>
+    /// <param name="alignment">The requested alignment.</param>
+    /// <param name="width">The displayed image width.</param>
+    /// <returns>The image's left edge in the content area.</returns>
+    internal static float GetImageOffset(ImageAlignment alignment, float width)
+        => alignment switch
+        {
+            ImageAlignment.Right => TooltipInnerMaxWidth - width,
+            ImageAlignment.Centered => (TooltipInnerMaxWidth - width) / 2.0f,
+            _ => 0.0f,
+        };
 
     /// <inheritdoc/>
     protected override void OnSizeChanged()
@@ -153,22 +106,78 @@ internal class CustomTooltipNode : ResNode
         this.backgroundTextureNode.Size = this.Size;
     }
 
-    private static void UpdateImageAlignment(ImageOptions imageOptions, NodeBase newNode, Vector2 size)
+    private static IEnumerable<NodeBase> CreateEntryNodes(IEnumerable<TooltipEntry> entries)
     {
-        switch (imageOptions.Alignment)
+        // Let the list take ownership of each node before creating the next one.
+        foreach (var entry in entries)
         {
-            case ImageAlignment.Right:
-                newNode.Position = new Vector2(TooltipInnerMaxWidth - size.X, 0.0f);
-                break;
+            switch (entry)
+            {
+                case StringTooltipEntry { String: var text, Options: { } textOptions }:
+                    var newTextNode = new TextNode
+                    {
+                        Width = TooltipInnerMaxWidth,
+                        TextColor = textOptions.TextColor,
+                        TextOutlineColor = textOptions.TextOutlineColor,
+                        AlignmentType = (ClientStructs.AlignmentType)textOptions.TextAlignment,
+                        FontType = (ClientStructs.FontType)textOptions.FontType,
+                        TextFlags = (ClientStructs.TextFlags)textOptions.TextFlags,
+                        FontSize = textOptions.TextSize,
+                        LineSpacing = textOptions.LineSpacing,
+                        CharSpacing = textOptions.CharacterSpacing,
+                        String = text,
+                    };
 
-            case ImageAlignment.Centered:
-                newNode.Position = new Vector2((TooltipInnerMaxWidth / 2.0f) - (size.X / 2.0f), 0.0f);
-                break;
+                    newTextNode.Height = newTextNode.GetTextDrawSize().Y;
+                    yield return newTextNode;
+                    break;
 
-            case ImageAlignment.Left:
-            default:
-                // Leave as default where position is left as 0.0f.
-                break;
+                case ImageTooltipEntry { ImagePath: var path, Options: { } imageOptions, Size: var size }:
+                    yield return new ImGuiImageNode
+                    {
+                        Size = size,
+                        X = GetImageOffset(imageOptions.Alignment, size.X),
+                        FitTexture = true,
+                        Color = imageOptions.Color,
+                        TexturePath = path,
+                    };
+                    break;
+
+                case IconTooltipEntry { IconId: var iconId, Options: { } iconOptions, Size: var size }:
+                    yield return new IconImageNode
+                    {
+                        IconId = iconId,
+                        FitTexture = true,
+                        Size = size,
+                        X = GetImageOffset(iconOptions.Alignment, size.X),
+                        Color = iconOptions.Color,
+                    };
+                    break;
+
+                case TextureTooltipEntry { Texture: { } texture, Options: { } textureOptions, Size: var size } pending:
+                    var newTextureNode = new ImGuiImageNode
+                    {
+                        Size = size,
+                        X = GetImageOffset(textureOptions.Alignment, size.X),
+                        FitTexture = true,
+                        Color = textureOptions.Color,
+                    };
+
+                    try
+                    {
+                        newTextureNode.LoadTexture(texture);
+                        pending.Texture = null;
+                        yield return newTextureNode;
+                        newTextureNode = null;
+                    }
+                    finally
+                    {
+                        // An exception during load or attachment leaves the node outside the list's ownership.
+                        newTextureNode?.Dispose();
+                    }
+
+                    break;
+            }
         }
     }
 }

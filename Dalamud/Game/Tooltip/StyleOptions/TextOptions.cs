@@ -3,6 +3,9 @@ using System.Numerics;
 using Dalamud.Game.Tooltip.TooltipArgTypes;
 using Dalamud.NativeUi.Classes;
 using Dalamud.NativeUi.Nodes;
+using Dalamud.Utility;
+
+using AtkStage = FFXIVClientStructs.FFXIV.Component.GUI.AtkStage;
 
 namespace Dalamud.Game.Tooltip.StyleOptions;
 
@@ -11,13 +14,20 @@ namespace Dalamud.Game.Tooltip.StyleOptions;
 /// </summary>
 public class TextOptions
 {
+    private Vector4? textColor;
+    private Vector4? textOutlineColor;
+
     /// <summary>
     /// Gets or sets the text color.
     /// </summary>
     /// <remarks>
     /// Expects a value between 0.0f and 1.0f.
     /// </remarks>
-    public Vector4 TextColor { get; set; } = NativeThemeColorHelper.GetColor(1);
+    public Vector4 TextColor
+    {
+        get => this.textColor ?? GetThemeColor(1, Vector4.One);
+        set => this.textColor = value;
+    }
 
     /// <summary>
     /// Gets or sets the text outline color.
@@ -25,7 +35,11 @@ public class TextOptions
     /// <remarks>
     /// Expects a value between 0.0f and 1.0f.
     /// </remarks>
-    public Vector4 TextOutlineColor { get; set; } = NativeThemeColorHelper.GetColor(7);
+    public Vector4 TextOutlineColor
+    {
+        get => this.textOutlineColor ?? GetThemeColor(7, new Vector4(0, 0, 0, 1));
+        set => this.textOutlineColor = value;
+    }
 
     /// <summary>
     /// Gets or sets the text alignment.
@@ -60,4 +74,11 @@ public class TextOptions
     /// Gets or sets the additional spacing used between characters.
     /// </summary>
     public uint CharacterSpacing { get; set; } = 0;
+
+    private static unsafe Vector4 GetThemeColor(uint id, Vector4 fallback)
+    {
+        // Plugins can prepare options before the first game tick. Resolve defaults when the UI is available.
+        var stage = ThreadSafety.IsMainThread ? AtkStage.Instance() : null;
+        return stage is null || stage->AtkUIColorHolder is null ? fallback : NativeThemeColorHelper.GetColor(id);
+    }
 }

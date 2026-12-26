@@ -11,9 +11,9 @@ namespace Dalamud.Game.Tooltip.Entries;
 internal class TextureTooltipEntry : TooltipEntry
 {
     /// <summary>
-    /// Gets or sets the image path.
+    /// Gets or sets the copied texture until ownership transfers to the image node.
     /// </summary>
-    public required IDalamudTextureWrap Texture { get; set; }
+    public required IDalamudTextureWrap? Texture { get; set; }
 
     /// <summary>
     /// Gets or sets the image size.
@@ -23,5 +23,5 @@ internal class TextureTooltipEntry : TooltipEntry
     /// <summary>
     /// Gets or sets the image node options.
     /// </summary>
-    public ImageOptions Options { get; set; } = new();
+    public required ImageOptions Options { get; set; }
 }

@@ -22,5 +22,5 @@ internal class ImageTooltipEntry : TooltipEntry
     /// <summary>
     /// Gets or sets the image node options.
     /// </summary>
-    public ImageOptions Options { get; set; } = new();
+    public required ImageOptions Options { get; set; }
 }

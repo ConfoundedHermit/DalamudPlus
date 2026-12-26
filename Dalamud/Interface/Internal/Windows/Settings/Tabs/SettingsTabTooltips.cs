@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Numerics;
@@ -17,10 +16,6 @@ namespace Dalamud.Interface.Internal.Windows.Settings.Tabs;
 [SuppressMessage("StyleCop.CSharp.DocumentationRules", "SA1600:Elements should be documented", Justification = "Internals")]
 internal class SettingsTabTooltips : SettingsTab
 {
-    private readonly Dictionary<string, bool> unsavedWasShown = [];
-
-    private List<string> tooltipOrder = [];
-
     public override SettingsEntry[] Entries { get; } = [];
 
     public override string Title => Loc.Localize("DalamudSettingsGameTooltips", "Game Tooltips");
@@ -41,10 +36,7 @@ internal class SettingsTabTooltips : SettingsTab
                               .DistinctBy(listener => listener.SourceInternalName)
                               .ToDictionary(listener => listener.SourceInternalName, listener => listener.SourcePluginName.ToString());
 
-        var order = configuration.TooltipOrder.Where(activeListeners.ContainsKey).Union(activeListeners.Keys).ToList();
-        var ignore = configuration.TooltipIgnore.Where(activeListeners.ContainsKey).ToList();
-        var orderLeft = configuration.TooltipOrder.Where(entry => !activeListeners.ContainsKey(entry)).ToList();
-        var ignoreLeft = configuration.TooltipIgnore.Where(entry => !activeListeners.ContainsKey(entry)).ToList();
+        var order = configuration.EffectiveTooltipOrder.Where(name => name != null && activeListeners.ContainsKey(name)).Union(activeListeners.Keys).ToList();
 
         if (order.Count is 0)
         {
@@ -67,7 +59,7 @@ internal class SettingsTabTooltips : SettingsTab
             {
                 if (ImGui.Button(FontAwesomeIcon.ArrowUp.ToIconString()))
                 {
-                    (order[i], order[i - 1]) = (order[i - 1], order[i]);
+                    configuration.PreviewTooltipSwap(order, i, i - 1);
                     moveMouseToIndex = i - 1;
                     moveMouseTo = upButtonCenters;
                 }
@@ -82,7 +74,7 @@ internal class SettingsTabTooltips : SettingsTab
             {
                 if (ImGui.Button(FontAwesomeIcon.ArrowDown.ToIconString()))
                 {
-                    (order[i], order[i + 1]) = (order[i + 1], order[i]);
+                    configuration.PreviewTooltipSwap(order, i, i + 1);
                     moveMouseToIndex = i + 1;
                     moveMouseTo = downButtonCenters;
                 }
@@ -92,25 +84,9 @@ internal class SettingsTabTooltips : SettingsTab
 
             ImGui.SameLine();
 
-            var isShown = ignore.All(disabled => disabled != currentEntryName);
-            var nextIsShow = isShown;
-            if (ImGui.Checkbox(activeListeners[currentEntryName], ref nextIsShow) && nextIsShow != isShown)
-            {
-                if (nextIsShow)
-                {
-                    ignore.Remove(currentEntryName);
-                }
-                else
-                {
-                    ignore.Add(currentEntryName);
-                }
-
-                this.unsavedWasShown.TryAdd(currentEntryName, isShown);
-                if (this.unsavedWasShown[currentEntryName] == nextIsShow)
-                {
-                    this.unsavedWasShown.Remove(currentEntryName);
-                }
-            }
+            var isShown = !configuration.IsTooltipHidden(currentEntryName);
+            if (ImGui.Checkbox(activeListeners[currentEntryName], ref isShown))
+                configuration.SetTooltipHidden(currentEntryName, !isShown, preview: true);
         }
 
         if (moveMouseToIndex >= 0 && moveMouseToIndex < moveMouseTo.Length)
@@ -119,39 +95,18 @@ internal class SettingsTabTooltips : SettingsTab
             ImGui.GetIO().MousePos = moveMouseTo[moveMouseToIndex];
         }
 
-        configuration.TooltipOrder = [.. order, .. orderLeft];
-        configuration.TooltipIgnore = [.. ignore, .. ignoreLeft];
-
         base.Draw();
     }
 
     public override void OnClose()
     {
-        var configuration = Service<DalamudConfiguration>.Get();
-        configuration.TooltipOrder = this.tooltipOrder;
-
-        var unchanged = configuration.TooltipIgnore.Where(entry => !this.unsavedWasShown.ContainsKey(entry));
-        var restored = this.unsavedWasShown.Where(entry => !entry.Value).Select(entry => entry.Key);
-        configuration.TooltipIgnore = [.. unchanged, .. restored];
-        this.unsavedWasShown.Clear();
-
-        configuration.QueueSave();
-
+        Service<DalamudConfiguration>.Get().FinishTooltipPreview(save: false);
         base.OnClose();
-    }
-
-    public override void Load()
-    {
-        this.tooltipOrder = Service<DalamudConfiguration>.Get().TooltipOrder;
-
-        base.Load();
     }
 
     public override void Save()
     {
-        this.tooltipOrder = Service<DalamudConfiguration>.Get().TooltipOrder;
-        this.unsavedWasShown.Clear();
-
+        Service<DalamudConfiguration>.Get().FinishTooltipPreview(save: true);
         base.Save();
     }
 }

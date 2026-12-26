@@ -32,5 +32,9 @@ internal class TooltipEventListener
     /// <summary>
     /// Gets or sets a value indicating whether this listener was unregistered and must no longer be invoked.
     /// </summary>
-    public bool IsRequestedToClear { get; set; }
+    public bool IsRequestedToClear
+    {
+        get => System.Threading.Volatile.Read(ref field);
+        set => System.Threading.Volatile.Write(ref field, value);
+    }
 }

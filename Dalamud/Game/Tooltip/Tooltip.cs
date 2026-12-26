@@ -3,6 +3,7 @@ using System.Collections.Immutable;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 using Dalamud.Configuration.Internal;
 using Dalamud.Game.Addon.Lifecycle;
@@ -13,7 +14,6 @@ using Dalamud.Game.Tooltip.TooltipArgTypes;
 using Dalamud.IoC;
 using Dalamud.IoC.Internal;
 using Dalamud.Logging.Internal;
-using Dalamud.NativeUi.BaseTypes.Node;
 using Dalamud.NativeUi.Enums;
 using Dalamud.Plugin.Internal.Types;
 using Dalamud.Plugin.Services;
@@ -24,16 +24,15 @@ using FFXIVClientStructs.FFXIV.Component.GUI;
 namespace Dalamud.Game.Tooltip;
 
 /// <summary>
-/// This class provides events for in-game addon lifecycles.
+/// Coordinates plugin changes to in-game tooltips.
 /// </summary>
 [ServiceManager.EarlyLoadedService]
-internal class Tooltip : IInternalDisposableService
+internal class Tooltip : IInternalAsyncDisposableService
 {
     private const string ItemDetailAddonName = "ItemDetail";
 
     // TODO Move to CS
     private const int HintOffsetField = 0x390;
-    private const short DefaultHintOffset = -14;
 
     private static readonly ModuleLog Log = ModuleLog.Create<Tooltip>();
 
@@ -48,22 +47,25 @@ internal class Tooltip : IInternalDisposableService
 
     private readonly AddonLifecycleEventListener preRequestedUpdateListener;
     private readonly AddonLifecycleEventListener postRequestedUpdateListener;
+    private readonly AddonLifecycleEventListener preFinalizeListener;
 
-    /// <summary>
-    /// Represents a dictionary tooltip args that have completed their delegate callbacks,
-    /// and are pending node construction and lay-outing.
-    /// This should be empty except after Pre-RequestedUpdate and before Post-RequestedUpdate.
-    /// </summary>
-    private readonly Dictionary<TooltipType, List<PluginTooltipInfo>> newTooltipNodes = [];
-    private readonly List<NodeBase> attachedNodes = [];
+    // Keep ownership from construction through attachment so an interrupted update can release every node.
+    private readonly List<PluginTooltipInfo> itemNodes = [];
     private readonly Lock listenerLock = new();
+    private volatile ImmutableList<TooltipEventListener> eventListeners = [];
+    private bool itemNodesPending;
+    private nint itemAddon;
+    private short originalHintOffset;
+    private short appliedHintOffset;
 
     [ServiceManager.ServiceConstructor]
     private Tooltip()
     {
         this.preRequestedUpdateListener = new AddonLifecycleEventListener(AddonEvent.PreRequestedUpdate, ItemDetailAddonName, this.OnItemDetailPreRequestedUpdate);
         this.postRequestedUpdateListener = new AddonLifecycleEventListener(AddonEvent.PostRequestedUpdate, ItemDetailAddonName, this.OnItemDetailPostRequestedUpdate);
+        this.preFinalizeListener = new AddonLifecycleEventListener(AddonEvent.PreFinalize, ItemDetailAddonName, this.OnItemDetailPreFinalize);
 
+        this.addonLifecycle.RegisterListener(this.preFinalizeListener);
         this.addonLifecycle.RegisterListener(this.preRequestedUpdateListener);
         this.addonLifecycle.RegisterListener(this.postRequestedUpdateListener);
     }
@@ -71,16 +73,11 @@ internal class Tooltip : IInternalDisposableService
     /// <summary>
     /// Gets a snapshot of all active tooltip listeners.
     /// </summary>
-    internal ImmutableList<TooltipEventListener> EventListeners { get; private set; } = [];
+    internal ImmutableList<TooltipEventListener> EventListeners => this.eventListeners;
 
     /// <inheritdoc/>
-    public void DisposeService()
-    {
-        this.addonLifecycle.UnregisterListener(this.preRequestedUpdateListener);
-        this.addonLifecycle.UnregisterListener(this.postRequestedUpdateListener);
-
-        this.framework.RunOnFrameworkThread(this.RemoveAttachedNodes).Wait();
-    }
+    Task IInternalAsyncDisposableService.DisposeServiceAsync()
+        => this.framework.RunOnFrameworkThread(this.UnregisterAddonListeners);
 
     /// <summary>
     /// Registers a tooltip listener. Can be called from any thread.
@@ -90,7 +87,7 @@ internal class Tooltip : IInternalDisposableService
     {
         using var scope = this.listenerLock.EnterScope();
 
-        this.EventListeners = this.EventListeners.Add(listener);
+        this.eventListeners = this.eventListeners.Add(listener);
     }
 
     /// <summary>
@@ -103,7 +100,7 @@ internal class Tooltip : IInternalDisposableService
 
         using var scope = this.listenerLock.EnterScope();
 
-        this.EventListeners = this.EventListeners.Remove(listener);
+        this.eventListeners = this.eventListeners.Remove(listener);
     }
 
     /// <summary>
@@ -137,38 +134,38 @@ internal class Tooltip : IInternalDisposableService
         return isRebuilding is 0;
     }
 
-    private static unsafe void ResetHintOffset()
+    private unsafe void UnregisterAddonListeners()
     {
-        var unitManager = RaptureAtkUnitManager.Instance();
-        if (unitManager is null)
-        {
+        this.addonLifecycle.UnregisterListener(this.preRequestedUpdateListener);
+        this.addonLifecycle.UnregisterListener(this.postRequestedUpdateListener);
+        this.addonLifecycle.UnregisterListener(this.preFinalizeListener);
+        if (this.itemNodes.Count == 0)
             return;
-        }
 
-        var addon = unitManager->GetAddonByName(ItemDetailAddonName);
-        if (addon is null)
-        {
-            return;
-        }
-
-        Marshal.WriteInt16((nint)addon, HintOffsetField, DefaultHintOffset);
+        var manager = RaptureAtkUnitManager.Instance();
+        this.RemoveItemNodes(manager is null ? 0 : (nint)manager->GetAddonByName(ItemDetailAddonName));
     }
 
-    private void RemoveAttachedNodes()
+    private void OnItemDetailPreFinalize(AddonEvent type, AddonArgs args)
     {
-        if (this.attachedNodes.Count is 0)
+        if (args.Addon.Address == this.itemAddon)
+            this.RemoveItemNodes(args.Addon.Address);
+    }
+
+    private void RemoveItemNodes(nint addon)
+    {
+        this.itemNodesPending = false;
+        // Only undo our own adjustment on the live addon. Another listener may have replaced it.
+        if (this.itemAddon != 0 && this.itemAddon == addon && Marshal.ReadInt16(addon, HintOffsetField) == this.appliedHintOffset)
+            Marshal.WriteInt16(addon, HintOffsetField, this.originalHintOffset);
+        this.itemAddon = 0;
+
+        foreach (var entry in this.itemNodes)
         {
-            return;
+            entry.TooltipNode.Dispose();
         }
 
-        foreach (var node in this.attachedNodes)
-        {
-            node.Dispose();
-        }
-
-        this.attachedNodes.Clear();
-
-        ResetHintOffset();
+        this.itemNodes.Clear();
     }
 
     private unsafe void OnItemDetailPreRequestedUpdate(AddonEvent type, AddonArgs args)
@@ -178,23 +175,20 @@ internal class Tooltip : IInternalDisposableService
             return; // Shouldn't be possible.
         }
 
-        if (ShouldSkipUpdate(requestedUpdateArgs))
+        if (args.PreventOriginalRequested || ShouldSkipUpdate(requestedUpdateArgs))
         {
             return; // This update isn't part of a tooltip rebuild, we should ignore it.
         }
 
-        // Remove any left-over nodes, we are about to completely rebuild the tooltip including new nodes.
-        foreach (var node in this.attachedNodes)
-        {
-            node.Dispose();
-        }
-
-        this.attachedNodes.Clear();
+        // This also releases an earlier batch if its post-update never ran.
+        this.RemoveItemNodes(args.Addon.Address);
+        var listeners = this.EventListeners;
+        if (listeners.IsEmpty)
+            return;
 
         var heightChange = 0;
 
-        // For each listener, build that listeners args object, call
-        foreach (var listener in this.EventListeners)
+        foreach (var listener in listeners)
         {
             if (listener.TooltipType is not TooltipType.Item || listener.IsRequestedToClear)
             {
@@ -202,16 +196,12 @@ internal class Tooltip : IInternalDisposableService
             }
 
             // If ignored don't allow any modifications from this plugin.
-            if (this.dalamudConfiguration.TooltipIgnore.Contains(listener.SourceInternalName))
+            if (this.dalamudConfiguration.IsTooltipHidden(listener.SourceInternalName))
             {
                 continue;
             }
 
-            // If dalamud configuration has never seen a tooltip from this plugin before, add it.
-            if (!this.dalamudConfiguration.TooltipOrder.Contains(listener.SourceInternalName))
-            {
-                this.dalamudConfiguration.TooltipOrder.Add(listener.SourceInternalName);
-            }
+            this.dalamudConfiguration.EnsureTooltipOrder(listener.SourceInternalName);
 
             // Generate a new tooltip entry for each listener, they will edit it, and may set custom ui elements.
             var newTooltipData = new ItemTooltipArgs
@@ -224,7 +214,6 @@ internal class Tooltip : IInternalDisposableService
 
             CustomTooltipNode? builtNode = null;
 
-            // Catch exceptions in case someone does a silly and throws an exception in their handler.
             try
             {
                 listener.ListenerDelegate(TooltipType.Item, newTooltipData);
@@ -234,8 +223,11 @@ internal class Tooltip : IInternalDisposableService
             {
                 Log.Error(e, "Exception during ITooltip Listener Invoke.");
             }
+            finally
+            {
+                newTooltipData.DisposePendingTextures();
+            }
 
-            // If it's not null, then this args object want's a custom tooltip node.
             if (builtNode is not null)
             {
                 // Due to game limitation, the backing panel for the tooltip is limited to a min height of 96px.
@@ -251,63 +243,77 @@ internal class Tooltip : IInternalDisposableService
 
                 heightChange += (ushort)(tooltipNodeInfo.TooltipNode.Height - 4);
 
-                this.newTooltipNodes.TryAdd(TooltipType.Item, []);
-                this.newTooltipNodes[TooltipType.Item].Add(tooltipNodeInfo);
+                this.itemNodes.Add(tooltipNodeInfo);
             }
         }
 
-        // Offset 0x390 seems to be a value used to calculate a fixed additional offset used for the text NineGrid that shows below the tooltip.
-        // We can manipulate this to make the game think the tooltip is bigger than it actually is to resize and fit out custom nodes.
-        // Game uses a default value of -14, we add another -4 to squish our nodes together a little.
-        Marshal.WriteInt16(args.Addon.Address, HintOffsetField, (short)(heightChange + DefaultHintOffset));
+        if (this.itemNodes.Count != 0)
+            this.ReserveItemSpace(args.Addon.Address, heightChange);
+    }
+
+    private void ReserveItemSpace(nint addon, int heightChange)
+    {
+        // Make room for our panels below the item details while preserving the current hint position.
+        this.itemAddon = addon;
+        this.originalHintOffset = Marshal.ReadInt16(addon, HintOffsetField);
+        this.appliedHintOffset = (short)(this.originalHintOffset + heightChange);
+        Marshal.WriteInt16(addon, HintOffsetField, this.appliedHintOffset);
+        this.itemNodesPending = true;
     }
 
     // We have to do this stuff after the game has processed RequestedUpdate, because by now the game has resized
     // and repositioned everything that we care about, in the Pre-RequestedUpdate nothing was sized or positioned yet.
     private unsafe void OnItemDetailPostRequestedUpdate(AddonEvent type, AddonArgs args)
     {
-        if (args is not AddonRequestedUpdateArgs requestedUpdateArgs)
+        if (!this.itemNodesPending || args.Addon.Address != this.itemAddon)
         {
             return;
         }
 
-        if (ShouldSkipUpdate(requestedUpdateArgs))
+        this.itemNodesPending = false;
+        try
         {
-            return; // This update isn't part of a tooltip rebuild, we should ignore it.
+            var addonPointer = (AtkUnitBase*)args.Addon.Address;
+            if (args.PreventOriginalRequested || args is not AddonRequestedUpdateArgs requestedUpdateArgs ||
+                ShouldSkipUpdate(requestedUpdateArgs) || addonPointer->WindowNode is null)
+            {
+                this.RemoveItemNodes(args.Addon.Address);
+                return;
+            }
+
+            var yPosition = 0.0f;
+            if (this.itemNodes.Count == 1)
+            {
+                Attach(this.itemNodes[0].TooltipNode);
+                return;
+            }
+
+            var order = this.dalamudConfiguration.EffectiveTooltipOrder;
+            var ranks = new Dictionary<string, int>(order.Count);
+            for (var i = 0; i < order.Count; i++)
+            {
+                // Preserve the first position even if an old configuration has duplicate names.
+                if (order[i] is { } name)
+                    ranks.TryAdd(name, i);
+            }
+
+            foreach (var entry in this.itemNodes.OrderBy(entry => ranks.GetValueOrDefault(entry.SourceInternalName, int.MaxValue)))
+            {
+                Attach(entry.TooltipNode);
+            }
+
+            void Attach(CustomTooltipNode node)
+            {
+                node.Y = (addonPointer->WindowNode->Height + yPosition) - 4.0f;
+                yPosition += node.Height - 4.0f;
+                node.AttachNode(addonPointer->WindowNode, NodePosition.AfterTarget);
+            }
         }
-
-        var addonPointer = (AtkUnitBase*)args.Addon.Address;
-
-        var yPosition = 0.0f;
-
-        // If there are no listeners defined, we still need to populate the dictionary key.
-        this.newTooltipNodes.TryAdd(TooltipType.Item, []);
-
-        var itemTooltipEntries = this.newTooltipNodes[TooltipType.Item];
-
-        // Map the position in the list to an index
-        var orderingMap =
-            this.dalamudConfiguration
-                .TooltipOrder
-                .Select((name, index) => (name, index))
-                .ToDictionary(entry => entry.name, entry => entry.index);
-
-        // Use those indexes to add the tooltip nodes in order.
-        var orderedTooltips = itemTooltipEntries
-            .OrderBy(entry => orderingMap.GetValueOrDefault(entry.SourceInternalName, int.MaxValue));
-
-        foreach (var tooltipEntry in orderedTooltips)
+        catch
         {
-            var tooltipNode = tooltipEntry.TooltipNode;
-
-            tooltipNode.Y = (addonPointer->WindowNode->Height + yPosition) - 4.0f;
-            yPosition += tooltipNode.Height - 4.0f;
-
-            tooltipNode.AttachNode(addonPointer->WindowNode, NodePosition.AfterTarget);
-            this.attachedNodes.Add(tooltipNode);
+            this.RemoveItemNodes(args.Addon.Address);
+            throw;
         }
-
-        this.newTooltipNodes[TooltipType.Item].Clear();
     }
 }
 
@@ -336,6 +342,7 @@ internal class TooltipPluginScoped : IInternalDisposableService, ITooltip
     private readonly string sourceInternalName;
     private readonly List<TooltipEventListener> listeners = [];
     private readonly Lock listenerLock = new();
+    private bool disposed;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="TooltipPluginScoped"/> class.
@@ -350,26 +357,25 @@ internal class TooltipPluginScoped : IInternalDisposableService, ITooltip
     /// <inheritdoc/>
     public bool UserHidden
     {
-        get => this.configuration.TooltipIgnore.Contains(this.sourceInternalName);
-        set
-        {
-            if (value == this.UserHidden)
-                return;
-
-            var others = this.configuration.TooltipIgnore.Where(name => name != this.sourceInternalName);
-            this.configuration.TooltipIgnore = value ? [.. others, this.sourceInternalName] : [.. others];
-            this.configuration.QueueSave();
-        }
+        get => this.configuration.IsTooltipHidden(this.sourceInternalName);
+        set => this.configuration.SetTooltipHidden(this.sourceInternalName, value, preview: false);
     }
 
     /// <inheritdoc/>
     public void DisposeService()
-        => this.RemoveListeners(_ => true);
+    {
+        using var scope = this.listenerLock.EnterScope();
+        this.disposed = true;
+        foreach (var listener in this.listeners)
+            this.tooltipService.UnregisterListener(listener);
+        this.listeners.Clear();
+    }
 
     /// <inheritdoc/>
     public void RegisterListener(TooltipType type, ITooltip.TooltipChanged tooltipChangedDelegate)
     {
         using var scope = this.listenerLock.EnterScope();
+        ObjectDisposedException.ThrowIf(this.disposed, this);
 
         var newListener = new TooltipEventListener
         {

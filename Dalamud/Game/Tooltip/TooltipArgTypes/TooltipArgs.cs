@@ -6,6 +6,7 @@ using Dalamud.Game.Tooltip.Entries;
 using Dalamud.Game.Tooltip.Nodes;
 using Dalamud.Game.Tooltip.StyleOptions;
 using Dalamud.Interface.Textures.TextureWraps;
+using Dalamud.Logging.Internal;
 
 using Lumina.Text.ReadOnly;
 
@@ -16,6 +17,10 @@ namespace Dalamud.Game.Tooltip.TooltipArgTypes;
 /// </summary>
 public abstract class TooltipArgs
 {
+    private static readonly ModuleLog Log = ModuleLog.Create<TooltipArgs>();
+
+    private List<TooltipEntry>? tooltipEntries = [];
+
     /// <summary>
     /// Initializes a new instance of the <see cref="TooltipArgs"/> class.
     /// </summary>
@@ -34,9 +39,10 @@ public abstract class TooltipArgs
     internal ReadOnlySeString SourcePluginName { get; set; } = string.Empty;
 
     /// <summary>
-    /// Gets the list of string entries defined by the user of this args object.
+    /// Gets the entries while the callback is active.
     /// </summary>
-    private List<TooltipEntry> TooltipEntries { get; } = [];
+    private List<TooltipEntry> TooltipEntries
+        => this.tooltipEntries ?? throw new InvalidOperationException("The tooltip callback has finished.");
 
     /// <summary>
     /// Adds a line of text to the tooltip.
@@ -122,17 +128,13 @@ public abstract class TooltipArgs
             return null;
         }
 
-        var tooltipNode = new CustomTooltipNode
-        {
-            SourcePluginName = this.SourcePluginName,
-        };
+        var tooltipNode = new CustomTooltipNode();
 
         try
         {
-            foreach (var entry in this.TooltipEntries)
-            {
-                tooltipNode.AddEntry(entry);
-            }
+            tooltipNode.SourcePluginName = this.SourcePluginName;
+            tooltipNode.AddEntries(this.TooltipEntries);
+            this.tooltipEntries = null;
         }
         catch
         {
@@ -141,5 +143,31 @@ public abstract class TooltipArgs
         }
 
         return tooltipNode;
+    }
+
+    /// <summary>
+    /// Releases copied textures that a failed callback or partial build left without a node.
+    /// </summary>
+    internal void DisposePendingTextures()
+    {
+        if (this.tooltipEntries is not { } entries)
+            return;
+
+        // Close admission before calling plugin-provided Dispose implementations.
+        this.tooltipEntries = null;
+        foreach (var entry in entries)
+        {
+            if (entry is not TextureTooltipEntry { Texture: { } texture })
+                continue;
+
+            try
+            {
+                texture.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Could not dispose an unused tooltip texture.");
+            }
+        }
     }
 }

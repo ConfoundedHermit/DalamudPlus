@@ -1,4 +1,5 @@
-﻿using System.Diagnostics.CodeAnalysis;
+﻿using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Runtime.CompilerServices;
 
@@ -17,6 +18,46 @@ namespace Dalamud.NativeUi.Extensions;
 internal static unsafe class AtkUldManagerExtensions
 {
     extension(ref AtkUldManager manager) {
+        /// <summary>Appends a newly constructed subtree before the addon refreshes its lists.</summary>
+        /// <param name="root">Root of a subtree whose nodes are all new to this manager.</param>
+        public void AppendNewSubtreeToObjectList(NodeBase root)
+        {
+            var nodes = new List<nint> { root };
+            foreach (var child in NodeBase.GetLocalChildren(root))
+                nodes.Add(child);
+
+            var objects = manager.Objects;
+            var count = checked(objects->NodeCount + nodes.Count);
+            var buffer = IMemorySpace.GetUISpace()->Realloc<nint>(objects->NodeList, count);
+            if (buffer is null)
+                throw new OutOfMemoryException();
+
+            objects->NodeList = (AtkResNode**)buffer;
+            nodes.CopyTo(new Span<nint>(buffer + objects->NodeCount, nodes.Count));
+            objects->NodeCount = count;
+        }
+
+        /// <summary>Removes one subtree in place, preserving the order of all other addon nodes.</summary>
+        /// <param name="root">Root of the subtree being detached.</param>
+        public void RemoveSubtreeFromObjectList(NodeBase root)
+        {
+            var removed = new HashSet<nint> { root };
+            foreach (var child in NodeBase.GetLocalChildren(root))
+                removed.Add(child);
+
+            var objects = manager.Objects;
+            var nodes = new Span<nint>(objects->NodeList, objects->NodeCount);
+            var count = 0;
+            foreach (var node in nodes)
+            {
+                if (!removed.Contains(node))
+                    nodes[count++] = node;
+            }
+
+            nodes[count..].Clear();
+            objects->NodeCount = count;
+        }
+
         /// <summary>
         /// Adds node and all children nodes to this UldManager's Object List.
         /// </summary>

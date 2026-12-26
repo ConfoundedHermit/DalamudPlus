@@ -39,6 +39,14 @@ internal abstract unsafe partial class NodeBase
     /// </remarks>
     internal AtkUnitBase* ParentAddon { get; private set; }
 
+    /// <summary>Gets a value indicating whether this is a fresh, fixed subtree owned by one addon.</summary>
+    protected virtual bool BatchObjectListUpdates => false;
+
+    // Only the addon's own draw list is refreshed by UpdateNative and RemoveParentAddonReferences.
+    private bool CanBatchObjectListUpdates =>
+        this.BatchObjectListUpdates && this.ParentAddon != null && this.ParentUldManager == &this.ParentAddon->UldManager &&
+        this.ParentUldManager->ResourceFlags.HasFlag(AtkUldManagerResourceFlag.Initialized) && this.ParentUldManager->Objects != null;
+
     /// <summary>
     /// Attaches this node to targetAddon's root node using targetPosition as the relative positioning.
     /// </summary>
@@ -272,7 +280,10 @@ internal abstract unsafe partial class NodeBase
         }
 
         // Remove this node and all children from the UldManager's Objects List
-        ParentUldManager->RemoveNodeFromObjectList(this);
+        if (this.CanBatchObjectListUpdates)
+            this.ParentUldManager->RemoveSubtreeFromObjectList(this);
+        else
+            this.ParentUldManager->RemoveNodeFromObjectList(this);
         this.ParentUldManager = null;
 
         foreach (var child in GetLocalChildren(this))
@@ -331,7 +342,10 @@ internal abstract unsafe partial class NodeBase
 
         if (this.ParentUldManager is not null)
         {
-            ParentUldManager->AddNodeToObjectList(this);
+            if (this.CanBatchObjectListUpdates)
+                this.ParentUldManager->AppendNewSubtreeToObjectList(this);
+            else
+                this.ParentUldManager->AddNodeToObjectList(this);
 
             foreach (var child in GetLocalChildren(this))
             {

@@ -127,6 +127,11 @@ internal abstract unsafe partial class NodeBase : IDisposable
 
         try
         {
+            // A fixed subtree must leave the object list while all its children are still reachable.
+            var detached = this.CanBatchObjectListUpdates;
+            if (detached)
+                this.DetachNode();
+
             foreach (var child in this.ChildNodes.ToList())
             {
                 child.suppressAddonUpdate = true;
@@ -139,7 +144,8 @@ internal abstract unsafe partial class NodeBase : IDisposable
 
             AtkStage.Instance()->ClearNodeFocus(this.ResNode);
 
-            this.DetachNode();
+            if (!detached)
+                this.DetachNode();
 
             this.Dispose(false);
             GC.SuppressFinalize(this);

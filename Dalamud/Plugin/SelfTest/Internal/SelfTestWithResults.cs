@@ -64,11 +64,11 @@ internal class SelfTestWithResults
     public TimeSpan? Duration { get; private set; } = null;
 
     /// <summary>
-    /// Gets or sets the Step that our results are for.
+    /// Gets the step that these results are for.
     ///
     /// If <c>null</c> it means the Plugin that provided this test has been unloaded and we can't use this test anymore.
     /// </summary>
-    private ISelfTestStep? Step { get; set; }
+    internal ISelfTestStep? Step { get; private set; }
 
     /// <summary>
     /// Creates a SelfTestWithResults from a Dalamud step.

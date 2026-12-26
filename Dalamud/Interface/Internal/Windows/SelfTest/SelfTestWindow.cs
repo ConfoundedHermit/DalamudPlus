@@ -6,6 +6,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Components;
+using Dalamud.Interface.Internal.Windows.SelfTest.Steps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
@@ -45,6 +46,17 @@ internal class SelfTestWindow : Window
         this.SizeCondition = ImGuiCond.FirstUseEver;
 
         this.RespectCloseHotkey = false;
+    }
+
+    /// <inheritdoc/>
+    public override void OnClose()
+    {
+        // Release tooltip listeners while the window is closed and restart this step on reopen.
+        if (this.currentStep is { Step: TooltipSelfTestStep, Result: SelfTestStepResult.Waiting } step)
+        {
+            this.FinishStep(step);
+            step.Reset();
+        }
     }
 
     /// <inheritdoc/>

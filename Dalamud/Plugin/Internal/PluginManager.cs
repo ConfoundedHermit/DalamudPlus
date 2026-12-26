@@ -61,7 +61,7 @@ internal class PluginManager : IInternalDisposableService
     private readonly List<LocalPlugin> installedPluginsList = [];
     private readonly List<RemotePluginManifest> availablePluginsList = [];
     private readonly List<AvailablePluginUpdate> updatablePluginsList = [];
-    private readonly Dictionary<Guid, TaskCompletionSource<PluginUpdateStatus>> updatesInProgress = [];
+    private readonly ConcurrentDictionary<Guid, (AvailablePluginUpdate Target, TaskCompletionSource<PluginUpdateStatus> Completion)> updatesInProgress = [];
     private readonly HashSet<string> installingDirectories = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly Task<DalamudLinkPayload> openInstallerWindowPluginChangelogsLink;
@@ -917,8 +917,18 @@ internal class PluginManager : IInternalDisposableService
                             var marker = versionDir.FullName + BrokenMarkerFileName;
                             if (File.Exists(marker))
                             {
-                                versionDir.Delete(true);
-                                File.Delete(marker);
+                                // An active updater in another client holds the only writer handle.
+                                try
+                                {
+                                    using var abandoned = File.OpenHandle(marker, FileMode.Open, FileAccess.Write, FileShare.Delete);
+                                    versionDir.Delete(true);
+                                    File.Delete(marker);
+                                }
+                                catch (IOException ex) when (ex.HResult == unchecked((int)0x80070020))
+                                {
+                                    Log.Debug("Leaving in-use plugin version {Directory} for a later cleanup", versionDir.FullName);
+                                }
+
                                 continue;
                             }
 
@@ -1043,6 +1053,17 @@ internal class PluginManager : IInternalDisposableService
     }
 
     /// <summary>
+    /// Checks whether an installation is being updated, including activation and rollback.
+    /// </summary>
+    /// <param name="workingPluginId">The installation's working ID.</param>
+    /// <returns>Whether the installer is still updating the plugin.</returns>
+    public bool IsPluginUpdating(Guid workingPluginId)
+    {
+        // Draw holds the installer list lock. Publication takes it after pluginListLock.
+        return this.updatesInProgress.ContainsKey(workingPluginId);
+    }
+
+    /// <summary>
     /// Update a single plugin, provided a valid <see cref="AvailablePluginUpdate"/>.
     /// </summary>
     /// <param name="metadata">The available plugin update.</param>
@@ -1075,7 +1096,15 @@ internal class PluginManager : IInternalDisposableService
         {
             if (!dryRun && this.updatesInProgress.TryGetValue(workingPluginId, out var active))
             {
-                pending = active.Task;
+                if (active.Target.UseTesting != metadata.UseTesting ||
+                    active.Target.EffectiveVersion != metadata.EffectiveVersion ||
+                    active.Target.UpdateManifest.SourceRepo.PluginMasterUrl != metadata.UpdateManifest.SourceRepo.PluginMasterUrl)
+                {
+                    updateStatus.Status = PluginUpdateStatus.StatusKind.ConflictingUpdate;
+                    return updateStatus;
+                }
+
+                pending = active.Completion.Task;
             }
             else if (!this.installedPluginsList.Contains(plugin) || plugin.EffectiveVersion >= metadata.EffectiveVersion || plugin.Manifest.ScheduledForDeletion)
             {
@@ -1089,7 +1118,7 @@ internal class PluginManager : IInternalDisposableService
             }
             else
             {
-                this.updatesInProgress.Add(workingPluginId, new(TaskCreationOptions.RunContinuationsAsynchronously));
+                this.updatesInProgress[workingPluginId] = (metadata, new(TaskCreationOptions.RunContinuationsAsynchronously));
             }
         }
 
@@ -1144,8 +1173,8 @@ internal class PluginManager : IInternalDisposableService
         finally
         {
             using var scope = this.pluginListLock.EnterScope();
-            this.updatesInProgress.Remove(workingPluginId, out var completion);
-            completion!.SetResult(updateStatus);
+            this.updatesInProgress.TryRemove(workingPluginId, out var active);
+            active.Completion.SetResult(updateStatus);
         }
 
         if (notify)
@@ -1473,7 +1502,9 @@ internal class PluginManager : IInternalDisposableService
                 return;
             }
 
-            await plugin.LoadAsync(PluginLoadReason.Reload);
+            // Shutdown may already have taken its snapshot while the replacement was loading.
+            if (!ServiceManager.UnloadCancellationToken.IsCancellationRequested)
+                await plugin.LoadAsync(PluginLoadReason.Reload);
         }
         catch (Exception ex)
         {
@@ -1568,6 +1599,7 @@ internal class PluginManager : IInternalDisposableService
         var outputDir = new DirectoryInfo(Path.Combine(pluginVersionsDir.FullName, version?.ToString() ?? string.Empty));
         var tempOutputDir = stagingDirectory ?? Directory.CreateTempSubdirectory("dalamud_");
         var reserved = false;
+        IDisposable? markerHandle = null;
         string? previousDirectory = null;
         var outputDirCreated = false;
         LocalPlugin plugin;
@@ -1653,13 +1685,16 @@ internal class PluginManager : IInternalDisposableService
                 reserved = true;
             }
 
+            // Keep the marker locked through activation and rollback. A crash releases
+            // the handle but leaves the marker for the next startup to clean up.
+            var marker = outputDir.FullName + BrokenMarkerFileName;
+            if (pluginToReplace != null || File.Exists(marker))
+                markerHandle = File.OpenHandle(marker, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read | FileShare.Delete);
+
             FilesystemUtil.DeleteAndRecreateDirectory(outputDir);
             outputDirCreated = true;
-            // Until activation commits, a restart must keep the previous version.
-            if (pluginToReplace != null)
-                File.WriteAllText(outputDir.FullName + BrokenMarkerFileName, string.Empty);
-            else
-                File.Delete(outputDir.FullName + BrokenMarkerFileName);
+            if (pluginToReplace == null && markerHandle != null)
+                File.Delete(marker);
 
             FilesystemUtil.CopyFilesRecursively(tempOutputDir, outputDir);
 
@@ -1691,6 +1726,7 @@ internal class PluginManager : IInternalDisposableService
         }
         finally
         {
+            markerHandle?.Dispose();
             if (reserved)
             {
                 using var scope = this.pluginListLock.EnterScope();
@@ -1959,8 +1995,8 @@ internal class PluginManager : IInternalDisposableService
 
         if (loadPlugin && reason == PluginLoadReason.Update)
         {
-            // Failures must reach the installer. Check disabled plugins without running them.
-            if (wantedByAnyProfile)
+            // A profile can still want a plugin that startup policy forbids us to load.
+            if (wantedByAnyProfile && plugin.CheckPolicy())
                 await plugin.LoadAsync(reason);
             else
                 _ = AssemblyName.GetAssemblyName(plugin.DllFile.FullName);

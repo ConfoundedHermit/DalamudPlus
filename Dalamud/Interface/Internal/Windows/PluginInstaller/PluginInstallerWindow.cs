@@ -1099,6 +1099,7 @@ internal class PluginInstallerWindow : Window, IDisposable
 
                             var errorPlugins = task.Result.Where(res => res.Status is PluginUpdateStatus.StatusKind.FailedDownload
                                                                  or PluginUpdateStatus.StatusKind.FailedUnload
+                                                                 or PluginUpdateStatus.StatusKind.ConflictingUpdate
                                                                  or PluginUpdateStatus.StatusKind.FailedLoad).ToList();
                             var errorPluginCount = errorPlugins.Count;
 
@@ -3908,6 +3909,8 @@ internal class PluginInstallerWindow : Window, IDisposable
 
         var pluginManager = Service<PluginManager>.Get();
 
+        // A pending replacement can still be rolled back, losing a scheduled deletion.
+        using var updating = ImRaii.Disabled(pluginManager.IsPluginUpdating(plugin.EffectiveWorkingPluginId));
         var devNotDeletable = plugin.IsDev && plugin.State != PluginState.Unloaded && plugin.State != PluginState.DependencyResolutionFailed;
 
         ImGui.SameLine();

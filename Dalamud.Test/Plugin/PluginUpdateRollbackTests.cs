@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -51,15 +52,17 @@ public class PluginUpdateRollbackTests
     [InlineData(true, Failure.LockedDll)]
     [InlineData(false, Failure.MissingDll)]
     [InlineData(false, Failure.BadDll)]
+    [InlineData(true, Failure.BadDll, true)]
     [InlineData(true, Failure.DisabledDuringDownload)]
     [InlineData(true, Failure.DestinationInUse)]
     [InlineData(false, Failure.LockedMarker)]
-    public async Task FailedUpdateRestoresPreviousInstallAndAllowsRetry(bool enabled, Failure failure)
+    public async Task FailedUpdateRestoresPreviousInstallAndAllowsRetry(bool enabled, Failure failure, bool blockThirdParty = false)
     {
         Assert.SkipUnless(failure != Failure.LockedMarker || OperatingSystem.IsWindows(), "Requires Windows file sharing semantics.");
         const string name = "RollbackFixture";
         var validManifest = failure is not (Failure.MissingManifest or Failure.DisabledDuringDownload);
         var reloadFails = failure == Failure.ReloadFailure;
+        var wasLoaded = enabled && !blockThirdParty;
         var wanted = enabled && failure != Failure.DisabledDuringDownload;
         var id = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("dalamud-update-");
@@ -71,10 +74,16 @@ public class PluginUpdateRollbackTests
             var profiles = new TestProfiles(config);
             using var profileService = new SceneService<ProfileManager>(profiles);
             var host = (global::Dalamud.Dalamud)RuntimeHelpers.GetUninitializedObject(typeof(global::Dalamud.Dalamud));
-            Set(host, "<StartInfo>k__BackingField", new DalamudStartInfo { GameVersion = GameVersion.Any });
+            Set(host, "<StartInfo>k__BackingField", new DalamudStartInfo { GameVersion = GameVersion.Any, NoLoadThirdPartyPlugins = blockThirdParty });
             using var hostService = new SceneService<global::Dalamud.Dalamud>(host);
 
             var repo = (PluginRepository)RuntimeHelpers.GetUninitializedObject(typeof(PluginRepository));
+            if (blockThirdParty)
+            {
+                Set(repo, "<IsThirdParty>k__BackingField", true);
+                Set(repo, "<PluginMasterUrl>k__BackingField", "fixture://plugin/master");
+            }
+
             var remote = new RemotePluginManifest
             {
                 Name = name,
@@ -97,7 +106,7 @@ public class PluginUpdateRollbackTests
             Set(manager, "happyHttpClient", http);
             Set(manager, "pluginDirectory", root);
             Set(manager, "pluginListLock", new Lock());
-            Set(manager, "updatesInProgress", new Dictionary<Guid, TaskCompletionSource<PluginUpdateStatus>>());
+            Set(manager, "updatesInProgress", new ConcurrentDictionary<Guid, (AvailablePluginUpdate, TaskCompletionSource<PluginUpdateStatus>)>());
             var destinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             Set(manager, "installingDirectories", destinations);
             Set(manager, "installedPluginsList", installed);
@@ -112,6 +121,7 @@ public class PluginUpdateRollbackTests
                 InternalName = name,
                 Name = name,
                 WorkingPluginId = id,
+                InstalledFromUrl = blockThirdParty ? repo.PluginMasterUrl : SpecialPluginSource.MainRepo,
                 AssemblyVersion = new Version(1, 0),
                 DalamudApiLevel = PluginManager.DalamudApiLevel,
             };
@@ -130,7 +140,7 @@ public class PluginUpdateRollbackTests
 
             File.WriteAllBytes(dll.FullName, pluginBytes);
             old.Save(LocalPluginManifest.GetManifestFile(dll), "test");
-            var previous = new PreviousPlugin(dll, old, enabled, reloadFails);
+            var previous = new PreviousPlugin(dll, old, wasLoaded, reloadFails);
             installed.Add(previous);
             await profiles.DefaultProfile.AddOrUpdateAsync(id, name, enabled, apply: false);
             var update = new AvailablePluginUpdate(previous, remote, false);
@@ -151,7 +161,7 @@ public class PluginUpdateRollbackTests
                 if (failure == Failure.LockedMarker)
                 {
                     // Simulate a plugin that completed activation before the marker can be removed.
-                    lockedFile = File.OpenRead(candidate.DllFile.DirectoryName + ".broken");
+                    lockedFile = File.Open(candidate.DllFile.DirectoryName + ".broken", FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                     typeof(LocalPlugin).GetProperty(nameof(LocalPlugin.State))!.SetValue(candidate, PluginState.Loaded);
                 }
             }
@@ -165,8 +175,17 @@ public class PluginUpdateRollbackTests
                 await download.Started.Task.WaitAsync(timeout, token);
                 duplicate = manager.UpdateSinglePluginAsync(update, notify: false, dryRun: false);
                 Assert.False(duplicate.IsCompleted);
+                Assert.True(manager.IsPluginUpdating(id));
+                var testing = update with
+                {
+                    UseTesting = true,
+                    UpdateManifest = remote with { TestingAssemblyVersion = new Version(3, 0) },
+                };
+                var conflicting = manager.UpdateSinglePluginAsync(testing, notify: false, dryRun: false);
+                Assert.Equal(PluginUpdateStatus.StatusKind.ConflictingUpdate, (await conflicting.WaitAsync(timeout, token)).Status);
+
                 Assert.Same(previous, Assert.Single(manager.InstalledPlugins));
-                Assert.Equal(enabled, previous.IsLoaded);
+                Assert.Equal(wasLoaded, previous.IsLoaded);
                 if (failure == Failure.DisabledDuringDownload)
                     await profiles.DefaultProfile.AddOrUpdateAsync(id, name, false, apply: false);
             }
@@ -187,11 +206,12 @@ public class PluginUpdateRollbackTests
             }
 
             Assert.Equal(PluginUpdateStatus.StatusKind.FailedLoad, result.Status);
+            Assert.False(manager.IsPluginUpdating(id));
             if (validManifest && failure is not (Failure.MissingDll or Failure.DestinationInUse))
             {
-                // Enabled plugins use the real loader. Disabled plugins only check assembly metadata.
+                // Only plugins allowed to run use the real loader.
                 Assert.NotNull(candidate);
-                Assert.Equal(enabled ? PluginState.LoadError : PluginState.Unloaded, candidate.State);
+                Assert.Equal(wasLoaded ? PluginState.LoadError : PluginState.Unloaded, candidate.State);
                 Assert.Throws<ObjectDisposedException>(() => candidate.CheckPolicy());
                 Assert.True(protectedPrevious);
             }
@@ -201,9 +221,10 @@ public class PluginUpdateRollbackTests
             }
 
             Assert.Same(previous, Assert.Single(manager.InstalledPlugins));
-            Assert.True(previous.CheckPolicy());
-            Assert.Equal(wanted ? 1 : 0, previous.LoadAttempts);
-            Assert.Equal(reloadFails ? PluginState.LoadError : wanted ? PluginState.Loaded : PluginState.Unloaded, previous.State);
+            Assert.Equal(!blockThirdParty, previous.CheckPolicy());
+            var shouldReload = wasLoaded && wanted;
+            Assert.Equal(shouldReload ? 1 : 0, previous.LoadAttempts);
+            Assert.Equal(reloadFails ? PluginState.LoadError : shouldReload ? PluginState.Loaded : PluginState.Unloaded, previous.State);
             Assert.Equal(wanted, profiles.DefaultProfile.WantsPlugin(id));
             if (failure == Failure.LockedDll && OperatingSystem.IsWindows())
             {
@@ -228,15 +249,37 @@ public class PluginUpdateRollbackTests
             var retry = Assert.Single(manager.UpdatablePlugins);
             Assert.Same(previous, retry.InstalledPlugin);
 
-            // A disabled plugin should update without constructing its game-facing UI services.
-            await profiles.DefaultProfile.AddOrUpdateAsync(id, name, false, apply: false);
+            // A profile can still want a third-party plugin when startup policy blocks it.
+            if (!blockThirdParty)
+                await profiles.DefaultProfile.AddOrUpdateAsync(id, name, false, apply: false);
+
+            var observedPendingUpdate = false;
+            if (OperatingSystem.IsWindows())
+            {
+                // A second client can start while this one is still activating the replacement.
+                var other = (PluginManager)RuntimeHelpers.GetUninitializedObject(typeof(PluginManager));
+                Set(other, "pluginDirectory", root);
+                manager.OnInstalledPluginsChanged += () =>
+                {
+                    if (observedPendingUpdate || !manager.IsPluginUpdating(id) || !File.Exists(otherTarget + ".broken"))
+                        return;
+
+                    observedPendingUpdate = true;
+                    other.CleanupPlugins();
+                };
+            }
+
             download.Payload = CreateArchive(remote, pluginBytes, true);
             var retried = await manager.UpdateSinglePluginAsync(retry, notify: true, dryRun: false).WaitAsync(timeout, token);
+            Assert.Equal(OperatingSystem.IsWindows(), observedPendingUpdate);
+            Assert.False(manager.IsPluginUpdating(id));
             Assert.Equal(PluginUpdateStatus.StatusKind.Success, retried.Status);
             var current = Assert.Single(manager.InstalledPlugins);
             Assert.Equal(remote.AssemblyVersion, current.EffectiveVersion);
             Assert.Equal(id, current.EffectiveWorkingPluginId);
             Assert.Equal(PluginState.Unloaded, current.State);
+            Assert.Equal(blockThirdParty, current.IsWantedByAnyProfile);
+            Assert.Equal(!blockThirdParty, current.CheckPolicy());
             Assert.Equal(pluginBytes, File.ReadAllBytes(current.DllFile.FullName));
             Assert.False(File.Exists(current.DllFile.DirectoryName + ".broken"));
             Assert.Throws<ObjectDisposedException>(() => previous.CheckPolicy());
@@ -246,6 +289,38 @@ public class PluginUpdateRollbackTests
         finally
         {
             root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task InstallerCanReadUpdateStateWhilePluginListIsLocked()
+    {
+        var manager = (PluginManager)RuntimeHelpers.GetUninitializedObject(typeof(PluginManager));
+        Set(manager, "pluginListLock", new Lock());
+        var id = Guid.NewGuid();
+        var updates = new ConcurrentDictionary<Guid, (AvailablePluginUpdate, TaskCompletionSource<PluginUpdateStatus>)>();
+        updates[id] = default;
+        Set(manager, "updatesInProgress", updates);
+        var token = TestContext.Current.CancellationToken;
+        var locked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var publisher = Task.Run(() =>
+        {
+            using var scope = manager.GetSyncScope();
+            locked.SetResult();
+            Assert.True(release.Wait(TimeSpan.FromSeconds(10), token));
+        }, token);
+
+        try
+        {
+            await locked.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            Assert.True(manager.IsPluginUpdating(id));
+            Assert.False(manager.IsPluginUpdating(Guid.NewGuid()));
+        }
+        finally
+        {
+            release.Set();
+            await publisher;
         }
     }
 

@@ -427,6 +427,11 @@ internal class LocalPlugin : IAsyncDisposable
                                 this.dalamudInterface,
                                 cancellationToken);
             this.State = PluginState.Loaded;
+            // Shutdown can miss a replacement or rollback that was still loading when
+            // it collected the plugins to unload. Let the failure path dispose it.
+            if (reason is PluginLoadReason.Update or PluginLoadReason.Reload)
+                ServiceManager.UnloadCancellationToken.ThrowIfCancellationRequested();
+
             Log.Information("Finished loading {PluginName}", this.InternalName);
 
             var manager = Service<PluginManager>.Get();

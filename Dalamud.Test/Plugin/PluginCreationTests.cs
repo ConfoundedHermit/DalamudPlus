@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Dalamud.IoC.Internal;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Internal.Types;
+using Dalamud.Plugin.Internal.Types.Manifest;
 using Dalamud.Utility;
 
 using Xunit;
@@ -144,6 +145,27 @@ public class PluginCreationTests
         Assert.Same(failure, Assert.IsType<TargetInvocationException>(constructorError.InnerException).InnerException);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task FailedAsyncLoadDisposesPluginOnceAndPreservesFailure(bool cancel, bool disposeFails)
+    {
+        var token = new CancellationToken(cancel);
+        Exception failure = cancel ? new OperationCanceledException(token) : new InvalidOperationException();
+        var plugin = new FailingPlugin(failure, disposeFails);
+        var scope = new CreationScope(Task.FromResult<object>(plugin));
+        var manifest = new LocalPluginManifest { InternalName = nameof(FailingPlugin) };
+        var create = typeof(LocalPlugin).GetMethod("CreatePluginInstance", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var load = (Task<object>)create.Invoke(null, [manifest, scope, typeof(FailingPlugin), CreateInterface(scope), token])!;
+
+        var error = await Record.ExceptionAsync(() => load.WaitAsync(Limit, TestContext.Current.CancellationToken));
+        Assert.Same(failure, error);
+        Assert.Equal(cancel, load.IsCanceled);
+        Assert.Equal(1, plugin.DisposeCalls);
+    }
+
     private static DalamudPluginInterface CreateInterface(IServiceScope scope)
     {
         // Only the plugin's service scope is needed. Skip the live game and UI setup.
@@ -153,6 +175,25 @@ public class PluginCreationTests
         var api = (DalamudPluginInterface)RuntimeHelpers.GetUninitializedObject(typeof(DalamudPluginInterface));
         typeof(DalamudPluginInterface).GetField("plugin", flags)!.SetValue(api, plugin);
         return api;
+    }
+
+    private sealed class FailingPlugin(Exception failure, bool disposeFails) : IAsyncDalamudPlugin
+    {
+        public int DisposeCalls { get; private set; }
+
+        public async Task LoadAsync(CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            throw failure;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await Task.Yield();
+            this.DisposeCalls++;
+            if (disposeFails)
+                throw new InvalidOperationException("Plugin disposal failed.");
+        }
     }
 
     private sealed class FailingService

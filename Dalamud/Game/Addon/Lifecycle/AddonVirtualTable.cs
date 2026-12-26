@@ -18,9 +18,8 @@ namespace Dalamud.Game.Addon.Lifecycle;
 /// </summary>
 internal unsafe class AddonVirtualTable : IDisposable
 {
-    // This need to be at minimum the largest virtual table size of all addons
-    // Copying extra entries is not problematic, and is considered safe.
-    private const int VirtualTableEntryCount = 200;
+    /// <summary>Number of slots copied by the lifecycle wrapper, including space for derived addons.</summary>
+    internal const int VirtualTableEntryCount = 200;
 
     private const bool EnableLogging = false;
 

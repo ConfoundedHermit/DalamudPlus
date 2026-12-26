@@ -257,7 +257,7 @@ internal class LocalPlugin : IAsyncDisposable
     /// <param name="reloading">Load while reloading.</param>
     /// <param name="cancellationToken">Token that may be used to cancel the load.</param>
     /// <returns>A task.</returns>
-    public async Task LoadAsync(PluginLoadReason reason, bool reloading = false, CancellationToken cancellationToken = default)
+    public virtual async Task LoadAsync(PluginLoadReason reason, bool reloading = false, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(this.disposed, nameof(LocalPlugin));
 
@@ -659,8 +659,25 @@ internal class LocalPlugin : IAsyncDisposable
             // should't since it can await) occupies a pool thread for the duration of the load, and plugins can load
             // in parallel. If this is ever a problem (probably will be), we should wrap this call in a similar
             // LongRunning + Unwrap task to protect ourselves from deadlocks.
-            await plugin.LoadAsync(cancellationToken).ConfigureAwait(false);
-            return plugin;
+            try
+            {
+                await plugin.LoadAsync(cancellationToken).ConfigureAwait(false);
+                return plugin;
+            }
+            catch
+            {
+                // The caller only takes ownership once loading succeeds.
+                try
+                {
+                    await plugin.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error(ex, "{name}({id}): Failed to dispose {what}", manifest.InternalName, manifest.WorkingPluginId, nameof(instance));
+                }
+
+                throw;
+            }
         }
 
         throw new Exception($"Unknown plugin type: {type}");

@@ -73,6 +73,11 @@ internal class OverlayAddon : NativeAddon
             if (!ReferenceEquals(entry.Owner, owner) || (!ReferenceEquals(entry.Node, node) && entry.Address != address))
                 continue;
 
+            if (entry.Detaching)
+                throw new InvalidOperationException("The overlay node is already being detached.");
+            if (entry.DestroyWithAddon)
+                throw new InvalidOperationException("The overlay is destroying a node that failed to detach.");
+
             // Let explicit removal fail if the plugin could not unlink its node.
             // The caller must be able to retry before freeing the native memory.
             var attached = entry.Attached;
@@ -91,11 +96,19 @@ internal class OverlayAddon : NativeAddon
         var changed = false;
         foreach (var entry in this.Snapshot)
         {
-            if (!entry.Removed && ReferenceEquals(entry.Owner, owner))
+            if (!entry.Removed && !entry.DestroyWithAddon && ReferenceEquals(entry.Owner, owner))
             {
+                // Disposal can run inside PerformDetach during logout. Let the outer
+                // call finish unlinking the node, but never queue it for another login.
+                entry.Retire = true;
+                if (entry.Detaching) continue;
+
                 changed |= entry.Attached;
-                this.TryDetach(entry);
-                this.Forget(entry);
+
+                // A failed callback may have left the node linked. Reserve its address
+                // and keep it alive for a final detach attempt when the addon closes.
+                if (this.TryDetach(entry))
+                    this.Forget(entry);
             }
         }
 
@@ -125,14 +138,18 @@ internal class OverlayAddon : NativeAddon
 
         foreach (var entry in this.Snapshot)
         {
-            if (!entry.Attached || entry.DetachFailed) continue;
+            if (!entry.Attached || entry.Retire) continue;
 
             try
             {
                 entry.Node.Update();
+                entry.UpdateFailed = false;
             }
             catch (Exception e)
             {
+                // Keep trying each frame, but report only the first failure until recovery.
+                if (entry.UpdateFailed) continue;
+                entry.UpdateFailed = true;
                 this.Log.Error(e, "An exception occurred while updating {nodeType}", entry.Node.GetType().Name);
             }
         }
@@ -146,12 +163,34 @@ internal class OverlayAddon : NativeAddon
         this.ready = false;
         foreach (var entry in this.Snapshot)
         {
-            if (!this.TryDetach(entry) || entry.DetachFailed)
+            if (entry.Removed || entry.DestroyWithAddon) continue;
+
+            if (!this.TryDetach(entry))
+                entry.DestroyWithAddon = true;
+            else if (entry.Retire)
                 this.Forget(entry);
         }
 
         this.RefreshNodeLists();
         base.OnFinalize(addon);
+    }
+
+    /// <inheritdoc/>
+    protected override void OnDestroyed()
+    {
+        // A PreFinalize listener can suppress OnFinalize. Only unlinked, queued
+        // nodes are safe to keep once the game has destroyed the native addon.
+        this.ready = false;
+        foreach (var entry in this.nodes)
+        {
+            if (!entry.Attached && !entry.Detaching && !entry.Retire) continue;
+
+            entry.Attached = false;
+            entry.Removed = true;
+        }
+
+        if (this.nodes.RemoveAll(static entry => entry.Removed) != 0)
+            this.snapshot = null;
     }
 
     private unsafe void Attach(Registration entry)
@@ -182,6 +221,7 @@ internal class OverlayAddon : NativeAddon
         if (!entry.Attached) return;
 
         entry.Attached = false;
+        entry.Detaching = true;
         try
         {
             if (entry.Node.NodePointer == entry.Address)
@@ -190,8 +230,12 @@ internal class OverlayAddon : NativeAddon
         catch
         {
             entry.Attached = !entry.Removed;
-            entry.DetachFailed = true;
+            entry.Retire = true;
             throw;
+        }
+        finally
+        {
+            entry.Detaching = false;
         }
     }
 
@@ -234,7 +278,13 @@ internal class OverlayAddon : NativeAddon
 
         public bool Attached { get; set; }
 
-        public bool DetachFailed { get; set; }
+        public bool UpdateFailed { get; set; }
+
+        public bool Detaching { get; set; }
+
+        public bool Retire { get; set; }
+
+        public bool DestroyWithAddon { get; set; }
 
         public bool Removed { get; set; }
     }

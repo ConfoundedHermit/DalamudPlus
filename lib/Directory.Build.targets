@@ -5,4 +5,27 @@
             <Version Condition="'%(PackageReference.Version)' == '16.3.0'">18.1.2</Version>
         </PackageReference>
     </ItemGroup>
+
+    <ItemGroup Condition="'$(MSBuildProjectName)' == 'FFXIVClientStructs'">
+        <Compile Include="$(MSBuildThisFileDirectory)Compatibility\CriticalSections.cs" />
+    </ItemGroup>
+
+    <!-- Use the generator's partial-row mode for the two renamed API 15 experimental sheets.
+         Compile a local copy so the pinned generator and schemas remain untouched. -->
+    <Target Name="EnableLegacyExcelGetters" BeforeTargets="CoreCompile"
+            Condition="'$(MSBuildProjectName)' == 'Lumina.Excel.Generator'">
+        <PropertyGroup>
+            <_Generator>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/SchemaGenerator.cs'))</_Generator>
+            <_PartialRows>$(_Generator.Replace('generatedNamespace, sheet.Name, false,', 'generatedNamespace, sheet.Name, useExperimentalSchema &amp;&amp; (sheet.Name == &quot;FishParameter&quot; || sheet.Name == &quot;MainCommand&quot;),'))</_PartialRows>
+        </PropertyGroup>
+        <WriteLinesToFile File="$(IntermediateOutputPath)SchemaGenerator.cs" Lines="$([MSBuild]::Escape($(_PartialRows)))"
+                          Overwrite="true" WriteOnlyWhenDifferent="true" />
+        <ItemGroup>
+            <Compile Remove="SchemaGenerator.cs" />
+            <Compile Include="$(IntermediateOutputPath)SchemaGenerator.cs" />
+        </ItemGroup>
+    </Target>
+    <ItemGroup Condition="'$(MSBuildProjectName)' == 'Lumina.Excel'">
+        <Compile Include="$(MSBuildThisFileDirectory)Compatibility\ExperimentalSheets.cs" />
+    </ItemGroup>
 </Project>
